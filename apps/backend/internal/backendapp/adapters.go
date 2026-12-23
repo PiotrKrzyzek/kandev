@@ -22,6 +22,7 @@ import (
 	"github.com/kandev/kandev/internal/clarification"
 	"github.com/kandev/kandev/internal/common/logger"
 	githubsvc "github.com/kandev/kandev/internal/github"
+	"github.com/kandev/kandev/internal/mcp/origin"
 	"github.com/kandev/kandev/internal/orchestrator"
 	"github.com/kandev/kandev/internal/orchestrator/executor"
 	taskhandlers "github.com/kandev/kandev/internal/task/handlers"
@@ -683,6 +684,10 @@ func convertToLifecycleAttachments(attachments []v1.MessageAttachment) []lifecyc
 // SetExecutionDescription updates the task description in an existing execution's metadata.
 func (a *lifecycleAdapter) SetExecutionDescription(ctx context.Context, agentExecutionID string, description string) error {
 	return a.mgr.SetExecutionDescription(ctx, agentExecutionID, description)
+}
+
+func (a *lifecycleAdapter) BindOfficeWake(ctx context.Context, executionID, runID, turnID, prompt string) error {
+	return a.mgr.BindOfficeWake(ctx, executionID, runID, turnID, prompt)
 }
 
 func (a *lifecycleAdapter) SetPromptTurnID(ctx context.Context, agentExecutionID, turnID string) error {
@@ -2240,8 +2245,7 @@ func (a *messageCreatorAdapter) CreateClarificationRequestMessages(ctx context.C
 		// Only the last message marks the session as waiting for input so the
 		// chat scrolls to the end of the group when the bundle arrives.
 		requestsInput := i == total-1
-
-		msg, err := a.svc.CreateMessage(ctx, &taskservice.CreateMessageRequest{
+		request := &taskservice.CreateMessageRequest{
 			TaskSessionID: sessionID,
 			TaskID:        taskID,
 			Content:       question.Prompt,
@@ -2249,7 +2253,13 @@ func (a *messageCreatorAdapter) CreateClarificationRequestMessages(ctx context.C
 			Type:          "clarification_request",
 			Metadata:      metadata,
 			RequestsInput: requestsInput,
-		})
+		}
+		if deliveryOrigin, ok := origin.DeliveryOriginFromContext(ctx); ok {
+			request.TurnOriginStreamID = deliveryOrigin.StreamID
+			request.TurnOriginSequence = deliveryOrigin.Sequence
+		}
+
+		msg, err := a.svc.CreateMessage(ctx, request)
 		if err != nil {
 			a.rollbackPartialBundle(ctx, ids, pendingID)
 			return nil, err

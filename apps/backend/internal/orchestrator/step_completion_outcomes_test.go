@@ -16,10 +16,10 @@ import (
 )
 
 type failOnceAdmissionRepo struct {
-	*sqliterepo.Repository
-	mu        sync.Mutex
-	remaining int
-	failures  int
+	Repository *sqliterepo.Repository
+	mu         sync.Mutex
+	remaining  int
+	failures   int
 }
 
 // UpdateTaskWithWorkflowStepAdmissionIfAtStep injects one transient admission failure.
@@ -38,10 +38,10 @@ func (r *failOnceAdmissionRepo) UpdateTaskWithWorkflowStepAdmissionIfAtStep(
 }
 
 type blockingAdmissionRepo struct {
-	*sqliterepo.Repository
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
+	Repository *sqliterepo.Repository
+	entered    chan struct{}
+	release    chan struct{}
+	once       sync.Once
 }
 
 // UpdateTaskWithWorkflowStepAdmissionIfAtStep pauses before the guarded commit.
@@ -81,7 +81,7 @@ func TestStepCompletionOutcome_SupersededConsumerRetryThroughHandler(t *testing.
 	persistTestWorkflowSteps(t, repo, getter.steps["step1"], getter.steps["step2"])
 	blocking := &blockingAdmissionRepo{Repository: repo, entered: make(chan struct{}), release: make(chan struct{})}
 	svc := createTestService(repo, getter, newMockTaskRepo())
-	svc.repo = blocking
+	svc.repo = newRepoDouble(blocking)
 	recorder := &mockEventBus{}
 	svc.eventBus = recorder
 	svc.initWorkflowEngine()
@@ -341,7 +341,7 @@ func TestStepCompletionOutcome_ProofFailureRetriesSameSignal(t *testing.T) {
 	require.NoError(t, err)
 	failing := &failOnceAdmissionRepo{Repository: repo, remaining: 1}
 	svc := createTestService(repo, getter, newMockTaskRepo())
-	svc.repo = failing
+	svc.repo = newRepoDouble(failing)
 	svc.initWorkflowEngine()
 
 	session, err := repo.GetTaskSession(t.Context(), "session")

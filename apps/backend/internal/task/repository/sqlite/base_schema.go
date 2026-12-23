@@ -34,6 +34,7 @@ func (r *Repository) initSchemaContext(ctx context.Context) error {
 		r.initDocumentsSchema,
 		r.initSessionSchema,
 		r.initWorkflowWaitSchema,
+		r.initBuiltinMCPApplicationsSchema,
 		r.initMessageShellOutputSchema,
 		r.initSessionContinuitySchema,
 		r.initSessionCompactionsSchema,

@@ -179,6 +179,13 @@ func (s *Service) buildRecoverySummary(
 	connection := projectRecoveryConnection(session, running, recovery, cursor, cursorMatches,
 		s.hasPendingRemoteRecovery(session.ID, session.AgentExecutionID), hasRecovery,
 		runningLookupKnown, cursorLookupKnown)
+	freshPreAttachmentFailure := isFreshPreAttachmentFailure(
+		session, running, recovery, hasRecovery, cursor, cursorMatches, cursorLookupKnown,
+	)
+	historyIntegrity := recoveryHistoryIntegrity(session, recovery, output, cursor, cursorMatches)
+	if freshPreAttachmentFailure {
+		historyIntegrity = taskdto.RecoveryHistoryUnknown
+	}
 	summary := taskdto.RecoverySummaryDTO{
 		TaskID:               session.TaskID,
 		SessionID:            session.ID,
@@ -189,12 +196,15 @@ func (s *Service) buildRecoverySummary(
 		OfflineCancellation:  cancellation,
 		Connection:           connection,
 		LastConfirmedSyncAt:  lastConfirmedSync(cursor, cursorMatches),
-		HistoryIntegrity:     recoveryHistoryIntegrity(session, recovery, output, cursor, cursorMatches),
+		HistoryIntegrity:     historyIntegrity,
 		TurnDisposition:      projectRecoveryTurn(session, recovery),
 		WorkspaceLost:        workspaceLost,
 		SendBlocked:          storageBlocked || workspaceLost,
 	}
 	summary.SafeAction = recoverySafeAction(summary, connection)
+	if freshPreAttachmentFailure {
+		summary.SafeAction = taskdto.RecoveryActionNone
+	}
 	return summary, recoveryBaseRevision(cursor, cursorMatches, recovery)
 }
 
@@ -453,6 +463,15 @@ func projectRecoveryConnection(
 	if pending || recovery.Phase == models.AgentDeliveryRecoveryReconnecting {
 		return taskdto.RecoveryConnectionReconnecting
 	}
+	if session != nil && session.State == models.TaskSessionStateCreated && running == nil &&
+		activePreparationMarker(session) {
+		if !runningLookupKnown || !cursorLookupKnown {
+			return taskdto.RecoveryConnectionUnknown
+		}
+		if isFreshRemotePreparation(session, running, recovery, cursor, cursorMatches, hasRecovery) {
+			return taskdto.RecoveryConnectionPreparing
+		}
+	}
 	if session != nil && session.State == models.TaskSessionStateStarting &&
 		recoveryMetadataString(session.Metadata, models.SessionMetaKeyAgentStartAttemptID) != "" {
 		if !runningLookupKnown || !cursorLookupKnown {
@@ -496,6 +515,20 @@ func isFreshRemoteLaunch(
 		recoveryMetadataString(session.Metadata, models.SessionMetaKeyAgentStartAttemptID) == "" {
 		return false
 	}
+	return isFreshRemotePreparation(session, running, recovery, cursor, cursorMatches, hasRecovery)
+}
+
+func isFreshRemotePreparation(
+	session *models.TaskSession,
+	running *models.ExecutorRunning,
+	recovery models.AgentDeliveryRecovery,
+	cursor *models.AgentDeliveryCursor,
+	cursorMatches bool,
+	hasRecovery bool,
+) bool {
+	if session == nil {
+		return false
+	}
 	if hasRecovery || recovery.Revision > 0 || recovery.StreamID != "" || recovery.HistoryGap != nil ||
 		cursor != nil || cursorMatches || sessionHistoryGapRecords(session) ||
 		session.ErrorMessage != "" || running != nil && running.ErrorMessage != "" {
@@ -505,6 +538,33 @@ func isFreshRemoteLaunch(
 		return false
 	}
 	return true
+}
+
+func activePreparationMarker(session *models.TaskSession) bool {
+	if session == nil || session.Metadata == nil {
+		return false
+	}
+	marker := preparationMarkerFromValue(session.Metadata["prepare_attempt"])
+	if marker.PreparationID == "" || marker.PreparationStartedAt == "" {
+		return false
+	}
+	if _, err := time.Parse(time.RFC3339Nano, marker.PreparationStartedAt); err != nil {
+		return false
+	}
+	rawResult, hasResult := session.Metadata["prepare_result"]
+	if !hasResult || rawResult == nil {
+		return true
+	}
+	completed := preparationMarkerFromValue(rawResult)
+	if completed.PreparationID == "" || completed.PreparationStartedAt == "" {
+		return false
+	}
+	return marker != completed && !preparationAttemptIsOlder(
+		marker.PreparationStartedAt,
+		marker.PreparationID,
+		completed.PreparationStartedAt,
+		completed.PreparationID,
+	)
 }
 
 func runningStatusActive(status string) bool {
@@ -596,6 +656,82 @@ func projectRecoveryTurn(
 	default:
 		return taskdto.RecoveryTurnUnknown
 	}
+}
+
+func isFreshPreAttachmentFailure(
+	session *models.TaskSession,
+	running *models.ExecutorRunning,
+	recovery models.AgentDeliveryRecovery,
+	hasRecovery bool,
+	cursor *models.AgentDeliveryCursor,
+	cursorMatches bool,
+	cursorLookupKnown bool,
+) bool {
+	if !freshFailureSessionEligible(session, running) {
+		return false
+	}
+	if !freshFailureDeliveryAbsent(recovery, hasRecovery, cursor, cursorMatches, cursorLookupKnown) {
+		return false
+	}
+	if sessionHistoryGapRecords(session) {
+		return false
+	}
+	lastError, hasLastError := models.LoadLastAgentError(session.Metadata)
+	if hasLastError && hasNonFreshBootstrapRecoveryCause(lastError.Causes) {
+		return false
+	}
+	if running == nil && session.AgentExecutionID == "" {
+		return true
+	}
+	return freshInitialBootstrapError(lastError, hasLastError)
+}
+
+func freshFailureSessionEligible(session *models.TaskSession, running *models.ExecutorRunning) bool {
+	if session == nil || session.State != models.TaskSessionStateFailed {
+		return false
+	}
+	if running != nil && (runningStatusActive(running.Status) || strings.TrimSpace(running.ResumeToken) != "") {
+		return false
+	}
+	return !sessionHasProviderSessionToken(session)
+}
+
+func freshFailureDeliveryAbsent(
+	recovery models.AgentDeliveryRecovery,
+	hasRecovery bool,
+	cursor *models.AgentDeliveryCursor,
+	cursorMatches bool,
+	cursorLookupKnown bool,
+) bool {
+	if !cursorLookupKnown || cursor != nil || cursorMatches || hasRecovery {
+		return false
+	}
+	return recovery.Revision == 0 && recovery.StreamID == "" && recovery.HistoryGap == nil
+}
+
+func freshInitialBootstrapError(lastError models.LastAgentError, hasLastError bool) bool {
+	if !hasLastError || lastError.Phase != models.LaunchErrorPhaseBootstrap {
+		return false
+	}
+	if lastError.Scope != "" && lastError.Scope != models.ErrorScopeSession {
+		return false
+	}
+	for _, cause := range lastError.Causes {
+		if cause.Operation == models.AgentErrorCauseOperationStart {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonFreshBootstrapRecoveryCause(causes []models.AgentErrorCause) bool {
+	for _, cause := range causes {
+		if cause.Operation == models.AgentErrorCauseOperationResume ||
+			cause.Operation == models.AgentErrorCauseOperationRestoreWorkspace {
+			return true
+		}
+	}
+	return false
 }
 
 func recoverySafeAction(

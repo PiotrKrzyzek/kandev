@@ -470,6 +470,7 @@ async function expandToolCallsGroup(
   mobile: boolean,
 ): Promise<void> {
   const group = chat.getByTestId("activity-toggle");
+  await expect(group).toHaveCount(1);
   await expect(group).toBeVisible();
   if ((await group.getAttribute("aria-expanded")) === "true") return;
   if (mobile) await group.tap();

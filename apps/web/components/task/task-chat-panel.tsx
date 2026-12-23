@@ -107,6 +107,15 @@ type DockedComposerLayout = {
 
 type DockedResponseAlignment = OversizedResponseAlignment | null;
 
+// Keep a full touch target and the panel borders above the keyboard.
+function dockedTranscriptReservation(available: number) {
+  return Math.min(80, Math.max(0, available - 48));
+}
+
+function transcriptReservation(layout: DockedComposerLayout | undefined) {
+  return layout ? dockedTranscriptReservation : 80;
+}
+
 function shouldDockTaskComposer(isMobile: boolean, keyboardOpen: boolean): boolean {
   return isMobile && keyboardOpen;
 }
@@ -1884,6 +1893,7 @@ function SessionChatPanel({
       messagesLoading={messagesLoading}
       onDeliveryReconciled={retryHistory}
       session={session}
+      sessionId={resolvedSessionId}
       messages={[...allMessages, ...footerActionMessages]}
       taskId={taskId}
       enabled={!isArchived && !launchErrorOwned}
@@ -2014,7 +2024,7 @@ function SessionChatPanel({
                 allocationRef={panelRef}
                 anchorRef={panelRef}
                 reservedSiblingRefs={clarificationReservations}
-                reservedHeightPx={80}
+                reservedHeightPx={transcriptReservation(dockedComposerLayout)}
               />
             )}
             <div ref={chatFooterRef} className="shrink-0">
