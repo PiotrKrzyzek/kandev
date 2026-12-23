@@ -2099,6 +2099,9 @@ func (s *Service) executeQueuedMessageWithReservation(
 	if queuedMsg != nil && queuedMsg.Metadata != nil {
 		_, lowDiskContinuation := queuedMsg.Metadata[lowDiskResumeMetadataID]
 		if lowDiskContinuation {
+			// User admission and continuation acceptance share one per-session order.
+			releaseLowDiskAdmission := s.acquireLowDiskResumeAdmissionLock(reservedSessionID)
+			defer releaseLowDiskAdmission()
 			current, err := s.lowDiskResumeQueueEntryCurrent(promptCtx, queuedMsg)
 			if err != nil {
 				allowFollowupDrain = false
