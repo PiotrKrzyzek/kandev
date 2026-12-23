@@ -26,7 +26,8 @@ import {
 } from "@/lib/services/session-recovery-service";
 import { isLaunchStateRegression } from "@/lib/session-state";
 import { t } from "@/lib/i18n";
-import { WebSocketRequestError } from "@/lib/ws/client";
+import { WebSocketRequestError, SESSION_ENTRY_REQUEST_TIMEOUT_MS } from "@/lib/ws/client";
+import { getWebSocketClient } from "@/lib/ws/connection";
 import type { WorkspaceRestorationCallbacks } from "./use-workspace-restoration";
 import type { WorkspaceRestorationAttempt } from "@/lib/state/slices/session-runtime/workspace-restoration";
 
@@ -466,16 +467,67 @@ function finishInspectionBusyResume(
   return false;
 }
 
-function finishGuardedResumeFailure(
+export async function refreshStatusAfterGuardRefusal(
+  taskId: string,
+  sessionId: string,
+  session: SessionLike,
   setters: ResumeStateSetter,
+  canContinue: () => boolean,
+): Promise<void> {
+  const client = getWebSocketClient();
+  if (!client) return;
+  try {
+    const status = await client.request<SessionStatus>(
+      "task.session.status",
+      { task_id: taskId, session_id: sessionId },
+      SESSION_ENTRY_REQUEST_TIMEOUT_MS,
+    );
+    if (!status || !canContinue()) return;
+    if (status.state) {
+      setters.setTaskSession({
+        id: toSessionId(sessionId),
+        task_id: toTaskId(taskId),
+        state: status.state as TaskSessionState,
+        started_at: session?.started_at ?? "",
+        updated_at: status.updated_at ?? session?.updated_at ?? "",
+      });
+    }
+    setters.setWorktreePath(status.worktree_path ?? null);
+    setters.setWorktreeBranch(status.worktree_branch ?? null);
+    if (status.is_agent_running && setters.setAgentctlReady) {
+      setters.setAgentctlReady(sessionId);
+    }
+  } catch {
+    // Fresh status is best effort and must not become a terminal launch error.
+  }
+}
+
+async function finishGuardedResumeFailure(
+  context: ResumeLaunchContext,
   details: SessionRecoveryGuardDetails,
   startingProjection: ResumeStartingProjection | null,
-): false {
+): Promise<false> {
+  const { setters, canContinue } = context;
+  startingProjection?.rollback();
+  if (details.kind === "session_recovery_in_progress" && details.retryable) {
+    setters.setResumptionState("idle");
+    setters.setNotice?.(null);
+    setters.setNoticeKind?.(null);
+    setters.setError(null);
+    setters.setRecoveryFailure?.(null);
+    await refreshStatusAfterGuardRefusal(
+      context.taskId,
+      context.sessionId,
+      context.session,
+      setters,
+      canContinue,
+    );
+    return false;
+  }
   setters.setResumptionState("error");
   setters.setNotice?.(null);
   setters.setNoticeKind?.(null);
   setters.setError(sessionRecoveryGuardMessage(details, t));
-  startingProjection?.rollback();
   return false;
 }
 
@@ -508,7 +560,7 @@ async function finishSilentResume(
   // "resume and restore both failed" combination.
   const resumeGuardDetails = sessionRecoveryGuardDetails(resumeAttempt.error);
   if (resumeGuardDetails)
-    return finishGuardedResumeFailure(setters, resumeGuardDetails, startingProjection);
+    return finishGuardedResumeFailure(context, resumeGuardDetails, startingProjection);
   const restored = await restoreAfterResumeFailure(context, resumeAttempt);
   if (!restored) startingProjection?.rollback();
   return restored;

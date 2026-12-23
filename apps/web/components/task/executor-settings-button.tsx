@@ -26,6 +26,8 @@ import { ExecutorEnvironmentDisclosure } from "./executor-environment-disclosure
 import { useTranslation } from "react-i18next";
 import { t } from "@/lib/i18n";
 import { useAppStore } from "@/components/state-provider";
+import type { AppState } from "@/lib/state/store";
+import type { TaskSession } from "@/lib/types/http";
 
 type ExecutorSettingsButtonProps = {
   taskId?: string | null;
@@ -33,6 +35,38 @@ type ExecutorSettingsButtonProps = {
   disabled?: boolean;
   remoteExecutorType?: string | null;
 };
+
+function executorProfileLabel(state: AppState, session: TaskSession): string | null {
+  const profileId = session.execution_profile_id ?? session.agent_profile_id;
+  if (!profileId) return null;
+  const profile = state.agentProfiles?.items?.find((candidate) => candidate.id === profileId);
+  if (!profile?.label) return null;
+  const parts = profile.label.split(" \u2022 ");
+  return parts[1] ?? parts[0] ?? profile.label;
+}
+
+function executorSessionName(state: AppState, sessionId: string | null | undefined): string | null {
+  const session = sessionId ? state.taskSessions.items[sessionId] : null;
+  if (!session) return null;
+  return session.name?.trim() || executorProfileLabel(state, session);
+}
+
+function useExecutorSessionName(sessionId: string | null | undefined): string | null {
+  return useAppStore((state) => executorSessionName(state, sessionId));
+}
+
+function useExecutorResetAction(
+  reset: ReturnType<typeof useTaskEnvironment>["reset"],
+  close: () => void,
+) {
+  return useCallback(
+    async (opts: { pushBranch: boolean }) => {
+      const ok = await reset(opts);
+      if (ok) close();
+    },
+    [close, reset],
+  );
+}
 
 export function ExecutorSettingsButton({
   taskId,
@@ -48,8 +82,8 @@ export function ExecutorSettingsButton({
   const recoverySummary = useAppStore((state) =>
     sessionId ? (state.taskSessions.items[sessionId]?.recovery_summary ?? null) : null,
   );
-  // Promote the foreground polling cadence while preparing so the icon flips
-  // to "ready" without the user hovering over the trigger.
+  const sessionName = useExecutorSessionName(sessionId);
+  const taskEnvironment = useTaskEnvironment(taskId, sessionId, open || isPreparing);
   const {
     env,
     container,
@@ -62,22 +96,15 @@ export function ExecutorSettingsButton({
     loading,
     refreshing,
     isResetting,
-    reset,
     refresh,
     status,
-  } = useTaskEnvironment(taskId, sessionId, open || isPreparing);
+  } = taskEnvironment;
   const hasWorktreePath = Boolean(env?.worktree_path);
-
-  const handleReset = useCallback(
-    async (opts: { pushBranch: boolean }) => {
-      const ok = await reset(opts);
-      if (ok) {
-        setResetDialogOpen(false);
-        setOpen(false);
-      }
-    },
-    [reset],
-  );
+  const closeDisclosure = useCallback(() => {
+    setResetDialogOpen(false);
+    setOpen(false);
+  }, []);
+  const handleReset = useExecutorResetAction(taskEnvironment.reset, closeDisclosure);
 
   if (!taskId) return null;
 
@@ -90,6 +117,7 @@ export function ExecutorSettingsButton({
         taskId={taskId}
         sessionId={sessionId}
         recoverySummary={recoverySummary}
+        sessionName={sessionName}
         env={env}
         container={container}
         ssh={ssh}
