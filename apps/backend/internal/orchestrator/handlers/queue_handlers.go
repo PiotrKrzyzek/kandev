@@ -196,7 +196,7 @@ type QueueAdmissionReadinessChecker interface {
 // UserQueueAdmissionController lets user queue admission clear a pending
 // automatic continuation under the same per-session admission lock.
 type UserQueueAdmissionController interface {
-	WithUserQueueAdmission(context.Context, string, func() error) error
+	WithUserQueueAdmission(context.Context, string, func() (bool, error)) error
 }
 
 // QueueAutoRunController persists queue policy and may immediately dispatch
@@ -687,7 +687,7 @@ func (h *QueueHandlers) wsQueueMessage(ctx context.Context, msg *ws.Message) (*w
 	var previewSnapshot *models.TaskPreviewFeedbackSnapshot
 	var replay bool
 	var queued *messagequeue.QueuedMessage
-	admit := func() error {
+	admit := func() (bool, error) {
 		switch {
 		case identifiedOrdinary:
 			queued, replay, err = h.admitIdentifiedOrdinaryQueuedMessage(ctx, &req, queuedBy, metadata)
@@ -700,16 +700,16 @@ func (h *QueueHandlers) wsQueueMessage(ctx context.Context, msg *ws.Message) (*w
 		default:
 			queued, err = h.admitQueuedMessage(ctx, &req, queuedBy, metadata)
 		}
-		return err
+		return queued != nil && !replay, err
 	}
 	if !messagequeue.IsReservedQueuedBy(queuedBy) {
 		if controller, ok := h.queueDrainer.(UserQueueAdmissionController); ok {
 			err = controller.WithUserQueueAdmission(ctx, req.SessionID, admit)
 		} else {
-			err = admit()
+			_, err = admit()
 		}
 	} else {
-		err = admit()
+		_, err = admit()
 	}
 	if errors.Is(err, errQueueInvalidReferences) {
 		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, queueInvalidReferences, nil)

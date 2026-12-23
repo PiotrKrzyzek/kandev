@@ -180,6 +180,23 @@ func TestLowDiskStopCauseStorageErrors(t *testing.T) {
 	}
 }
 
+func TestLowDiskStopCauseRetainsActualAppendError(t *testing.T) {
+	manager, deliveryJournal, _, _ := lowDiskCauseManager(t, 1<<30, 1<<20)
+	setActiveDelivery(manager, "submission-write-failure")
+	writeErr := journal.NewStorageError(journal.StorageReasonFilesystemFull, syscall.ENOSPC)
+
+	if err := manager.waitForDeliveryCapacity(context.Background(), deliveryJournal,
+		[]journal.Event{{SubmissionID: "submission-write-failure"}}, writeErr); err != nil {
+		t.Fatalf("wait for delivery capacity: %v", err)
+	}
+	manager.deliveryActiveMu.RLock()
+	cause := manager.deliveryPressureCauses["submission-write-failure"]
+	manager.deliveryActiveMu.RUnlock()
+	if cause == nil || cause.Reason != streams.DeliveryStorageReasonFilesystemFull {
+		t.Fatalf("retained storage cause = %+v, want filesystem_full", cause)
+	}
+}
+
 func TestLowDiskStopCauseExclusions(t *testing.T) {
 	t.Run("logical limit", func(t *testing.T) {
 		manager, deliveryJournal, _, cancelled := lowDiskCauseManager(t, 1<<30, 4096)

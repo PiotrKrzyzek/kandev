@@ -201,7 +201,7 @@ func (m *Manager) waitForDeliveryCapacity(ctx context.Context, j *journal.Journa
 		return writeErr
 	case errors.Is(writeErr, syscall.ENOSPC), errors.Is(writeErr, syscall.EDQUOT):
 		m.recordDeliveryStorageFailure(writeErr)
-		m.cancelDeliveryAfterStorageFailure(submissionID)
+		m.cancelDeliveryAfterStorageFailure(submissionID, streams.DeliveryStorageDiagnosticFromError(writeErr))
 	case errors.Is(writeErr, journal.ErrStreamFull), errors.Is(writeErr, journal.ErrJournalFull):
 	default:
 		return writeErr
@@ -237,11 +237,14 @@ func deliveryBatchSubmission(events []journal.Event) string {
 	return events[0].SubmissionID
 }
 
-func (m *Manager) cancelDeliveryAfterStorageFailure(submissionID string) {
+func (m *Manager) cancelDeliveryAfterStorageFailure(
+	submissionID string,
+	cause *streams.DeliveryStorageDiagnostic,
+) {
 	m.deliveryActiveMu.Lock()
 	cancelTurn := m.deliveryCanCancelLocked(submissionID)
 	if cancelTurn {
-		m.beginDeliveryCancellationLocked(submissionID, nil)
+		m.beginDeliveryCancellationLocked(submissionID, cause)
 	}
 	m.deliveryActiveMu.Unlock()
 	if cancelTurn {

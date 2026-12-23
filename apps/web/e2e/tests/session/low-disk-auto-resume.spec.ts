@@ -56,7 +56,7 @@ test.describe("low disk automatic continuation", () => {
       await expect(session.chat.getByText("Running slow response", { exact: false })).toBeVisible({
         timeout: 20_000,
       });
-      writeCapacity(0);
+      writeCapacity(61 * 1024 * 1024);
 
       const { sessions } = await apiClient.listTaskSessions(task.id);
       const sessionId = sessions[0]?.id;

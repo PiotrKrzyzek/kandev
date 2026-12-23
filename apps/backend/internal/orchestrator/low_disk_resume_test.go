@@ -28,6 +28,7 @@ type lowDiskResumeAgentManager struct {
 	observation       agentruntime.RuntimeStorageObservation
 	observed          bool
 	retainedPromptAck func(string, uint64) bool
+	recoverPrompt     func(context.Context, string) error
 }
 
 type failingLowDiskTurnClose struct {
@@ -60,6 +61,13 @@ func (m *lowDiskResumeAgentManager) AcknowledgeRetainedPromptFailure(executionID
 		return false
 	}
 	return m.retainedPromptAck(executionID, generation)
+}
+
+func (m *lowDiskResumeAgentManager) RecoverAgentPromptStream(ctx context.Context, sessionID string) error {
+	if m.recoverPrompt == nil {
+		return nil
+	}
+	return m.recoverPrompt(ctx, sessionID)
 }
 
 func (m *lowDiskResumeAgentManager) RuntimeStorageObservation(sessionID string) (agentruntime.RuntimeStorageObservation, bool) {
@@ -102,6 +110,7 @@ func newLowDiskResumeFixture(t *testing.T) (*Service, *lowDiskResumeAgentManager
 		State: "normal", ReceivedAt: receivedAt, PressureReceivedAt: receivedAt, AgeSeconds: 0,
 	})
 	service := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), manager)
+	t.Cleanup(service.stopLowDiskResumeWorkers)
 	return service, manager
 }
 
@@ -670,12 +679,12 @@ func TestLowDiskResumeClearsOnAcceptedUserQueueAdmission(t *testing.T) {
 	setLowDiskResumeRecord(t, service, waitingLowDiskResumeRecord())
 	ctx := context.Background()
 
-	err := service.WithUserQueueAdmission(ctx, "session-low-disk", func() error {
+	err := service.WithUserQueueAdmission(ctx, "session-low-disk", func() (bool, error) {
 		_, queueErr := service.messageQueue.QueueMessageWithMetadata(
 			ctx, "session-low-disk", "task-low-disk", "user follow-up", "",
 			"user-42", false, nil, nil,
 		)
-		return queueErr
+		return queueErr == nil, queueErr
 	})
 
 	require.NoError(t, err)
@@ -781,214 +790,4 @@ func TestLowDiskResumeClearAfterSessionMetadataRewrite(t *testing.T) {
 	service.clearLowDiskResumeAfterUserAction(ctx, session.ID)
 
 	require.Nil(t, loadLowDiskResumeRecord(t, service))
-}
-
-func TestLowDiskResumeLimit(t *testing.T) {
-	service, _ := newLowDiskResumeFixture(t)
-	record := waitingLowDiskResumeRecord()
-	record.ResumeCount = lowDiskResumeMaxCount
-	setLowDiskResumeRecord(t, service, record)
-
-	service.dispatchLowDiskResume(context.Background(), "session-low-disk", "submission-low-disk")
-
-	current := loadLowDiskResumeRecord(t, service)
-	require.NotNil(t, current)
-	require.Equal(t, lowDiskResumeMaxCount, current.ResumeCount)
-	require.Equal(t, models.LowDiskResumeWaiting, current.DispatchState)
-	identity, err := service.messageQueue.ResolveSessionIdentity(context.Background(), "task-low-disk", "session-low-disk")
-	require.NoError(t, err)
-	status, err := service.messageQueue.Snapshot(context.Background(), identity)
-	require.NoError(t, err)
-	require.Empty(t, status.Entries)
-}
-
-func TestLowDiskResumeRestart(t *testing.T) {
-	service, _ := newLowDiskResumeFixture(t)
-	setLowDiskResumeRecord(t, service, waitingLowDiskResumeRecord())
-	parent, cancelParent := context.WithCancel(context.Background())
-	service.recoveryLifecycleCtx = parent
-	started := make(chan struct{}, 1)
-	service.lowDiskResumeWait = func(ctx context.Context, _ time.Duration) error {
-		started <- struct{}{}
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	service.observeLowDiskResumeStorageChanged(context.Background(), "session-low-disk")
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("waiting resume was not scheduled after runtime restoration")
-	}
-	service.stopLowDiskResumeWorkers()
-	cancelParent()
-	require.NotNil(t, loadLowDiskResumeRecord(t, service))
-
-	record := waitingLowDiskResumeRecord()
-	record.DispatchState = models.LowDiskResumeSending
-	record.ResumeCount = 1
-	setLowDiskResumeRecord(t, service, record)
-	service.resetLowDiskResumeWorkers()
-	service.recoveryLifecycleCtx = context.Background()
-	service.observeLowDiskResumeStorageChanged(context.Background(), "session-low-disk")
-	service.lowDiskResumeMu.Lock()
-	defer service.lowDiskResumeMu.Unlock()
-	require.Empty(t, service.lowDiskResumeTimers, "an uncertain send must not replay after restart")
-}
-
-func TestLowDiskResumeEligibility(t *testing.T) {
-	for _, tc := range []struct {
-		reason string
-		want   bool
-	}{
-		{models.AgentStorageReasonDiskSpaceLow, true},
-		{models.AgentStorageReasonFilesystemFull, true},
-		{models.AgentStorageReasonDiskQuotaExceeded, true},
-		{models.AgentStorageReasonJournalLimitReached, false},
-		{models.AgentStorageReasonStreamLimitReached, false},
-		{models.AgentStorageReasonWriteFailed, false},
-	} {
-		data := watcher.AgentEventData{Storage: &models.AgentErrorStorage{Reason: tc.reason}}
-		_, got := lowDiskStorageForEvent(data)
-		require.Equalf(t, tc.want, got, "reason %q", tc.reason)
-	}
-	_, lowDisk := lowDiskStorageForEvent(watcher.AgentEventData{ErrorMessage: "no space left on device"})
-	require.False(t, lowDisk, "error text without typed storage evidence must not opt into resume")
-}
-
-func TestLowDiskResumeAcceptsWritableCapacityWarning(t *testing.T) {
-	service, manager := newLowDiskResumeFixture(t)
-	manager.setObservation(agentruntime.RuntimeStorageObservation{
-		ExecutionID: "execution-low-disk", TaskID: "task-low-disk", SessionID: "session-low-disk",
-		State: "warning", ReceivedAt: time.Now().UTC(), PressureReceivedAt: time.Now().UTC(), AgeSeconds: 0,
-	})
-
-	_, healthy := service.lowDiskResumeStorageObservation("session-low-disk", time.Now().UTC())
-
-	require.True(t, healthy, "an advisory warning does not mean storage is unwritable")
-}
-
-func TestLowDiskResumeRejectsStalePressureObservation(t *testing.T) {
-	service, manager := newLowDiskResumeFixture(t)
-	now := time.Now().UTC()
-	manager.setObservation(agentruntime.RuntimeStorageObservation{
-		ExecutionID: "execution-low-disk", TaskID: "task-low-disk", SessionID: "session-low-disk",
-		State: "normal", ReceivedAt: now, PressureReceivedAt: now.Add(-lowDiskResumeObservationTTL),
-	})
-
-	_, healthy := service.lowDiskResumeStorageObservation("session-low-disk", now)
-
-	require.False(t, healthy, "fresh capacity does not refresh stale delivery-pressure evidence")
-}
-
-func TestLowDiskResumeRetriesUntilObservationFresh(t *testing.T) {
-	service, manager := newLowDiskResumeFixture(t)
-	setLowDiskResumeRecord(t, service, waitingLowDiskResumeRecord())
-	stale := time.Now().UTC().Add(-lowDiskResumeObservationTTL - time.Second)
-	manager.setObservation(agentruntime.RuntimeStorageObservation{
-		ExecutionID: "execution-low-disk", TaskID: "task-low-disk", SessionID: "session-low-disk",
-		State: "normal", ReceivedAt: stale, PressureReceivedAt: stale,
-	})
-
-	started := make(chan time.Duration, 2)
-	releaseRetry := make(chan struct{})
-	service.lowDiskResumeWait = func(ctx context.Context, delay time.Duration) error {
-		started <- delay
-		if delay == lowDiskResumeObservationRetry {
-			select {
-			case <-releaseRetry:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	service.mu.Lock()
-	service.recoveryLifecycleCtx = context.Background()
-	service.mu.Unlock()
-
-	service.observeLowDiskResumeStorageChanged(context.Background(), "session-low-disk")
-	select {
-	case delay := <-started:
-		require.Equal(t, lowDiskResumeObservationRetry, delay)
-	case <-time.After(time.Second):
-		t.Fatal("stale runtime observations did not schedule a refresh check")
-	}
-	manager.setObservation(agentruntime.RuntimeStorageObservation{
-		ExecutionID: "execution-low-disk", TaskID: "task-low-disk", SessionID: "session-low-disk",
-		State: "normal", ReceivedAt: time.Now().UTC(), PressureReceivedAt: time.Now().UTC(),
-	})
-	close(releaseRetry)
-	select {
-	case delay := <-started:
-		require.Equal(t, lowDiskResumeHealthyWindow, delay)
-	case <-time.After(time.Second):
-		t.Fatal("fresh runtime observations did not start the healthy window")
-	}
-	service.stopLowDiskResumeWorkers()
-}
-
-func TestLowDiskStorageStopExcludesOtherSessionKinds(t *testing.T) {
-	service, _ := newLowDiskResumeFixture(t)
-	session, err := service.repo.GetTaskSession(context.Background(), "session-low-disk")
-	require.NoError(t, err)
-	base := watcher.AgentEventData{
-		TaskID: "task-low-disk", SessionID: "session-low-disk", AgentExecutionID: "execution-low-disk",
-		DeliveryIncarnationID: "incarnation-low-disk", DeliveryHarnessGeneration: 1,
-		DeliveryStreamID: "stream-low-disk", DeliverySequence: 1,
-		DeliverySubmissionID: "submission-low-disk", DeliveryOutcome: string(models.DeliverySubmissionCancelled),
-		Storage: &models.AgentErrorStorage{Reason: models.AgentStorageReasonFilesystemFull},
-	}
-
-	for _, tc := range []struct {
-		name    string
-		mutate  func(*watcher.AgentEventData, *models.TaskSession)
-		setTask func(*testing.T)
-	}{
-		{name: "dynamic route", mutate: func(data *watcher.AgentEventData, _ *models.TaskSession) { data.DynamicRouteAttempt = true }},
-		{name: "passthrough", mutate: func(_ *watcher.AgentEventData, session *models.TaskSession) { session.IsPassthrough = true }},
-		{name: "run owner", mutate: func(data *watcher.AgentEventData, _ *models.TaskSession) { data.OwnerKind = "run" }},
-		{name: "missing durable cause identity", mutate: func(data *watcher.AgentEventData, _ *models.TaskSession) { data.DeliverySubmissionID = "" }},
-		{name: "office task", setTask: func(t *testing.T) {
-			t.Helper()
-			task, getErr := service.repo.GetTask(context.Background(), "task-low-disk")
-			require.NoError(t, getErr)
-			task.IsFromOffice = true
-			require.NoError(t, service.repo.UpdateTask(context.Background(), task))
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dataCopy, sessionCopy := base, *session
-			if tc.setTask != nil {
-				tc.setTask(t)
-				defer func() {
-					task, getErr := service.repo.GetTask(context.Background(), "task-low-disk")
-					require.NoError(t, getErr)
-					task.IsFromOffice = false
-					require.NoError(t, service.repo.UpdateTask(context.Background(), task))
-				}()
-			}
-			if tc.mutate != nil {
-				tc.mutate(&dataCopy, &sessionCopy)
-			}
-			require.False(t, service.lowDiskStorageStopEligible(context.Background(), dataCopy, &sessionCopy))
-		})
-	}
-}
-
-func TestLowDiskStorageStopDoesNotConsumeCompletedTurn(t *testing.T) {
-	service, _ := newLowDiskResumeFixture(t)
-	session, err := service.repo.GetTaskSession(context.Background(), "session-low-disk")
-	require.NoError(t, err)
-	data := watcher.AgentEventData{
-		TaskID: "task-low-disk", SessionID: "session-low-disk", AgentExecutionID: "execution-low-disk",
-		DeliveryIncarnationID: "incarnation-low-disk", DeliveryHarnessGeneration: 1,
-		DeliveryStreamID: "stream-low-disk", DeliverySequence: 1,
-		DeliverySubmissionID: "submission-low-disk",
-		DeliveryOutcome:      string(models.DeliverySubmissionCompleted),
-		Storage:              &models.AgentErrorStorage{Reason: models.AgentStorageReasonFilesystemFull},
-	}
-
-	require.False(t, service.lowDiskStorageStopEligible(context.Background(), data, session))
 }

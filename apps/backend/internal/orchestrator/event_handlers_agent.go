@@ -2096,6 +2096,24 @@ func (s *Service) executeQueuedMessageWithReservation(
 			return
 		}
 	}
+	if queuedMsg != nil && queuedMsg.Metadata != nil {
+		_, lowDiskContinuation := queuedMsg.Metadata[lowDiskResumeMetadataID]
+		if lowDiskContinuation {
+			current, err := s.lowDiskResumeQueueEntryCurrent(promptCtx, queuedMsg)
+			if err != nil {
+				allowFollowupDrain = false
+				s.logger.Warn("could not verify low-disk continuation authority before dispatch",
+					zap.String("session_id", reservedSessionID), zap.String("queue_id", queuedMsg.ID), zap.Error(err))
+				s.requeueMessageForReservation(promptCtx, reservation, queuedMsg, "low-disk-resume-authority-retry")
+				return
+			}
+			if !current {
+				allowFollowupDrain = false
+				s.discardSupersededLowDiskResumeQueueEntry(promptCtx, reservation, queuedMsg)
+				return
+			}
+		}
+	}
 	if _, managed := managedInputIDFromQueueMessage(queuedMsg); managed && queuedMsg.IsDeliveryAttempted() {
 		var identity messagequeue.QueueSessionIdentity
 		if reservation != nil {
@@ -2729,6 +2747,33 @@ func (s *Service) finishQueuedMessageExecution(
 	}
 }
 
+func (s *Service) discardSupersededLowDiskResumeQueueEntry(
+	ctx context.Context,
+	reservation *queuedDispatchReservation,
+	message *messagequeue.QueuedMessage,
+) {
+	if s.messageQueue == nil || message == nil {
+		return
+	}
+	var err error
+	if reservation != nil && reservation.identity.SessionIncarnationID != "" {
+		_, err = s.messageQueue.RemoveEntryForSession(ctx, reservation.identity, message.ID)
+	} else {
+		_, err = s.messageQueue.RemoveEntryWithEntry(ctx, message.SessionID, message.ID)
+	}
+	if err != nil && !errors.Is(err, messagequeue.ErrEntryNotFound) {
+		s.logger.Warn("failed to remove a superseded low-disk continuation from the session queue",
+			zap.String("session_id", message.SessionID), zap.String("queue_id", message.ID), zap.Error(err))
+		s.requeueMessageForReservation(context.WithoutCancel(ctx), reservation, message, "low-disk-resume-revoked")
+		return
+	}
+	if reservation != nil && reservation.identity.SessionIncarnationID != "" {
+		s.publishQueueStatusEventForIdentity(ctx, reservation.identity)
+	} else {
+		s.publishQueueStatusEvent(ctx, message.SessionID)
+	}
+}
+
 func (s *Service) recoverSupersededWorkflowPromptHandoff(
 	ctx context.Context,
 	queuedMsg *messagequeue.QueuedMessage,
@@ -3277,7 +3322,6 @@ func (s *Service) handleAgentCompletedLocked(ctx context.Context, data watcher.A
 		if settleErr == nil {
 			s.drainQueuedAfterLowDiskStorageStop(ctx, data.TaskID, data.SessionID)
 		}
-		go s.cleanupAgentExecution(data.AgentExecutionID, data.TaskID, data.SessionID)
 		return
 	}
 

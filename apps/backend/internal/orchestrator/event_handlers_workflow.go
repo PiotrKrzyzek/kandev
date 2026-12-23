@@ -1,9544 +1,2601 @@
-package orchestrator
-
-import (
-	"context"
-	"crypto/sha256"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"reflect"
-	"strconv"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
-
-	"go.uber.org/zap"
-
-	"github.com/kandev/kandev/internal/agent/agents"
-	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
-	"github.com/kandev/kandev/internal/entityrefs"
-	"github.com/kandev/kandev/internal/events"
-	"github.com/kandev/kandev/internal/events/bus"
-	"github.com/kandev/kandev/internal/orchestrator/executor"
-	"github.com/kandev/kandev/internal/orchestrator/messagequeue"
-	"github.com/kandev/kandev/internal/orchestrator/watcher"
-	runsservice "github.com/kandev/kandev/internal/runs/service"
-	"github.com/kandev/kandev/internal/steptelemetry"
-	"github.com/kandev/kandev/internal/sysprompt"
-	"github.com/kandev/kandev/internal/task/models"
-	"github.com/kandev/kandev/internal/task/repository/repoerrors"
-	workflowadapters "github.com/kandev/kandev/internal/workflow/adapters"
-	"github.com/kandev/kandev/internal/workflow/engine"
-	wfmodels "github.com/kandev/kandev/internal/workflow/models"
-	workflowmove "github.com/kandev/kandev/internal/workflow/move"
-	"github.com/kandev/kandev/internal/workflow/stepentry"
-	v1 "github.com/kandev/kandev/pkg/api/v1"
-)
-
-// workflowMoveMarkerOptionsKey is the sub-key under the transient
-// workflow_move_pending task marker that stores the encoded one-shot entry
-// options. It must match the writer in task/service (workflowMoveOptionsKey).
-const workflowMoveMarkerOptionsKey = "options"
-
-type turnCompletionCause string
-
-var (
-	errDeferredMoveAlreadyApplied           = errors.New("deferred move already applied")
-	errDeferredMoveSourceChanged            = errors.New("deferred move source changed")
-	errReusableSessionNoLongerActive        = errors.New("reusable session is no longer active")
-	errWorkflowAutoStartSessionTerminalized = errors.New("workflow auto-start session terminalized")
-	errContextResetCancellationConflict     = errors.New("context reset cancellation is already in progress")
-	errSessionAttachmentTransferUnavailable = errors.New("session attachment transfer service is unavailable")
-)
-
-const (
-	workflowResetFailureCode    = "workflow_context_reset_failed"
-	workflowResetFailureMessage = "Context reset failed. The workflow step prompt did not start."
-)
-
-// workflowResetFailureCleanupTimeout bounds each failure-settlement stage. It
-// remains a variable so tests can force a persistence timeout without waiting
-// for the production budget.
-var workflowResetFailureCleanupTimeout = 5 * time.Second
-
-func sessionAttachmentTransfererAvailable(transfer SessionAttachmentTransferer) bool {
-	if transfer == nil {
-		return false
-	}
-	value := reflect.ValueOf(transfer)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return !value.IsNil()
-	default:
-		return true
-	}
-}
-
-type workflowAutoStartSessionTerminalizedError struct {
-	state models.TaskSessionState
-}
-
-func (e *workflowAutoStartSessionTerminalizedError) Error() string {
-	return errWorkflowAutoStartSessionTerminalized.Error()
-}
-
-func (e *workflowAutoStartSessionTerminalizedError) Unwrap() error {
-	return errWorkflowAutoStartSessionTerminalized
-}
-
-func newWorkflowAutoStartSessionTerminalizedError(session *models.TaskSession) error {
-	var state models.TaskSessionState
-	if session != nil {
-		state = session.State
-	}
-	return &workflowAutoStartSessionTerminalizedError{state: state}
-}
-
-func workflowAutoStartWasCancelled(err error) bool {
-	var terminalized *workflowAutoStartSessionTerminalizedError
-	return errors.As(err, &terminalized) && terminalized.state == models.TaskSessionStateCancelled
-}
-
-type taskMetadataKeyRemover interface {
-	RemoveTaskMetadataKey(context.Context, string, string) (bool, error)
-}
-
-type manualMoveLifecycleMarkerCleaner interface {
-	ClearManualMoveLifecycleMarkersIfCompleted(context.Context, string, time.Time) (bool, error)
-}
-
-type taskMetadataKeySetter interface {
-	SetTaskMetadataKey(context.Context, string, string, interface{}) error
-}
-
-type taskMetadataKeySetterIfNoActiveSession interface {
-	SetTaskMetadataKeyIfNoActiveSession(context.Context, string, string, interface{}) (bool, error)
-}
-
-// taskMetadataCarryTaker is the compare-and-swap claim behind the
-// completion-handoff carry token. A repository that lacks it degrades to
-// today's behavior (no handoff delivered) rather than erroring.
-type taskMetadataCarryTaker interface {
-	TakeTaskMetadataKeyIfDestinationStep(
-		ctx context.Context, taskID, key, expectedStepID, expectedStamp string,
-	) (json.RawMessage, bool, error)
-}
-
-type lifecycleTaskMetadataLister interface {
-	ListTasksWithMetadataKey(context.Context, string) ([]*models.Task, error)
-}
-
-type taskMovedLifecyclePrerequisites struct {
-	session    *models.TaskSession
-	fromStep   *wfmodels.WorkflowStep
-	targetStep *wfmodels.WorkflowStep
-}
-
-const (
-	turnCompletionCauseAgentTurn        turnCompletionCause = "agent_turn"
-	turnCompletionCauseUserCancellation turnCompletionCause = "user_cancellation"
-)
-
-// processOnTurnComplete processes the on_turn_complete events for the current step.
-// Returns true if a transition occurred (step change happened).
-func (s *Service) processOnTurnComplete(ctx context.Context, task *models.Task, session *models.TaskSession) bool {
-	return s.processOnTurnCompleteWithCause(ctx, task, session, turnCompletionCauseAgentTurn)
-}
-
-func (s *Service) processOnTurnCompleteWithCause(
-	ctx context.Context,
-	task *models.Task,
-	session *models.TaskSession,
-	cause turnCompletionCause,
-) bool {
-	if s.shouldSkipLegacyTurnCompletion(task, session, cause) {
-		return false
-	}
-
-	taskID := task.ID
-	sessionID := session.ID
-	currentStep, ok := s.loadLegacyTurnCompletionStep(ctx, task, session)
-	if !ok || !s.shouldRunLegacyTurnCompletion(ctx, task, session, currentStep, cause) {
-		return false
-	}
-
-	ctx = s.withStepCompletionEntryGuard(ctx, taskID, session, currentStep, cause)
-
-	// Process side-effect actions first, then find the first transition action
-	transitionAction := s.processTurnCompleteActions(ctx, session, currentStep)
-
-	// If no transition action found, just apply side effects and wait
-	if transitionAction == nil {
-		s.setSessionWaitingForInput(ctx, taskID, sessionID, session)
-		return false
-	}
-	targetStepID, ok := s.resolveTransitionTargetStep(ctx, taskID, sessionID, currentStep, transitionAction)
-	if !ok {
-		return false
-	}
-	if cause == turnCompletionCauseUserCancellation {
-		ctx = cancellationTransitionAttribution(ctx)
-	}
-	transitionCapture := &workflowTransitionErrorCapture{}
-	s.executeStepTransition(withWorkflowTransitionErrorCapture(ctx, transitionCapture), taskID, sessionID, currentStep, targetStepID, true)
-	return transitionCapture.err == nil
-}
-
-func (s *Service) shouldSkipLegacyTurnCompletion(
-	task *models.Task,
-	session *models.TaskSession,
-	cause turnCompletionCause,
-) bool {
-	if task == nil || session == nil || session.ID == "" || s.workflowStepGetter == nil {
-		return true
-	}
-	if cause != turnCompletionCauseUserCancellation {
-		return false
-	}
-	if isTerminalSessionState(session.State) {
-		return true
-	}
-	if task.IsEphemeral || task.IsFromOffice || taskArchived(task) {
-		s.logger.Debug("skipping user cancellation completion for ineligible task",
-			zap.String("task_id", task.ID))
-		return true
-	}
-	return false
-}
-
-func (s *Service) loadLegacyTurnCompletionStep(
-	ctx context.Context,
-	task *models.Task,
-	session *models.TaskSession,
-) (*wfmodels.WorkflowStep, bool) {
-	if task.WorkflowStepID == "" {
-		s.logger.Debug("task has no workflow step, skipping transition",
-			zap.String("session_id", session.ID))
-		return nil, false
-	}
-	currentStep, err := s.workflowStepGetter.GetStep(ctx, task.WorkflowStepID)
-	if err != nil || currentStep == nil {
-		s.logger.Warn("failed to get workflow step for transition",
-			zap.String("workflow_step_id", task.WorkflowStepID),
-			zap.Error(err))
-		return nil, false
-	}
-	return currentStep, true
-}
-
-func (s *Service) shouldRunLegacyTurnCompletion(
-	ctx context.Context,
-	task *models.Task,
-	session *models.TaskSession,
-	currentStep *wfmodels.WorkflowStep,
-	cause turnCompletionCause,
-) bool {
-	if len(currentStep.Events.OnTurnComplete) == 0 {
-		s.logger.Debug("step has no on_turn_complete actions, waiting for user",
-			zap.String("step_id", currentStep.ID),
-			zap.String("step_name", currentStep.Name))
-		s.setSessionWaitingForInput(ctx, task.ID, session.ID, session)
-		return false
-	}
-	if cause == turnCompletionCauseUserCancellation && !currentStep.CancelTriggersTurnComplete {
-		s.logger.Debug("user cancellation completion is disabled for step",
-			zap.String("step_id", currentStep.ID),
-			zap.String("step_name", currentStep.Name))
-		return false
-	}
-	if s.turnCompleteBlockedByUserInput(ctx, task.ID, session.ID, session) {
-		return false
-	}
-	if cause != turnCompletionCauseUserCancellation && currentStep.AutoAdvanceRequiresSignal {
-		_, has := s.matchingStepCompletionSignal(ctx, task.ID, currentStep.ID, session)
-		if !has {
-			s.logger.Debug("on_turn_complete gated on explicit signal (legacy path)",
-				zap.String("step_id", currentStep.ID))
-			s.setSessionWaitingForInput(ctx, task.ID, session.ID, session)
-			return false
-		}
-	}
-	return true
-}
-
-func (s *Service) resolveTransitionTargetStep(ctx context.Context, taskID, sessionID string, currentStep *wfmodels.WorkflowStep, action *wfmodels.OnTurnCompleteAction) (string, bool) {
-	switch action.Type {
-	case wfmodels.OnTurnCompleteMoveToNext:
-		nextStep, err := s.workflowStepGetter.GetNextStepByPosition(ctx, currentStep.WorkflowID, currentStep.Position)
-		if err != nil {
-			s.logger.Warn("failed to get next step by position",
-				zap.String("workflow_id", currentStep.WorkflowID),
-				zap.Int("current_position", currentStep.Position),
-				zap.Error(err))
-			s.setSessionWaitingForInput(ctx, taskID, sessionID)
-			return "", false
-		}
-		if nextStep == nil {
-			s.logger.Debug("no next step found (last step), staying", zap.String("step_name", currentStep.Name))
-			s.setSessionWaitingForInput(ctx, taskID, sessionID)
-			return "", false
-		}
-		return nextStep.ID, true
-	case wfmodels.OnTurnCompleteMoveToPrevious:
-		prevStep, err := s.workflowStepGetter.GetPreviousStepByPosition(ctx, currentStep.WorkflowID, currentStep.Position)
-		if err != nil {
-			s.logger.Warn("failed to get previous step by position",
-				zap.String("workflow_id", currentStep.WorkflowID),
-				zap.Int("current_position", currentStep.Position),
-				zap.Error(err))
-			s.setSessionWaitingForInput(ctx, taskID, sessionID)
-			return "", false
-		}
-		if prevStep == nil {
-			s.logger.Debug("no previous step found (first step), staying", zap.String("step_name", currentStep.Name))
-			s.setSessionWaitingForInput(ctx, taskID, sessionID)
-			return "", false
-		}
-		return prevStep.ID, true
-	case wfmodels.OnTurnCompleteMoveToStep:
-		var targetStepID string
-		if action.Config != nil {
-			if sid, ok := action.Config["step_id"].(string); ok {
-				targetStepID = sid
-			}
-		}
-		if targetStepID == "" {
-			s.logger.Warn("move_to_step action missing step_id config", zap.String("step_id", currentStep.ID))
-			s.setSessionWaitingForInput(ctx, taskID, sessionID)
-			return "", false
-		}
-		return targetStepID, true
-	}
-	return "", false
-}
-
-// processOnTurnStart processes the on_turn_start events for the current step.
-// This is called when a user sends a message. Returns true if a transition occurred.
-func (s *Service) processOnTurnStart(ctx context.Context, task *models.Task, session *models.TaskSession) bool {
-	transitioned, _ := s.processOnTurnStartWithBeforeTransition(ctx, task, session, nil, false)
-	return transitioned
-}
-
-func (s *Service) processOnTurnStartWithBeforeTransition(
-	ctx context.Context,
-	task *models.Task,
-	session *models.TaskSession,
-	beforeTransition func() error,
-	strictEvaluation bool,
-) (bool, error) {
-	if session.ID == "" || s.workflowStepGetter == nil || task.WorkflowStepID == "" {
-		return false, nil
-	}
-
-	currentStep, transitionAction, found, err := s.findOnTurnStartTransitionAction(
-		ctx, task.WorkflowStepID, strictEvaluation,
-	)
-	if err != nil || !found {
-		return false, err
-	}
-	targetStepID, ok, resolveErr := s.resolveTurnStartTargetStep(ctx, currentStep, transitionAction)
-	if resolveErr != nil && strictEvaluation {
-		return false, resolveErr
-	}
-	if !ok {
-		return false, nil
-	}
-	if beforeTransition != nil {
-		if err := beforeTransition(); err != nil {
-			return false, err
-		}
-	}
-
-	s.logger.Info("on_turn_start triggered step transition",
-		zap.String("task_id", task.ID),
-		zap.String("session_id", session.ID),
-		zap.String("from_step", currentStep.Name),
-		zap.String("action", string(transitionAction.Type)))
-
-	// Execute the step transition WITHOUT triggering on_enter auto-start
-	// (user is about to send a message, the prompt will come from them)
-	s.executeStepTransition(ctx, task.ID, session.ID, currentStep, targetStepID, false)
-	return true, nil
-}
-
-func (s *Service) findOnTurnStartTransitionAction(
-	ctx context.Context,
-	workflowStepID string,
-	strictEvaluation bool,
-) (*wfmodels.WorkflowStep, *wfmodels.OnTurnStartAction, bool, error) {
-	currentStep, err := s.loadOnTurnStartStep(ctx, workflowStepID, strictEvaluation)
-	if err != nil || currentStep == nil || len(currentStep.Events.OnTurnStart) == 0 {
-		return nil, nil, false, err
-	}
-	for i := range currentStep.Events.OnTurnStart {
-		action := &currentStep.Events.OnTurnStart[i]
-		if isTurnStartTransitionAction(action) {
-			return currentStep, action, true, nil
-		}
-	}
-	return nil, nil, false, nil
-}
-
-func (s *Service) loadOnTurnStartStep(
-	ctx context.Context,
-	workflowStepID string,
-	strictEvaluation bool,
-) (*wfmodels.WorkflowStep, error) {
-	currentStep, err := s.workflowStepGetter.GetStep(ctx, workflowStepID)
-	if err == nil && currentStep != nil {
-		return currentStep, nil
-	}
-	if strictEvaluation {
-		if err != nil {
-			return nil, fmt.Errorf("load on_turn_start workflow step %q: %w", workflowStepID, err)
-		}
-		return nil, fmt.Errorf("load on_turn_start workflow step %q: step is nil", workflowStepID)
-	}
-	s.logger.Warn("failed to get workflow step for on_turn_start",
-		zap.String("workflow_step_id", workflowStepID),
-		zap.Error(err))
-	return nil, nil
-}
-
-func isTurnStartTransitionAction(action *wfmodels.OnTurnStartAction) bool {
-	switch action.Type {
-	case wfmodels.OnTurnStartMoveToNext, wfmodels.OnTurnStartMoveToPrevious, wfmodels.OnTurnStartMoveToStep:
-		return true
-	default:
-		return false
-	}
-}
-
-// ProcessOnTurnStartResult reports whether the initiating prompt must wait for
-// WIP admission before it can be delivered.
-type ProcessOnTurnStartResult struct {
-	Queued bool
-}
-
-// ProcessOnTurnStart is the public API for triggering on_turn_start events.
-// Called by message handlers before sending a prompt to the agent.
-func (s *Service) ProcessOnTurnStart(ctx context.Context, taskID, sessionID string) (ProcessOnTurnStartResult, error) {
-	return s.processOnTurnStartAdmission(ctx, taskID, sessionID, false)
-}
-
-func (s *Service) processOnTurnStartAdmission(
-	ctx context.Context,
-	taskID, sessionID string,
-	strict bool,
-) (ProcessOnTurnStartResult, error) {
-	lock, release := s.acquireCancelInFlightGuard(sessionID)
-	defer release()
-	lock.Lock()
-	defer lock.Unlock()
-	return s.processOnTurnStartAdmissionWithGuard(ctx, taskID, sessionID, strict, lock, true)
-}
-
-func (s *Service) processOnTurnStartAdmissionWithGuard(
-	ctx context.Context,
-	taskID, sessionID string,
-	strict bool,
-	lock *cancelInFlightMutex,
-	waitForCancellation bool,
-) (ProcessOnTurnStartResult, error) {
-	ctx = withWorkflowProfileSwitchGuardHeld(ctx, sessionID, "")
-	if waitForCancellation {
-		if err := s.waitForCancellationWithGuard(ctx, sessionID, lock.Unlock, lock.Lock); err != nil {
-			return ProcessOnTurnStartResult{}, err
-		}
-	} else if s.currentCancellation(sessionID) != nil {
-		return ProcessOnTurnStartResult{}, executor.ErrExecutionAlreadyRunning
-	}
-
-	session, err := s.prepareOnTurnStartSession(ctx, taskID, sessionID)
-	if err != nil {
-		return ProcessOnTurnStartResult{}, err
-	}
-	if err := s.evaluateOnTurnStartWorkflow(ctx, taskID, session, strict); err != nil {
-		return ProcessOnTurnStartResult{}, err
-	}
-	return s.onTurnStartTaskAdmission(ctx, taskID)
-}
-
-func (s *Service) prepareOnTurnStartSession(
-	ctx context.Context,
-	taskID, sessionID string,
-) (*models.TaskSession, error) {
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("load session for on_turn_start: %w", err)
-	}
-	s.clearInitialCreatePromptPassthroughForAcceptedUserTurn(ctx, session)
-	if isTerminalSessionState(session.State) {
-		return nil, &executor.SessionStateSupersededError{SessionID: session.ID, State: session.State}
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		return nil, fmt.Errorf("load task for on_turn_start: %w", err)
-	}
-	if task != nil && task.State == v1.TaskStateCompleted && !models.IsCompletionFollowUpSession(session.Metadata) {
-		if err := s.repo.SetSessionMetadataKey(ctx, session.ID, models.SessionMetaKeyCompletionFollowUp, true); err != nil {
-			return nil, fmt.Errorf("mark completed task follow-up: %w", err)
-		}
-		if session.Metadata == nil {
-			session.Metadata = make(map[string]interface{})
-		}
-		session.Metadata[models.SessionMetaKeyCompletionFollowUp] = true
-	}
-	// A fresh user message re-opens a step when its pending signal has not yet
-	// triggered a transition.
-	s.clearPendingStepSignal(ctx, session)
-	return session, nil
-}
-
-func (s *Service) evaluateOnTurnStartWorkflow(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	strict bool,
-) error {
-	if strict {
-		if _, err := s.processOnTurnStartViaEngineResult(ctx, taskID, session); err != nil {
-			return fmt.Errorf("evaluate on_turn_start: %w", err)
-		}
-		return nil
-	}
-	s.processOnTurnStartViaEngine(ctx, taskID, session)
-	return nil
-}
-
-func (s *Service) onTurnStartTaskAdmission(ctx context.Context, taskID string) (ProcessOnTurnStartResult, error) {
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		// Do not let a read race turn an unknown admission state into an
-		// immediate prompt. The caller can retry after reconciliation.
-		return ProcessOnTurnStartResult{Queued: true}, fmt.Errorf("load task admission after on_turn_start: %w", err)
-	}
-	return ProcessOnTurnStartResult{
-		Queued: task != nil && !task.WIPAdmitted && task.QueuedForStepID != "",
-	}, nil
-}
-
-// executeStepTransition moves a task/session from one step to another.
-// If triggerOnEnter is true, on_enter actions (like auto_start_agent) are processed.
-// If false, only the step change is applied (used for on_turn_start where the user is about to send a message).
-func (s *Service) executeStepTransition(ctx context.Context, taskID, sessionID string, fromStep *wfmodels.WorkflowStep, toStepID string, triggerOnEnter bool) {
-	settleFailedTransitionSession := func(transitionErr error) {
-		recordWorkflowTransitionError(ctx, transitionErr)
-		if triggerOnEnter {
-			s.setSessionWaitingForInput(ctx, taskID, sessionID)
-			return
-		}
-		s.reportWorkflowTurnStartPreparationError(
-			ctx,
-			taskID,
-			sessionID,
-			s.prepareWorkflowTurnStartSessionState(ctx, taskID, sessionID),
-		)
-	}
-	// Get the target step
-	targetStep, err := s.workflowStepGetter.GetStep(ctx, toStepID)
-	if err != nil {
-		s.markStepCompletionBlocked(ctx, taskID, fromStep.ID, sessionID, models.StepCompletionReasonDestinationUnavailable)
-		s.logger.Warn("failed to get target workflow step",
-			zap.String("target_step_id", toStepID),
-			zap.Error(err))
-		settleFailedTransitionSession(err)
-		return
-	}
-
-	// Get the task to update its workflow step
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.logger.Warn("failed to get task for workflow transition",
-			zap.String("task_id", taskID),
-			zap.Error(err))
-		settleFailedTransitionSession(err)
-		return
-	}
-	// Atomically admit the target step before exit side effects. A full target
-	// is represented as a durable destination queue entry instead of a failed
-	// transition.
-	oldState := task.State
-	task.WorkflowStepID = toStepID
-	task.UpdatedAt = time.Now().UTC()
-	// Capture the completion signal before admission and carry its handoff on
-	// the same task snapshot. A queued destination can be promoted immediately
-	// after this write, so a post-commit metadata write would leave a race where
-	// the first prompt starts without its handoff.
-	var consumedSignal *models.PendingStepCompletionSignal
-	signalSession, signalErr := s.repo.GetTaskSession(ctx, sessionID)
-	if signalErr != nil {
-		s.logger.Warn("failed to load session for step handoff carry",
-			zap.String("session_id", sessionID), zap.Error(signalErr))
-	} else if triggerOnEnter && signalSession != nil {
-		if signal, has := s.matchingStepCompletionSignal(ctx, taskID, fromStep.ID, signalSession); has {
-			consumedSignal = signal
-		}
-		setStepHandoffCarryMetadata(task, toStepID, consumedSignal)
-	}
-	// executeStepTransition's two callers are always a genuine session turn:
-	// on_turn_complete (triggerOnEnter=true) or on_turn_start (false).
-	legacyTrigger := engine.TriggerOnTurnStart
-	if triggerOnEnter {
-		legacyTrigger = engine.TriggerOnTurnComplete
-	}
-	transitionCtx := engineTransitionAttribution(ctx, sessionID, legacyTrigger)
-	fromStepID := ""
-	if fromStep != nil {
-		fromStepID = fromStep.ID
-	}
-	applied, err := s.updateTransitionTaskWithCapacityAndEffect(transitionCtx, task, fromStepID, targetStep)
-	if err != nil {
-		s.recordCompletionGateRefusal(ctx, taskID, fromStepID, sessionID, err)
-		s.logger.Warn("workflow transition rejected or failed",
-			zap.String("task_id", taskID),
-			zap.String("from_step", fromStep.Name),
-			zap.String("to_step", targetStep.Name),
-			zap.Error(err))
-		settleFailedTransitionSession(err)
-		return
-	}
-	if !applied {
-		if models.WorkflowStepCompletionOwnsHandoff(transitionCtx, taskID, fromStepID) {
-			if signalSession != nil && consumedSignal != nil {
-				s.clearConsumedStepSignal(ctx, signalSession)
-			}
-			s.setSessionWaitingForInput(ctx, taskID, sessionID)
-		}
-		return
-	}
-	s.clearLowDiskResumeForTaskStep(ctx, taskID, fromStepID)
-	if !triggerOnEnter {
-		markWorkflowTurnStartApplied(ctx, sessionID)
-	}
-	queued := task.QueuedForStepID != ""
-
-	// Process on_exit only after the transition is durably admitted. Reload the
-	// session so side effects use the same fresh snapshot as the old path; the
-	// earlier signal snapshot was needed only to make carry part of admission.
-	exitSession, exitErr := s.repo.GetTaskSession(ctx, sessionID)
-	if exitErr != nil {
-		s.logger.Warn("failed to load session for on_exit",
-			zap.String("session_id", sessionID), zap.Error(exitErr))
-	} else if exitSession != nil {
-		s.processOnExit(ctx, taskID, exitSession, fromStep)
-	}
-
-	// Publish task updated event via the task service so the payload carries
-	// the full context (session counts, primary session, repositories).
-	s.publishTaskUpdated(ctx, task)
-	if task.State == v1.TaskStateCompleted && task.State != oldState {
-		s.publishTaskStateChanged(ctx, task, oldState)
-		s.processParentChildrenCompletedForTaskState(ctx, taskID, task.State)
-	}
-	if !queued {
-		s.processParentChildrenCompletedForTerminalStepMove(ctx, taskID, toStepID)
-	}
-
-	s.logger.Info("workflow transition completed",
-		zap.String("task_id", taskID),
-		zap.String("session_id", sessionID),
-		zap.String("from_step", fromStep.Name),
-		zap.String("to_step", targetStep.Name),
-		zap.Bool("trigger_on_enter", triggerOnEnter))
-
-	if s.workflowStore != nil {
-		s.workflowStore.pullNextTaskOnVacate(ctx, fromStep.ID, taskID)
-	}
-
-	// A queued transition still commits: the task's step already changed
-	// above, only entry into it is deferred until a queue promotion admits
-	// the task. So the audit row and any handoff carry token are captured
-	// here, before the queued check below returns â€” a later promotion
-	// dispatches through StartSessionForWorkflowStep, which claims the token
-	// itself and has no other way to learn one was ever written. Only the
-	// triggerOnEnter=true (legacy on_turn_complete) branch could have
-	// consumed a signal; the on_turn_start branch records with no signal
-	// metadata and never touches the token.
-	trigger := wfmodels.StepTransitionTriggerTurnStart
-	if triggerOnEnter {
-		trigger = wfmodels.StepTransitionTriggerAutoComplete
-	}
-	s.recordAutoStepTransition(ctx, sessionID, fromStep.ID, toStepID, consumedSignal, trigger)
-	if queued {
-		if triggerOnEnter {
-			if signalSession != nil {
-				s.clearConsumedStepSignal(ctx, signalSession)
-			}
-			s.setSessionWaitingForInput(ctx, taskID, sessionID)
-		} else {
-			s.reportWorkflowTurnStartPreparationError(
-				ctx,
-				taskID,
-				sessionID,
-				s.prepareWorkflowTurnStartSessionState(ctx, taskID, sessionID),
-			)
-		}
-		return
-	}
-
-	if triggerOnEnter {
-		// ADR 0015 â€” clear any pending completion-signal bag for the
-		// step we just left. Only on_turn_complete transitions trigger
-		// gating, so the triggerOnEnter=true branch is the only one
-		// that could have consumed a signal; on_turn_start moves leave
-		// the bag alone (it's still tied to an unsignaled step we have
-		// not left). The session struct isn't used after this point,
-		// so skip the extra GetTaskSession round-trip and write
-		// straight to the DB by session_id.
-		if signalSession != nil {
-			s.clearConsumedStepSignal(ctx, signalSession)
-		}
-		// Automated transitions always clear review: the agent just completed
-		// a turn, so any pending review from a prior step is stale regardless
-		// of whether the new step has auto_start_agent. Match the engine path's
-		// asynchronous on_enter dispatch: terminal-event handlers own the
-		// session cancel guard through this transition, and inline auto-start
-		// would re-enter that non-reentrant guard from PromptTask.
-		go s.finalizeStepEnter(
-			context.WithoutCancel(ctx),
-			taskID,
-			sessionID,
-			targetStep,
-			task.Description,
-			true,
-			fromStep,
-		)
-	} else {
-		// on_turn_start transitions: user is about to send a message, no on_enter needed.
-		// However, we still need to switch the agent profile if the target step requires
-		// a different one â€” the user's prompt should go to the correct agent.
-		currentSession, err := s.repo.GetTaskSession(ctx, sessionID)
-		if err != nil {
-			s.reportWorkflowTurnStartPreparationError(
-				ctx,
-				taskID,
-				sessionID,
-				fmt.Errorf("load session for workflow profile switch: %w", err),
-			)
-			return
-		}
-		if currentSession == nil {
-			s.reportWorkflowTurnStartPreparationError(
-				ctx,
-				taskID,
-				sessionID,
-				fmt.Errorf("load session for workflow profile switch: session %q is nil", sessionID),
-			)
-			return
-		}
-		effectiveSession, _, prepareErr := s.prepareWorkflowStepSession(
-			ctx, taskID, currentSession, targetStep, fromStep,
-		)
-		if prepareErr != nil {
-			s.reportWorkflowTurnStartPreparationError(ctx, taskID, currentSession.ID, prepareErr)
-			return
-		}
-		if effectiveSession == nil || effectiveSession.ID == "" {
-			s.reportWorkflowTurnStartPreparationError(
-				ctx,
-				taskID,
-				sessionID,
-				fmt.Errorf("workflow profile preparation returned no turn-start recipient"),
-			)
-			return
-		}
-		markWorkflowTurnStartRecipient(ctx, effectiveSession.ID)
-		s.reportWorkflowTurnStartPreparationError(
-			ctx,
-			taskID,
-			effectiveSession.ID,
-			s.prepareWorkflowTurnStartSessionState(ctx, taskID, effectiveSession.ID),
-		)
-	}
-}
-
-func (s *Service) updateTransitionTaskWithCapacity(
-	ctx context.Context,
-	task *models.Task,
-	fromStepID string,
-	targetStep *wfmodels.WorkflowStep,
-) error {
-	_, err := s.updateTransitionTaskWithCapacityAndEffect(ctx, task, fromStepID, targetStep)
-	return err
-}
-
-func (s *Service) updateTransitionTaskWithCapacityAndEffect(
-	ctx context.Context,
-	task *models.Task,
-	fromStepID string,
-	targetStep *wfmodels.WorkflowStep,
-) (bool, error) {
-	if _, guarded := models.WorkflowStepTransitionGuardFromContext(ctx, task.ID, fromStepID); guarded {
-		return guardedStepCompletionMove(ctx, s.repo, task, fromStepID, targetStep)
-	}
-
-	if targetStep == nil {
-		return true, s.repo.UpdateTaskPreservingDeferredLaunch(ctx, task)
-	}
-	if effect := workflowEffectFromContext(ctx); effect != nil {
-		if effectRepo, ok := s.repo.(workflowMoveAdmissionEffectRepository); ok {
-			_, applied, err := effectRepo.UpdateTaskWithWorkflowStepAdmissionAndEffect(
-				ctx, task, fromStepID, targetStep.ID, targetStep.WIPLimit, effect,
-			)
-			return applied, err
-		}
-	}
-	if appliedRepo, ok := s.repo.(workflowMoveAdmissionAppliedRepository); ok {
-		_, applied, err := appliedRepo.UpdateTaskWithWorkflowStepAdmissionReportingApplied(ctx, task, fromStepID, targetStep.ID, targetStep.WIPLimit)
-		return applied, err
-	}
-	admissionRepo, ok := s.repo.(workflowMoveAdmissionRepository)
-	if !ok {
-		return false, fmt.Errorf("workflow step admission repository unavailable for step %s", targetStep.ID)
-	}
-	_, err := admissionRepo.UpdateTaskWithWorkflowStepAdmission(ctx, task, fromStepID, targetStep.ID, targetStep.WIPLimit)
-	return true, err
-}
-
-// engineTriggerIsSessionOriginated reports whether an engine.Trigger is
-// caused by a session's own turn (or an on_exit/on_enter reached through
-// one). Every other trigger â€” a children-completed rollup, a scheduled
-// evaluation, or any future non-session trigger â€” is system-caused even when
-// the call site had to resolve *a* session to satisfy the engine's
-// MachineState API shape, as processOnChildrenCompleted does.
-func engineTriggerIsSessionOriginated(trigger engine.Trigger) bool {
-	switch trigger {
-	case engine.TriggerOnTurnStart, engine.TriggerOnTurnComplete, engine.TriggerOnEnter, engine.TriggerOnExit:
-		return true
-	default:
-		return false
-	}
-}
-
-// engineTransitionAttribution wraps ctx with the engine_transition trigger.
-// An engine_transition is agent when it came from a session's turn
-// (on_turn_start, on_turn_complete, or an on_exit/on_enter reached through
-// one â€” the sessionID this function receives) and system when it came from a
-// non-session trigger such as a children-completed rollup or a scheduled
-// evaluation. Actor kind is decided by the engine trigger itself, not by
-// sessionID presence alone: on_children_completed always resolves a session
-// (the parent's active one) purely to satisfy the engine's MachineState API
-// shape, and that session did not cause the transition.
-//
-// Does not overwrite an attribution the caller already set explicitly (the
-// same outermost-caller-wins rule ApplyTransition uses) â€” executeStepTransition's
-// legacy on_turn_complete path pre-wraps ctx with cancellationTransitionAttribution
-// when the completion was forced by a cancellation, and that must survive.
-func engineTransitionAttribution(ctx context.Context, sessionID string, trigger engine.Trigger) context.Context {
-	if steptelemetry.HasTrigger(ctx) {
-		return ctx
-	}
-	attribution := steptelemetry.Attribution{Trigger: steptelemetry.TriggerEngineTransition, ActorKind: steptelemetry.ActorSystem}
-	if sessionID != "" && engineTriggerIsSessionOriginated(trigger) {
-		attribution.ActorKind = steptelemetry.ActorAgent
-		attribution.ActorID = sessionID
-		attribution.SessionID = sessionID
-	}
-	return steptelemetry.WithAttribution(ctx, attribution)
-}
-
-// cancellationTransitionAttribution wraps ctx with the user_cancellation
-// trigger for an on_turn_complete that only ran because a caller force-closed
-// the turn (turnCompletionCauseUserCancellation), rather than the turn
-// completing on its own â€” reached through the same code path an
-// engine_transition is, but not attributable to the session's agent. Actor
-// kind follows the same identity-on-context rule as manual_move: human with
-// the cancelling request's user ID when authenticated, system with no ID
-// otherwise. Deliberately does not set SessionID â€” the session is where the
-// cancellation landed, not who caused it.
-func cancellationTransitionAttribution(ctx context.Context) context.Context {
-	actorKind, actorID := steptelemetry.HumanOrSystemActor(ctx)
-	return steptelemetry.WithAttribution(ctx, steptelemetry.Attribution{
-		Trigger:   steptelemetry.TriggerUserCancellation,
-		ActorKind: actorKind,
-		ActorID:   actorID,
-	})
-}
-
-// handleTaskMoved handles manual task step changes (drag-and-drop, stepper "Move here").
-// It processes on_exit for the source step and on_enter for the target step,
-// including auto_start_agent, enable_plan_mode, and reset_agent_context.
-// When no session exists yet, it checks if the target step has auto_start_agent
-// and creates a new session via StartTask if needed.
-func (s *Service) handleTaskMoved(ctx context.Context, data watcher.TaskMovedEventData) {
-	if data.FromStepID == "" || data.ToStepID == "" {
-		s.logger.Debug("task.moved: skipping (missing step IDs)",
-			zap.String("task_id", data.TaskID))
-		return
-	}
-	if data.FromStepID != data.ToStepID {
-		s.clearLowDiskResumeForTaskStep(ctx, data.TaskID, data.FromStepID)
-	}
-
-	if s.workflowStepGetter == nil {
-		return
-	}
-	task, err := s.repo.GetTask(ctx, data.TaskID)
-	if err != nil || task == nil {
-		return
-	}
-	queued := data.QueuedForStepID != "" && !data.WIPAdmitted
-	manualBarrier := !queued && manualMoveLifecyclePending(task)
-	prerequisites, ok := s.loadTaskMovedLifecyclePrerequisites(ctx, data, queued, manualBarrier)
-	if !ok {
-		return
-	}
-	if queued {
-		if task.WorkflowStepID != data.ToStepID || task.QueuedForStepID != data.QueuedForStepID || task.WIPAdmitted {
-			return
-		}
-		if !s.ensureQueuedMoveExitDescriptor(ctx, task, data.FromStepID) {
-			return
-		}
-	} else if task.WorkflowStepID != data.ToStepID {
-		// The move event is published after the task write. A replay for a
-		// later move must not re-run the older destination lifecycle.
-		return
-	}
-	preparedAwaitingStart := prerequisites != nil && prerequisites.session != nil &&
-		s.isWorkspaceOnlyPreparedPrimary(ctx, prerequisites.session)
-	if s.queuePromotionBlockedByDependencies(
-		ctx, task, data, queued, manualBarrier, prerequisites, preparedAwaitingStart,
-	) {
-		return
-	}
-	queuePromotionToken := queuePromotionLifecycleToken(task)
-	if data.QueuePromotion && !s.claimMovedPromotion(ctx, task, data.StepTransitionID) {
-		return
-	}
-
-	if !queued {
-		s.processParentChildrenCompletedForTerminalStepMove(ctx, data.TaskID, data.ToStepID)
-	}
-
-	sessionlessEntry := data.SessionID == "" ||
-		(preparedAwaitingStart && models.HasStartWhenUnblockedIntent(task))
-	// No session yet â€” check if we need to create one via auto-start. A
-	// workspace-only prepared primary on a pending deferred start still awaits
-	// its first start and follows the same deferred-launch route.
-	if sessionlessEntry {
-		s.handleTaskMovedWithoutLoadedSession(ctx, data, task, prerequisites, queued, manualBarrier)
-		return
-	}
-
-	if prerequisites != nil && prerequisites.session != nil {
-		// A direct move can carry one-shot entry options on the transient
-		// marker. Overlay them onto the (pre-loaded) target step so the ordinary
-		// on_enter path applies the reset, profile, and appended instructions to
-		// the copy; the durable step is never mutated. Queued (not yet admitted)
-		// entries defer consumption until promotion, so skip them here.
-		targetStep := prerequisites.targetStep
-		if !queued {
-			if moveOptions := s.workflowMovePendingOptions(task); moveOptions != nil && targetStep != nil {
-				targetStep = workflowmove.OverlayStep(targetStep, moveOptions)
-				s.clearWorkflowMovePending(ctx, task.ID)
-			}
-		}
-		s.handleTaskMovedWithLoadedSession(ctx, data, prerequisites.session, prerequisites.fromStep, targetStep, manualBarrier, queuePromotionToken)
-		return
-	}
-	s.handleTaskMovedWithBarrier(ctx, data, manualBarrier, queuePromotionToken)
-}
-
-func (s *Service) handleTaskMovedWithoutLoadedSession(
-	ctx context.Context,
-	data watcher.TaskMovedEventData,
-	task *models.Task,
-	prerequisites *taskMovedLifecyclePrerequisites,
-	queued, manualBarrier bool,
-) {
-	if queued {
-		// A task without a session has no source-session side effect to
-		// run. Persist the completed no-op so promotion is not blocked by
-		// the queued-move barrier.
-		if s.persistQueuedMoveExitCompletion(ctx, task.ID) {
-			s.clearManualMoveLifecyclePending(ctx, task.ID)
-			s.continueQueuedMoveLifecycle(ctx, task.ID, data.FromStepID)
-		}
-		return
-	}
-	if manualBarrier {
-		if s.persistManualMoveLifecycleCompletion(ctx, task.ID) {
-			if err := s.continueManualMoveLifecycle(ctx, task.ID); err != nil {
-				s.logger.Warn("manual move lifecycle continuation failed",
-					zap.String("task_id", task.ID), zap.Error(err))
-			}
-		}
-		return
-	}
-	if prerequisites != nil && prerequisites.targetStep != nil {
-		s.autoStartTaskForLoadedStep(ctx, task, prerequisites.targetStep, "task.moved", data.QueuePromotion, data.StepTransitionID, false)
-		return
-	}
-	s.handleTaskMovedNoSession(ctx, data)
-}
-
-// queuePromotionBlockedByDependencies reports whether a move or feeder
-// promotion into an agent-start step must wait for task dependencies. The
-// gate runs before the promotion marker is claimed so a blocked or unreadable
-// dependency read preserves admission, the promotion descriptor, and the
-// deferred launch request for replay once resolution can proceed. A genuine
-// block with no saved launch request settles the current entry without
-// launching so a later lifecycle sweep cannot replay it into a start. Ordinary
-// active sessions keep their existing routing; a workspace-only prepared
-// primary still passes this gate before its first start.
-func (s *Service) queuePromotionBlockedByDependencies(
-	ctx context.Context,
-	task *models.Task,
-	data watcher.TaskMovedEventData,
-	queued, manualBarrier bool,
-	prerequisites *taskMovedLifecyclePrerequisites,
-	preparedAwaitingStart bool,
-) bool {
-	if task == nil || queued || manualBarrier {
-		return false
-	}
-	if data.QueuePromotion {
-		if data.SessionID != "" && !preparedAwaitingStart {
-			return false
-		}
-	} else if !preparedAwaitingStart {
-		return false
-	}
-	if prerequisites == nil || prerequisites.targetStep == nil ||
-		!workflowmove.ShouldAutoStartAgent(prerequisites.targetStep, nil) {
-		return false
-	}
-	blocked, gateErrored := s.dependencyBlocksAutoStart(ctx, task.ID, events.TaskMoved)
-	if !blocked {
-		return false
-	}
-	if !gateErrored {
-		s.settleBlockedQueuePromotionWithoutDeferredStart(ctx, task, data.StepTransitionID)
-	}
-	return true
-}
-
-func hasDeferredLaunchRequest(task *models.Task) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	if models.HasStartWhenUnblockedIntent(task) {
-		return true
-	}
-	record, ok := task.Metadata[models.MetaKeyDeferredLaunch].(map[string]interface{})
-	if !ok {
-		return false
-	}
-	profileID, _ := record["agent_profile_id"].(string)
-	return profileID != ""
-}
-
-// queuePromotionIsFeeder reports whether a pending promotion marker describes
-// a cross-step feeder promotion. Same-step promotions keep the marker source
-// equal to the task's current step.
-func queuePromotionIsFeeder(task *models.Task) bool {
-	if task == nil {
-		return false
-	}
-	sourceStepID := queuePromotionSourceStep(task)
-	return sourceStepID != "" && sourceStepID != task.WorkflowStepID
-}
-
-// claimQueuePromotionMarker claims the one-shot promotion marker for the entry
-// this delivery owns. Feeder promotions use the pinned transition identity so
-// an older replay cannot consume a marker replaced by a newer move; same-step
-// and legacy markers retain their existing key-only claim semantics.
-func (s *Service) claimQueuePromotionMarker(ctx context.Context, task *models.Task, deliveredEntryID int64) bool {
-	if !hasQueuePromotionPending(task) {
-		return false
-	}
-	if queuePromotionIsFeeder(task) {
-		entryID := queuePromotionStampedEntryID(queuePromotionLifecycleToken(task))
-		if entryID == 0 {
-			entryID = deliveredEntryID
-		}
-		return s.claimMovedPromotion(ctx, task, entryID)
-	}
-	return s.claimTaskEventMetadata(ctx, task, models.MetaKeyQueuePromotionPending)
-}
-
-// blockQueuePromotionForDependencies gates a sessionless promotion, or one
-// whose only active session is a workspace-only prepared primary, before its
-// marker is claimed. It returns the effective session and reports whether the
-// promotion must stop here.
-func (s *Service) blockQueuePromotionForDependencies(
-	ctx context.Context,
-	task *models.Task,
-	session *models.TaskSession,
-	deliveredEntryID int64,
-	autoStartOnCreateClaimed bool,
-) (*models.TaskSession, bool) {
-	preparedAwaitingStart := s.isWorkspaceOnlyPreparedPrimary(ctx, session)
-	if preparedAwaitingStart && models.HasStartWhenUnblockedIntent(task) {
-		// A workspace-only prepared primary has not started its first agent turn
-		// yet. Treat it as sessionless so the pending deferred start gates before
-		// claiming the promotion and reuses the prepared primary when eligible.
-		session = nil
-	}
-	if session != nil && !preparedAwaitingStart {
-		return session, false
-	}
-	blocked, gateErrored := s.dependencyBlocksAutoStart(ctx, task.ID, "task.queue_promoted")
-	if !blocked {
-		return session, false
-	}
-	// Promotion controls WIP admission, not dependency readiness. Keep the
-	// promotion lifecycle token and deferred launch intent intact for a genuine
-	// deferred start or an unreadable gate retry; a real block with no saved
-	// request settles the entry without launching.
-	if !gateErrored {
-		s.settleBlockedQueuePromotionWithoutDeferredStart(ctx, task, deliveredEntryID)
-	}
-	if autoStartOnCreateClaimed {
-		s.discardAutoStartOnCreate(ctx, task.ID, "task.queue_promoted")
-	}
-	return session, true
-}
-
-func (s *Service) settleBlockedQueuePromotionWithoutDeferredStart(
-	ctx context.Context, task *models.Task, deliveredEntryID int64,
-) {
-	if task == nil || !hasQueuePromotionPending(task) || hasDeferredLaunchRequest(task) {
-		return
-	}
-	if s.claimQueuePromotionMarker(ctx, task, deliveredEntryID) {
-		// One-shot move options belong to the settled entry; leaving the marker
-		// behind would reject the next optioned move after recovery has nothing
-		// left to dispatch.
-		s.clearWorkflowMovePending(ctx, task.ID)
-		s.logger.Debug("blocked queue promotion settled without launch",
-			zap.String("task_id", task.ID))
-	}
-}
-
-func (s *Service) claimMovedPromotion(ctx context.Context, task *models.Task, entryID int64) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	if entryID < 0 {
-		return false
-	}
-	if _, ok := task.Metadata[models.MetaKeyQueuePromotionPending]; !ok {
-		return false
-	}
-	claimer, ok := s.repo.(interface {
-		ClaimQueuePromotionEntry(context.Context, string, int64) (bool, error)
-	})
-	if !ok {
-		if entryID == 0 {
-			return s.claimTaskEventMetadata(ctx, task, models.MetaKeyQueuePromotionPending)
-		}
-		s.logger.Warn("task.moved: repository cannot claim a specific promotion entry", zap.String("task_id", task.ID))
-		return false
-	}
-	claimed, err := claimer.ClaimQueuePromotionEntry(ctx, task.ID, entryID)
-	if err != nil {
-		s.logger.Warn("task.moved: failed to claim promotion entry", zap.String("task_id", task.ID), zap.Error(err))
-	}
-	return err == nil && claimed
-}
-
-// workflowMovePendingOptions decodes the one-shot entry options carried on a
-// task's transient workflow_move_pending marker. It returns nil when no marker
-// is present or the payload is empty or undecodable (an ordinary move).
-func (s *Service) workflowMovePendingOptions(task *models.Task) *workflowmove.EntryOptions {
-	if task == nil || task.Metadata == nil {
-		return nil
-	}
-	raw, ok := task.Metadata[models.MetaKeyWorkflowMovePending]
-	if !ok {
-		return nil
-	}
-	marker, ok := raw.(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	encoded, _ := marker[workflowMoveMarkerOptionsKey].(string)
-	if encoded == "" {
-		return nil
-	}
-	options, err := workflowmove.DecodeEntryOptionsJSON([]byte(encoded))
-	if err != nil {
-		s.logger.Warn("failed to decode workflow move options marker",
-			zap.String("task_id", task.ID), zap.Error(err))
-		return nil
-	}
-	return options
-}
-
-// consumeIdleWorkflowMove reads and clears a pending move marker that asks to
-// land idle: skip_step_prompt with no instructions. It is the step-independent
-// form of the suppression check, used when the destination step cannot be read.
-func (s *Service) consumeIdleWorkflowMove(ctx context.Context, task *models.Task) bool {
-	options := s.workflowMovePendingOptions(task)
-	if options == nil || !options.SkipStepPrompt || strings.TrimSpace(options.Instructions) != "" {
-		return false
-	}
-	s.clearWorkflowMovePending(ctx, task.ID)
-	return true
-}
-
-// clearWorkflowMovePending removes the transient marker once the target entry
-// has been dispatched. A missing marker is a no-op. The options are already
-// captured by the caller (overlaid step or threaded value) before this runs.
-func (s *Service) clearWorkflowMovePending(ctx context.Context, taskID string) {
-	if _, err := s.repo.RemoveTaskMetadataKey(ctx, taskID, models.MetaKeyWorkflowMovePending); err != nil {
-		s.logger.Warn("failed to clear workflow move pending marker",
-			zap.String("task_id", taskID), zap.Error(err))
-	}
-}
-
-func (s *Service) loadTaskMovedLifecyclePrerequisites(
-	ctx context.Context,
-	data watcher.TaskMovedEventData,
-	queued bool,
-	manualBarrier bool,
-) (*taskMovedLifecyclePrerequisites, bool) {
-	if !queued && !data.QueuePromotion && !manualBarrier {
-		return nil, true
-	}
-	prerequisites := &taskMovedLifecyclePrerequisites{}
-	if data.QueuePromotion || manualBarrier {
-		targetStep, ok := s.loadTaskMovedPromotionTarget(ctx, data)
-		if !ok {
-			return nil, false
-		}
-		prerequisites.targetStep = targetStep
-	}
-	if data.SessionID == "" {
-		return prerequisites, true
-	}
-	session, fromStep, ok := s.loadTaskMovedSessionPrerequisites(ctx, data)
-	if !ok {
-		return nil, false
-	}
-	prerequisites.session = session
-	prerequisites.fromStep = fromStep
-	return prerequisites, true
-}
-
-func (s *Service) loadTaskMovedPromotionTarget(ctx context.Context, data watcher.TaskMovedEventData) (*wfmodels.WorkflowStep, bool) {
-	targetStep, err := s.workflowStepGetter.GetStep(ctx, data.ToStepID)
-	if err != nil || targetStep == nil {
-		s.logger.Warn("task.moved: failed to load promotion target step",
-			zap.String("task_id", data.TaskID),
-			zap.String("step_id", data.ToStepID),
-			zap.Error(err))
-		return nil, false
-	}
-	return targetStep, true
-}
-
-func (s *Service) loadTaskMovedSessionPrerequisites(
-	ctx context.Context,
-	data watcher.TaskMovedEventData,
-) (*models.TaskSession, *wfmodels.WorkflowStep, bool) {
-	session, err := s.repo.GetTaskSession(ctx, data.SessionID)
-	if err != nil || session == nil {
-		s.logger.Warn("task.moved: failed to load lifecycle session",
-			zap.String("task_id", data.TaskID),
-			zap.String("session_id", data.SessionID),
-			zap.Error(err))
-		return nil, nil, false
-	}
-	fromStep, err := s.workflowStepGetter.GetStep(ctx, data.FromStepID)
-	if err != nil || fromStep == nil {
-		s.logger.Warn("task.moved: failed to load lifecycle source step",
-			zap.String("task_id", data.TaskID),
-			zap.String("step_id", data.FromStepID),
-			zap.Error(err))
-		return nil, nil, false
-	}
-	return session, fromStep, true
-}
-
-// handleTaskMovedNoSession handles the case where a task is moved but has no session.
-// If the target step has auto_start_agent, it creates a session and starts the agent
-// using agent/executor profile IDs from the task's metadata.
-func (s *Service) handleTaskMovedNoSession(ctx context.Context, data watcher.TaskMovedEventData) {
-	s.autoStartTaskForStep(ctx, data.TaskID, data.ToStepID, "task.moved", data.StepTransitionID, false)
-}
-
-func (s *Service) handleTaskQueuePromoted(ctx context.Context, data watcher.TaskEventData) {
-	s.handleTaskQueuePromotedWithAutoStartOnCreateClaimed(ctx, data, false)
-}
-
-// loadQueuePromotedTaskAndTargetStep loads and validates the task and its
-// current workflow step for a task.queue_promoted delivery, returning
-// ok=false for every condition under which the event should be dropped
-// (load failure, no longer queued/admitted, or a manual move still mid-flight).
-func (s *Service) loadQueuePromotedTaskAndTargetStep(ctx context.Context, taskID string) (*models.Task, *wfmodels.WorkflowStep, bool) {
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.logger.Warn("task.queue_promoted: failed to load task", zap.String("task_id", taskID), zap.Error(err))
-		return nil, nil, false
-	}
-	if task.QueuedForStepID != "" || !task.WIPAdmitted {
-		return nil, nil, false
-	}
-	if queuedMoveExitPending(task) || manualMoveLifecyclePending(task) {
-		// A manual move has not finished its lifecycle yet.
-		// Keep the promotion token durable; source-exit completion will trigger
-		// queue reconciliation and retry destination entry.
-		return nil, nil, false
-	}
-	if s.workflowStepGetter == nil {
-		s.logger.Warn("task.queue_promoted: workflow step lookup unavailable",
-			zap.String("task_id", task.ID), zap.String("step_id", task.WorkflowStepID))
-		return nil, nil, false
-	}
-	targetStep, err := s.workflowStepGetter.GetStep(ctx, task.WorkflowStepID)
-	if err != nil || targetStep == nil {
-		s.logger.Warn("task.queue_promoted: failed to load target step",
-			zap.String("task_id", task.ID), zap.String("step_id", task.WorkflowStepID), zap.Error(err))
-		return nil, nil, false
-	}
-	return task, targetStep, true
-}
-
-// handleTaskQueuePromotedWithAutoStartOnCreateClaimed is handleTaskQueuePromoted's
-// implementation, parameterized by whether the caller already claimed
-// MetaKeyAutoStartOnCreate for this launch attempt (see
-// claimAutoStartOnCreateForLaunch). autoStartTaskForStep's queue-promotion
-// redirect calls this directly so a create-time opt-in that handleTaskCreated
-// already claimed carries through promotion instead of being silently
-// dropped; every other caller goes through handleTaskQueuePromoted and passes
-// false.
-//
-//nolint:cyclop // queue promotion has independent task, dependency, session, and token recovery states
-func (s *Service) handleTaskQueuePromotedWithAutoStartOnCreateClaimed(ctx context.Context, data watcher.TaskEventData, autoStartOnCreateClaimed bool) {
-	restoreCreateIntent := func() {
-		if autoStartOnCreateClaimed {
-			s.restoreAutoStartOnCreate(ctx, data.TaskID, "task.queue_promoted")
-		}
-	}
-	task, targetStep, ok := s.loadQueuePromotedTaskAndTargetStep(ctx, data.TaskID)
-	if !ok {
-		restoreCreateIntent()
-		return
-	}
-	if err := s.syncTaskStateForQueuePromotion(ctx, task, targetStep); err != nil {
-		s.logger.Warn("task.queue_promoted: failed to synchronize task state",
-			zap.String("task_id", task.ID), zap.Error(err))
-		restoreCreateIntent()
-		return
-	}
-	session, sessionErr := s.repo.GetActiveTaskSessionByTaskID(ctx, task.ID)
-	if errors.Is(sessionErr, models.ErrTaskSessionNotFound) {
-		// Queued tasks deliberately have no session until promotion. Continue
-		// into the no-session destination-entry path so deferred auto-start can run.
-		session = nil
-		sessionErr = nil
-	}
-	if sessionErr != nil {
-		s.logger.Warn("task.queue_promoted: failed to load active session",
-			zap.String("task_id", task.ID), zap.Error(sessionErr))
-		restoreCreateIntent()
-		return
-	}
-	session, blocked := s.blockQueuePromotionForDependencies(
-		ctx, task, session, data.StepTransitionID, autoStartOnCreateClaimed)
-	if blocked {
-		return
-	}
-	// Read the source descriptor before claiming the one-shot promotion token.
-	// The claim removes the marker durably and a repository implementation may
-	// return a freshly materialized task on a later read; source ownership must
-	// be captured while this delivery still owns the descriptor.
-	sourceStep, sourceErr := s.loadQueuePromotionSourceStep(ctx, task)
-	if sourceErr != nil {
-		s.logger.Warn("task.queue_promoted: failed to load source step",
-			zap.String("task_id", task.ID), zap.Error(sourceErr))
-		restoreCreateIntent()
-		return
-	}
-	queuePromotionToken := queuePromotionLifecycleToken(task)
-	if !s.claimQueuePromotionMarker(ctx, task, data.StepTransitionID) {
-		restoreCreateIntent()
-		return
-	}
-	if remover, ok := s.repo.(taskMetadataKeyRemover); ok {
-		_, _ = remover.RemoveTaskMetadataKey(ctx, task.ID, models.MetaKeyQueuedMoveExitCompleted)
-	}
-	s.processParentChildrenCompletedForTerminalStepMove(ctx, task.ID, targetStep.ID)
-	if session != nil {
-		// A WIP-queued optioned move persists its one-shot options on the
-		// transient marker during deferred admission for consumption here, once
-		// admission clears. Overlay them onto a copy of the durable step so
-		// the on_enter path applies the reset, profile, and appended
-		// instructions; the durable step is never mutated. Clear the marker so
-		// the options are applied exactly once and cannot strand and block a
-		// later optioned move (task/service rejects a new optioned move while a
-		// marker is present).
-		entryStep := targetStep
-		if moveOptions := s.workflowMovePendingOptions(task); moveOptions != nil {
-			entryStep = workflowmove.OverlayStep(targetStep, moveOptions)
-			s.clearWorkflowMovePending(ctx, task.ID)
-		}
-		entryID := s.queuePromotionEntryID(ctx, task.ID, data.StepTransitionID, queuePromotionToken)
-		go func() {
-			if err := s.finalizeStepEnter(context.WithoutCancel(ctx), task.ID, session.ID, entryStep, task.Description, entryStep.HasOnEnterAction(wfmodels.OnEnterAutoStartAgent), sourceStep, entryID); err != nil {
-				s.restoreTaskLifecycleToken(context.WithoutCancel(ctx), task.ID, models.MetaKeyQueuePromotionPending, queuePromotionToken, "task.queue_promoted")
-				if autoStartOnCreateClaimed {
-					s.restoreAutoStartOnCreate(context.WithoutCancel(ctx), task.ID, "task.queue_promoted")
-				}
-				return
-			}
-			if autoStartOnCreateClaimed {
-				s.completeAutoStartOnCreate(context.WithoutCancel(ctx), task.ID, "task.queue_promoted")
-			}
-			if s.onTaskQueuePromotionEntryComplete != nil {
-				s.onTaskQueuePromotionEntryComplete()
-			}
-		}()
-		return
-	}
-	s.autoStartTaskForLoadedStep(ctx, task, targetStep, "task.queue_promoted", true, data.StepTransitionID, autoStartOnCreateClaimed)
-}
-
-// handleTaskCreated lets a task that is created directly onto a step whose
-// on_enter carries auto_start_agent actually launch. Every other trigger
-// that reaches autoStartTaskForStep represents a task ENTERING a step via a
-// transition (task.moved, task.queue_promoted, dependency resolution); a
-// freshly created task enters its start step too, but nothing evaluated
-// on_enter for it before this handler existed.
-//
-// The guard is a POSITIVE opt-in (models.HasAutoStartOnCreateIntent), not an
-// absence check. An earlier version launched unless the task carried
-// MetaKeyDeferredLaunch, treating every other absence as "no launch opinion,
-// please auto-start" â€” but REST/MCP/WS creates without start_agent or
-// prepare_session never set that key either, so a task explicitly created
-// without a launch request got auto-started anyway. Requiring an explicit
-// MetaKeyAutoStartOnCreate marker means only a producer that actually wants
-// create-time on_enter evaluation gets it (today: CreateOfficeTaskInWorkflow,
-// for materialized heavy-routine runs); every other producer's silence is
-// left exactly as before.
-//
-// Office tasks (task.IsFromOffice) are excluded even when opted in: the
-// office subscriber's own task.created handler already queues a run for
-// every office task using a different idempotency key than
-// autoStartOfficeTaskForLoadedStep's, so both firing would double-queue the
-// same task. No current opt-in producer creates office tasks â€” heavy
-// routines are never IsFromOffice â€” but the exclusion is explicit rather
-// than incidental on that non-overlap.
-//
-// No MetaKeyDeferredLaunch check is needed here: repository.CreateTask
-// unconditionally clears that key (models.DropWIPDeferredLaunch) for any
-// task admitted directly onto a step, which is every task this handler
-// fires for â€” a fresh task lands here precisely because it wasn't queued.
-// A task that IS queued (QueuedForStepID != "") keeps the key, but
-// autoStartTaskForStep's own leading check already returns before doing
-// anything with it. Either way the key can never change this handler's
-// outcome, so checking it here would be dead code.
-//
-// The opt-in itself is claimed before launching, the same one-shot-token
-// pattern used for MetaKeyQueuePromotionPending. The claim also writes a
-// durable in-flight marker before removing the intent, so a process exit
-// cannot erase the last recovery signal. Only the delivery that wins the
-// local and database ownership hand-off proceeds.
-func (s *Service) handleTaskCreated(ctx context.Context, data watcher.TaskEventData) {
-	task, err := s.repo.GetTask(ctx, data.TaskID)
-	if err != nil || task == nil {
-		if err != nil {
-			s.logger.Warn("task.created: failed to load task", zap.String("task_id", data.TaskID), zap.Error(err))
-		}
-		return
-	}
-	if !autoStartOnCreateActionable(task) {
-		return
-	}
-	sessions, err := s.repo.ListTaskSessions(ctx, task.ID)
-	if err != nil {
-		s.logger.Warn("task.created: failed to check existing sessions", zap.String("task_id", task.ID), zap.Error(err))
-		return
-	}
-	if len(sessions) > 0 {
-		s.completeAutoStartOnCreate(ctx, task.ID, events.TaskCreated)
-		return
-	}
-	if result := s.claimAutoStartOnCreateForLaunch(ctx, task, false); result != autoStartOnCreateClaimOwned {
-		return
-	}
-	// Carry ownership into the launch attempt so a StartTask failure before a
-	// durable session exists can restore the intent (see
-	// handleAutoStartFailure).
-	s.autoStartTaskForStep(ctx, task.ID, task.WorkflowStepID, events.TaskCreated, data.StepTransitionID, true)
-}
-
-func (s *Service) claimTaskEventMetadata(ctx context.Context, task *models.Task, key string) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	if _, marked := task.Metadata[key]; !marked {
-		// One-shot lifecycle events use metadata removal as their claim. Its
-		// absence means another delivery already claimed the event.
-		return false
-	}
-	remover, ok := s.repo.(taskMetadataKeyRemover)
-	if !ok {
-		s.logger.Warn("task lifecycle event cannot be claimed: repository lacks metadata-key removal",
-			zap.String("task_id", task.ID), zap.String("metadata_key", key))
-		return false
-	}
-	claimed, err := remover.RemoveTaskMetadataKey(ctx, task.ID, key)
-	if err != nil {
-		s.logger.Warn("failed to claim task lifecycle event", zap.String("task_id", task.ID), zap.String("metadata_key", key), zap.Error(err))
-		return false
-	}
-	return claimed
-}
-
-func (s *Service) restoreTaskLifecycleToken(ctx context.Context, taskID, key string, value interface{}, eventName string) {
-	setter, ok := s.repo.(taskMetadataKeySetter)
-	if !ok {
-		s.logger.Warn(eventName+": repository cannot restore lifecycle token",
-			zap.String("task_id", taskID), zap.String("metadata_key", key))
-		return
-	}
-	if value == nil {
-		value = true
-	}
-	if err := setter.SetTaskMetadataKey(ctx, taskID, key, value); err != nil {
-		s.logger.Warn(eventName+": failed to restore lifecycle token",
-			zap.String("task_id", taskID), zap.String("metadata_key", key), zap.Error(err))
-	}
-}
-
-func queuePromotionLifecycleToken(task *models.Task) interface{} {
-	if task != nil && task.Metadata != nil {
-		if value, ok := task.Metadata[models.MetaKeyQueuePromotionPending]; ok {
-			return value
-		}
-	}
-	return true
-}
-
-// lifecycleSweepStuckWarningInterval controls how often
-// reconcileTaskLifecycleTokens logs a "still recovering" warning while the
-// sweep is still in flight. It is a var so tests can shorten it. This is a
-// log-only signal: it never cancels an individual recovery, because the
-// resume calls it drives run under context.WithoutCancel
-// (task_operations.go), so cancellation would not work anyway.
-var lifecycleSweepStuckWarningInterval = 60 * time.Second
-
-// lifecycleSweepOverallDeadline bounds how long reconcileTaskLifecycleTokens
-// waits for its worker pool before giving up and returning. It is a var so
-// tests can shorten it.
-//
-// This deadline bounds admission and reporting, not an in-flight resume: the
-// resume path a worker is waiting on runs under context.WithoutCancel
-// (task_operations.go), so once a worker is inside waitForSessionReady this
-// deadline cannot abort it. What it does bound is the sweep function itself
-// returning, so a caller (Service.Stop, via stopLifecycleSweepAsync) is never
-// left joining a goroutine for as long as the interactive
-// constants.AgentLaunchTimeout budget allows. Workers still in flight when
-// the deadline fires keep running detached in the background; their eventual
-// completion is unreported.
-var lifecycleSweepOverallDeadline = 5 * time.Minute
-
-// lifecycleSweepInFlight tracks which task IDs a worker is currently
-// recovering, so a stuck-sweep warning (or a deadline-exceeded log) can name
-// them instead of reporting only a count.
-type lifecycleSweepInFlight struct {
-	mu  sync.Mutex
-	ids map[string]struct{}
-}
-
-func newLifecycleSweepInFlight() *lifecycleSweepInFlight {
-	return &lifecycleSweepInFlight{ids: make(map[string]struct{})}
-}
-
-func (f *lifecycleSweepInFlight) start(taskID string) {
-	f.mu.Lock()
-	f.ids[taskID] = struct{}{}
-	f.mu.Unlock()
-}
-
-func (f *lifecycleSweepInFlight) finish(taskID string) {
-	f.mu.Lock()
-	delete(f.ids, taskID)
-	f.mu.Unlock()
-}
-
-func (f *lifecycleSweepInFlight) snapshot() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	ids := make([]string, 0, len(f.ids))
-	for id := range f.ids {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
-// reconcileTaskLifecycleTokens scans durable lifecycle markers at startup.
-// A small fixed worker pool and bounded per-task attempts prevent a corrupted
-// or repeatedly failing row from creating an unbounded goroutine storm. Job
-// dispatch and the worker pool run in their own goroutines so that even if
-// every worker is parked on a single task's interactive resume budget, this
-// function's own wait is still bounded by lifecycleSweepOverallDeadline
-// (or ctx cancellation) rather than by however long the worker pool takes to
-// drain every job.
-func (s *Service) reconcileTaskLifecycleTokens(ctx context.Context) {
-	lister, ok := s.repo.(lifecycleTaskMetadataLister)
-	if !ok {
-		return
-	}
-	pending, err := lister.ListTasksWithMetadataKey(ctx, models.MetaKeyQueuedMoveExitPending)
-	if err != nil {
-		s.logger.Warn("failed to list queued move exit tokens for recovery", zap.Error(err))
-		return
-	}
-	promotions, err := lister.ListTasksWithMetadataKey(ctx, models.MetaKeyQueuePromotionPending)
-	if err != nil {
-		s.logger.Warn("failed to list queue promotion tokens for recovery", zap.Error(err))
-		return
-	}
-	manualPending, err := lister.ListTasksWithMetadataKey(ctx, models.MetaKeyManualMoveLifecyclePending)
-	if err != nil {
-		s.logger.Warn("failed to list manual move lifecycle tokens for recovery", zap.Error(err))
-		return
-	}
-	manualCompleted, err := lister.ListTasksWithMetadataKey(ctx, models.MetaKeyManualMoveLifecycleCompleted)
-	if err != nil {
-		s.logger.Warn("failed to list completed manual move lifecycle tokens for recovery", zap.Error(err))
-		return
-	}
-	autoStarts, err := lister.ListTasksWithMetadataKey(ctx, models.MetaKeyAutoStartOnCreate)
-	if err != nil {
-		s.logger.Warn("failed to list auto-start-on-create tokens for recovery", zap.Error(err))
-		return
-	}
-	autoStartsInFlight, err := lister.ListTasksWithMetadataKey(ctx, models.MetaKeyAutoStartOnCreateInFlight)
-	if err != nil {
-		s.logger.Warn("failed to list in-flight auto-start-on-create tokens for recovery", zap.Error(err))
-		return
-	}
-	// The auto-start lists are raw, pre-filter lists; only entries that pass
-	// autoStartOnCreateActionable below are added to jobs, so they are left out
-	// of this capacity hint rather than causing routine over-allocation.
-	jobs := make(map[string]struct{}, len(pending)+len(promotions)+len(manualPending)+len(manualCompleted))
-	for _, task := range pending {
-		if task != nil {
-			jobs[task.ID] = struct{}{}
-		}
-	}
-	for _, task := range promotions {
-		if task != nil {
-			jobs[task.ID] = struct{}{}
-		}
-	}
-	for _, task := range manualPending {
-		if task != nil {
-			jobs[task.ID] = struct{}{}
-		}
-	}
-	for _, task := range manualCompleted {
-		if task != nil {
-			jobs[task.ID] = struct{}{}
-		}
-	}
-	for _, task := range append(autoStarts, autoStartsInFlight...) {
-		// ListTasksWithMetadataKey matches key EXISTENCE, which is broader
-		// than what handleTaskCreated will act on. Rows it refuses keep their
-		// key forever, so admitting them would schedule work that can never
-		// converge, on every single startup.
-		if autoStartOnCreateActionable(task) {
-			jobs[task.ID] = struct{}{}
-		}
-	}
-	if len(jobs) == 0 {
-		return
-	}
-
-	start := time.Now()
-	taskCount := len(jobs)
-	s.logger.Info("startup lifecycle sweep starting", zap.Int("task_count", taskCount))
-
-	var processed atomic.Int64
-	inFlight := newLifecycleSweepInFlight()
-	sweepDone := make(chan struct{})
-	warnDone := make(chan struct{})
-	go func() {
-		defer close(warnDone)
-		s.warnIfLifecycleSweepStuck(taskCount, &processed, start, inFlight, sweepDone)
-	}()
-
-	// dispatchCtx is a locally cancellable child of ctx so the deadline branch
-	// below can stop the dispatcher without waiting on ctx itself (owned by the
-	// caller, not this function) to be cancelled. Accepted workers keep using
-	// ctx: the deadline is an admission/reporting bound, not a cancellation of
-	// work that already started.
-	dispatchCtx, dispatchCancel := context.WithCancel(ctx)
-	defer dispatchCancel()
-
-	jobIDs := make(chan string)
-	workerCount := 4
-	if len(jobs) < workerCount {
-		workerCount = len(jobs)
-	}
-	var wg sync.WaitGroup
-	for i := 0; i < workerCount; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for taskID := range jobIDs {
-				inFlight.start(taskID)
-				s.recoverTaskLifecycleToken(ctx, taskID)
-				inFlight.finish(taskID)
-				processed.Add(1)
-			}
-		}()
-	}
-	// Dispatch in its own goroutine: if every worker is parked on one task's
-	// interactive resume budget, sending the remaining job IDs would block
-	// this function on the same wait workersDone below is trying to bound.
-	// The dispatchCtx.Done branch matters independently of that: without it,
-	// once the deadline/cancel select case below fires and this function
-	// returns, an undispatched send blocks forever on the unbuffered channel
-	// â€” the dispatcher (and, transitively, the workers and the wg.Wait
-	// goroutine) outlives both the sweep's own deadline and Stop().
-	go func() {
-		defer close(jobIDs)
-		for taskID := range jobs {
-			select {
-			case jobIDs <- taskID:
-			case <-dispatchCtx.Done():
-				return
-			}
-		}
-	}()
-
-	workersDone := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(workersDone)
-	}()
-
-	select {
-	case <-workersDone:
-		close(sweepDone)
-		<-warnDone
-		s.logger.Info("startup lifecycle sweep finished",
-			zap.Int("task_count", taskCount),
-			zap.Int64("processed", processed.Load()),
-			zap.Duration("elapsed", time.Since(start)))
-	case <-ctx.Done():
-		dispatchCancel()
-		close(sweepDone)
-		<-warnDone
-		s.logger.Warn("startup lifecycle sweep cancelled; abandoning wait, in-flight tasks continue recovering in the background",
-			zap.Int("task_count", taskCount),
-			zap.Int64("processed", processed.Load()),
-			zap.Strings("in_flight_task_ids", inFlight.snapshot()),
-			zap.Duration("elapsed", time.Since(start)))
-	case <-time.After(lifecycleSweepOverallDeadline):
-		dispatchCancel()
-		close(sweepDone)
-		<-warnDone
-		s.logger.Warn("startup lifecycle sweep exceeded its deadline; abandoning wait, in-flight tasks continue recovering in the background",
-			zap.Int("task_count", taskCount),
-			zap.Int64("processed", processed.Load()),
-			zap.Strings("in_flight_task_ids", inFlight.snapshot()),
-			zap.Duration("elapsed", time.Since(start)))
-	}
-}
-
-// warnIfLifecycleSweepStuck logs a warning every lifecycleSweepStuckWarningInterval
-// while the startup lifecycle sweep is still running, so a slow sweep is
-// diagnosable from logs instead of requiring a goroutine dump. It is
-// log-only: it never cancels the sweep, and it always exits once done closes.
-func (s *Service) warnIfLifecycleSweepStuck(taskCount int, processed *atomic.Int64, start time.Time, inFlight *lifecycleSweepInFlight, done <-chan struct{}) {
-	ticker := time.NewTicker(lifecycleSweepStuckWarningInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-done:
-			return
-		case <-ticker.C:
-			s.logger.Warn("startup lifecycle sweep still running",
-				zap.Int("task_count", taskCount),
-				zap.Int64("processed", processed.Load()),
-				zap.Strings("in_flight_task_ids", inFlight.snapshot()),
-				zap.Duration("elapsed", time.Since(start)))
-		}
-	}
-}
-
-func (s *Service) recoverTaskLifecycleToken(ctx context.Context, taskID string) {
-	const maxAttempts = 3
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if !s.recoverTaskLifecycleAttempt(ctx, taskID) {
-			return
-		}
-		if attempt+1 == maxAttempts {
-			return
-		}
-		if !waitForLifecycleRecovery(ctx) {
-			return
-		}
-	}
-}
-
-func (s *Service) recoverTaskLifecycleAttempt(ctx context.Context, taskID string) bool {
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil || task == nil {
-		return false
-	}
-	if queuedMoveExitPending(task) {
-		if !s.recoverQueuedMoveExit(ctx, task) {
-			return false
-		}
-		task, err = s.repo.GetTask(ctx, taskID)
-		if err != nil || task == nil {
-			return false
-		}
-	}
-	if manualMoveLifecyclePending(task) {
-		if !s.recoverManualMoveLifecycle(ctx, task) {
-			return false
-		}
-		task, err = s.repo.GetTask(ctx, taskID)
-		if err != nil || task == nil {
-			return false
-		}
-	}
-	if manualMoveLifecycleCompleted(task) {
-		completedAt := task.UpdatedAt
-		if err := s.continueManualMoveLifecycle(ctx, taskID); err != nil {
-			return true
-		}
-		// Clear both markers in one compare-and-clear operation. A new manual
-		// move removes the old completed marker and writes its own pending
-		// marker in one task update, so an unconditional pending-key remove here
-		// could erase live recovery work. The update-generation predicate also
-		// prevents an already-completed newer move from being cleared before its
-		// feeder continuation runs.
-		if _, err := s.clearManualMoveLifecycleMarkersIfCompleted(ctx, taskID, completedAt); err != nil {
-			return true
-		}
-		task, err = s.repo.GetTask(ctx, taskID)
-		if err != nil || task == nil {
-			// A transient failure here only ends this attempt; it leaves any
-			// surviving lifecycle marker untouched, so the next startup sweep
-			// re-lists and retries the task.
-			return false
-		}
-	}
-	if _, pending := task.Metadata[models.MetaKeyQueuePromotionPending]; pending {
-		s.handleTaskQueuePromoted(ctx, watcher.TaskEventData{TaskID: taskID})
-		// handleTaskQueuePromoted's no-session branch schedules a launch via
-		// autoStartTaskForLoadedStep, which synchronously claims
-		// MetaKeyAutoStartOnCreate when the task still carries it (see
-		// claimAutoStartOnCreateForLaunch) before this call returns. Re-fetch
-		// so the actionability check below observes that claim instead of the
-		// stale in-memory task, which would otherwise report the token as
-		// still pending and schedule a second, redundant launch attempt.
-		task, err = s.repo.GetTask(ctx, taskID)
-		if err != nil || task == nil {
-			// A transient failure here only ends this attempt; it leaves any
-			// surviving lifecycle marker untouched, so the next startup sweep
-			// re-lists and retries the task.
-			return false
-		}
-	}
-	if autoStartOnCreateActionable(task) {
-		s.recoverAutoStartOnCreate(ctx, task)
-	}
-	latest, err := s.repo.GetTask(ctx, taskID)
-	if err != nil || latest == nil {
-		return false
-	}
-	return queuedMoveExitPending(latest) || manualMoveLifecyclePending(latest) ||
-		manualMoveLifecycleCompleted(latest) || hasQueuePromotionPending(latest) ||
-		autoStartOnCreateActionable(latest)
-}
-
-func (s *Service) recoverQueuedMoveExit(ctx context.Context, task *models.Task) bool {
-	sourceStepID := queuedMoveExitSourceStep(task)
-	session, err := s.repo.GetActiveTaskSessionByTaskID(ctx, task.ID)
-	if sourceStepID == "" || err != nil || session == nil || s.workflowStepGetter == nil {
-		return false
-	}
-	fromStep, err := s.workflowStepGetter.GetStep(ctx, sourceStepID)
-	if err != nil || fromStep == nil {
-		return false
-	}
-	// Startup recovery is already running in a bounded worker. Run this
-	// serialized lifecycle operation directly so the next attempt observes
-	// its durable completion instead of racing an unbounded detached goroutine.
-	s.processQueuedMoveExit(ctx, task.ID, session, fromStep, sourceStepID)
-	return true
-}
-
-func (s *Service) recoverManualMoveLifecycle(ctx context.Context, task *models.Task) bool {
-	if task == nil || s.workflowStepGetter == nil {
-		return false
-	}
-	sourceStepID := manualMoveLifecycleSourceStep(task)
-	if sourceStepID == "" {
-		return false
-	}
-	session, err := s.repo.GetActiveTaskSessionByTaskID(ctx, task.ID)
-	if err != nil {
-		return false
-	}
-	if session == nil {
-		if !s.persistManualMoveLifecycleCompletion(ctx, task.ID) {
-			return false
-		}
-		s.continueManualMoveLifecycle(ctx, task.ID)
-		return true
-	}
-	fromStep, err := s.workflowStepGetter.GetStep(ctx, sourceStepID)
-	if err != nil || fromStep == nil {
-		return false
-	}
-	targetStep, err := s.workflowStepGetter.GetStep(ctx, task.WorkflowStepID)
-	if err != nil || targetStep == nil {
-		return false
-	}
-	// Startup recovery is already bounded by the caller's worker pool. Run the
-	// lifecycle directly so the next attempt observes durable completion.
-	s.processManualMoveLifecycleWithFeederBarrier(
-		ctx, task.ID, session, fromStep, targetStep,
-		sourceStepID, task.WorkflowStepID, task.Description,
-	)
-	return true
-}
-
-func hasQueuePromotionPending(task *models.Task) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	_, pending := task.Metadata[models.MetaKeyQueuePromotionPending]
-	return pending
-}
-
-func (s *Service) loadWorkflowStepForLifecycle(ctx context.Context, stepID, role string) (*wfmodels.WorkflowStep, error) {
-	if stepID == "" {
-		return nil, fmt.Errorf("%s workflow step ID is empty", role)
-	}
-	if s.workflowStepGetter == nil {
-		return nil, fmt.Errorf("workflow step getter is unavailable for %s workflow step %q", role, stepID)
-	}
-	step, err := s.workflowStepGetter.GetStep(ctx, stepID)
-	if err != nil {
-		return nil, fmt.Errorf("load %s workflow step %q: %w", role, stepID, err)
-	}
-	if step == nil {
-		return nil, fmt.Errorf("%s workflow step %q was not found", role, stepID)
-	}
-	return step, nil
-}
-
-func (s *Service) loadQueuePromotionSourceStep(ctx context.Context, task *models.Task) (*wfmodels.WorkflowStep, error) {
-	sourceStepID := queuePromotionSourceStep(task)
-	if sourceStepID == "" {
-		return nil, nil
-	}
-	return s.loadWorkflowStepForLifecycle(ctx, sourceStepID, "queue promotion source")
-}
-
-func queuePromotionSourceStep(task *models.Task) string {
-	if task == nil || task.Metadata == nil {
-		return ""
-	}
-	value, ok := task.Metadata[models.MetaKeyQueuePromotionPending]
-	if !ok {
-		return ""
-	}
-	descriptor, ok := value.(map[string]interface{})
-	if !ok {
-		return ""
-	}
-	sourceStepID, _ := descriptor["from_step_id"].(string)
-	return sourceStepID
-}
-
-// autoStartOnCreateActionable reports whether the startup sweep can still act
-// on a task's create-time auto-start opt-in (models.MetaKeyAutoStartOnCreate).
-//
-// It must stay identical to handleTaskCreated's own guard, because the sweep
-// both admits jobs and decides "retry" with it. ListTasksWithMetadataKey
-// matches key existence, but handleTaskCreated requires a positive bool and
-// skips office tasks, and it returns BEFORE claiming the key in either case.
-// Treating existence alone as "pending" therefore produced a token no code
-// path could clear: recovery saw it still present, reported retry, and burned
-// the whole attempt budget on every startup, with the row re-listed on the
-// next one indefinitely. Every other key in this sweep is cleared by its
-// handler, and docs/specs/startup-listener-before-recovery/spec.md attributes
-// a non-converging boot loop to lifecycle tokens that stay pending, so a token
-// class the sweep cannot drain is a regression rather than a cosmetic mismatch.
-func autoStartOnCreateActionable(task *models.Task) bool {
-	if task == nil || task.IsFromOffice {
-		return false
-	}
-	return models.HasAutoStartOnCreateIntent(task.Metadata) ||
-		models.HasAutoStartOnCreateInFlight(task.Metadata)
-}
-
-// recoverAutoStartOnCreate replays a lost task.created delivery for a task that
-// still carries an actionable create-time opt-in.
-//
-// The opt-in is NOT proof that no launch happened. A manual StartTask launches
-// without ever touching this key, so an operator starting the task by hand
-// after a lost delivery leaves the token behind. Every automated auto-start
-// path (task.moved, dependency resolution, handleTaskQueuePromoted) now claims
-// this key itself via claimAutoStartOnCreateForLaunch before it launches. The
-// durable in-flight marker remains until a session or run is created, while
-// the local ownership map prevents this process from reclaiming it during the
-// detached launch. Replaying here without the session check would launch a
-// second agent onto a task that is already running or already finished.
-func (s *Service) recoverAutoStartOnCreate(ctx context.Context, task *models.Task) {
-	sessions, err := s.repo.ListTaskSessions(ctx, task.ID)
-	if err != nil {
-		// Leave the token untouched. The caller's exit check still sees it as
-		// actionable and spends one of its bounded attempts retrying.
-		s.logger.Warn("failed to check existing sessions before auto-start-on-create recovery",
-			zap.String("task_id", task.ID), zap.Error(err))
-		return
-	}
-	if len(sessions) > 0 {
-		// The task was started by one of those other paths, so both the
-		// intent and any in-flight hand-off are spent. Clear them rather than
-		// merely skipping, so the row converges instead of being re-scanned on
-		// every future startup.
-		s.completeAutoStartOnCreate(ctx, task.ID, "auto-start-on-create recovery")
-		s.logger.Info("discarded spent auto-start-on-create token: task already has a session",
-			zap.String("task_id", task.ID), zap.Int("session_count", len(sessions)))
-		return
-	}
-	// Re-enter handleTaskCreated exactly like a live delivery would, so the
-	// office/opt-in/claim guards run once, in one place.
-	s.handleTaskCreated(ctx, watcher.TaskEventData{TaskID: task.ID})
-}
-
-func waitForLifecycleRecovery(ctx context.Context) bool {
-	timer := time.NewTimer(25 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func queuedMoveExitSourceStep(task *models.Task) string {
-	if task == nil || task.Metadata == nil {
-		return ""
-	}
-	value, ok := task.Metadata[models.MetaKeyQueuedMoveExitPending]
-	if !ok {
-		return ""
-	}
-	if descriptor, ok := value.(map[string]interface{}); ok {
-		source, _ := descriptor["from_step_id"].(string)
-		return source
-	}
-	return ""
-}
-
-func (s *Service) syncTaskStateForQueuePromotion(ctx context.Context, task *models.Task, targetStep *wfmodels.WorkflowStep) error {
-	if targetStep == nil {
-		return nil
-	}
-	next, err := s.workflowStepGetter.GetNextStepByPosition(ctx, targetStep.WorkflowID, targetStep.Position)
-	if err != nil {
-		return fmt.Errorf("load next step after promoted step %s: %w", targetStep.ID, err)
-	}
-	oldState := task.State
-	// Queue promotion derives lifecycle state from the completing-step policy.
-	if wfmodels.CompletesTaskOnEnter(targetStep, next) {
-		if !models.IsTerminalTaskState(task.State) {
-			task.State = v1.TaskStateCompleted
-		}
-	} else if task.State == v1.TaskStateCompleted {
-		task.State = v1.TaskStateTODO
-	}
-	if oldState == task.State {
-		return nil
-	}
-	task.UpdatedAt = time.Now().UTC()
-	if err := s.repo.UpdateTaskPreservingDeferredLaunch(ctx, task); err != nil {
-		return fmt.Errorf("persist promoted task state: %w", err)
-	}
-	s.publishTaskUpdated(ctx, task)
-	s.publishTaskStateChanged(ctx, task, oldState)
-	return nil
-}
-
-// autoStartTaskForStep evaluates a target step's on_enter auto-start action
-// for a task with no session yet. autoStartOnCreateClaimed is true only when
-// the caller (handleTaskCreated) already reserved the create-time launch
-// marker before dispatching here. Every other caller passes false and lets
-// autoStartTaskForLoadedStep claim the key itself if the task still carries
-// it, so a concurrent launch attempt cannot observe the token as if nobody
-// had scheduled a launch for it (see claimAutoStartOnCreateForLaunch).
-//
-//nolint:cyclop // the single auto-start chokepoint evaluates each lifecycle gate before dispatch
-func (s *Service) autoStartTaskForStep(ctx context.Context, taskID, stepID, eventName string, stepTransitionID int64, autoStartOnCreateClaimed bool) {
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.logger.Warn(eventName+": failed to load task for auto-start",
-			zap.String("task_id", taskID), zap.Error(err))
-		if autoStartOnCreateClaimed {
-			s.restoreAutoStartOnCreate(ctx, taskID, eventName)
-		}
-		return
-	}
-	if task == nil {
-		if autoStartOnCreateClaimed {
-			s.restoreAutoStartOnCreate(ctx, taskID, eventName)
-		}
-		return
-	}
-	if s.skipForkPRAutoStart(ctx, task, eventName, autoStartOnCreateClaimed) {
-		return
-	}
-	if task.QueuedForStepID != "" {
-		if autoStartOnCreateClaimed {
-			s.restoreAutoStartOnCreate(ctx, taskID, eventName)
-		}
-		return
-	}
-	// Dependency gate for ordinary moves, watchers, and dependency resolution.
-	// Sessionless auto-start promotions (feeder task.moved and same-step
-	// task.queue_promoted) check the same gate before claiming their promotion
-	// marker. This check stays before launchDeferredTask so a blocked task never
-	// starts a session. A genuine block still consumes the caller's launch
-	// intent: evaluateDependentAfterPredecessorChange and
-	// reconcileDependencyLaunchesOnStartup independently launch this task once
-	// its dependency resolves. A blocked promotion with no saved request settles
-	// its entry without launching. A failed dependency read has no such
-	// fallback, so it restores the token instead of stranding it.
-	if blocked, gateErrored := s.dependencyBlocksAutoStart(ctx, taskID, eventName); blocked {
-		if !gateErrored {
-			s.settleBlockedQueuePromotionWithoutDeferredStart(ctx, task, stepTransitionID)
-		}
-		if gateErrored && autoStartOnCreateClaimed {
-			s.restoreAutoStartOnCreate(ctx, taskID, eventName)
-		} else if autoStartOnCreateClaimed {
-			s.discardAutoStartOnCreate(ctx, taskID, eventName)
-		}
-		return
-	}
-	if hasQueuePromotionPending(task) {
-		// A dependency may resolve after same-step WIP promotion was admitted.
-		// Resume through the promotion handler so destination-entry lifecycle is
-		// claimed and its token participates in deferred-launch failure recovery.
-		// autoStartOnCreateClaimed carries forward here: if handleTaskCreated
-		// already claimed MetaKeyAutoStartOnCreate for this attempt, the
-		// promotion path must inherit that ownership rather than starting a
-		// fresh, unclaimed one (see claimAutoStartOnCreateForLaunch).
-		s.handleTaskQueuePromotedWithAutoStartOnCreateClaimed(ctx, watcher.TaskEventData{
-			TaskID: task.ID, StepTransitionID: stepTransitionID,
-		}, autoStartOnCreateClaimed)
-		return
-	}
-	if task != nil && s.shouldSkipTerminalPRAutoStart(ctx, task) {
-		s.consumeIdleWorkflowMove(ctx, task)
-		if autoStartOnCreateClaimed {
-			s.discardAutoStartOnCreate(ctx, taskID, eventName)
-		}
-		return
-	}
-	// A step move decides about the deferred start only after it knows the
-	// destination step (see autoStartTaskForLoadedStep). Other events keep
-	// consuming it before the step read.
-	if eventName != events.TaskMoved && s.launchDeferredTask(ctx, task, eventName, false, autoStartOnCreateClaimed) {
-		return
-	}
-
-	// Load the target step to check auto-start and plan mode flags
-	step, err := s.workflowStepGetter.GetStep(ctx, stepID)
-	if err != nil {
-		s.logger.Warn(eventName+": failed to load target step",
-			zap.String("task_id", taskID),
-			zap.String("to_step_id", stepID),
-			zap.Error(err))
-		// A failed read is no evidence that the destination cannot run an
-		// agent, so a step move still gets its deferred start attempt â€” unless
-		// the move itself asked to land idle. That one-shot suppression does
-		// not need the destination step and must be honored before any launch.
-		if eventName == events.TaskMoved {
-			if s.consumeIdleWorkflowMove(ctx, task) {
-				if autoStartOnCreateClaimed {
-					s.discardAutoStartOnCreate(ctx, taskID, eventName)
-				}
-				return
-			}
-			if s.launchDeferredTask(ctx, task, eventName, false, autoStartOnCreateClaimed) {
-				return
-			}
-		}
-		if autoStartOnCreateClaimed {
-			s.restoreAutoStartOnCreate(ctx, taskID, eventName)
-		}
-		return
-	}
-	s.autoStartTaskForLoadedStep(ctx, task, step, eventName, false, stepTransitionID, autoStartOnCreateClaimed)
-}
-
-// autoStartLaunchTokens carries the one-shot lifecycle tokens a launch
-// attempt must restore if it fails before producing a durable session or
-// run, so the next startup sweep retries instead of the task silently
-// losing its opt-in.
-type autoStartLaunchTokens struct {
-	hasGuard                 bool
-	restoreQueuePromotion    bool
-	queuePromotionToken      interface{}
-	restoreAutoStartOnCreate bool
-}
-
-type autoStartOnCreateClaimResult uint8
-
-const (
-	autoStartOnCreateNoIntent autoStartOnCreateClaimResult = iota
-	autoStartOnCreateClaimOwned
-	autoStartOnCreateClaimLost
-	autoStartOnCreateClaimError
-)
-
-// claimAutoStartOnCreateForLaunch reserves the create-time launch intent
-// before a detached launch starts. The original intent is removed only after
-// the durable in-flight marker is written. A second caller therefore sees a
-// lost claim, while a process restart can recover the in-flight marker.
-//
-//nolint:cyclop // durable claim/recovery ordering has separate stale, write, and ownership outcomes
-func (s *Service) claimAutoStartOnCreateForLaunch(ctx context.Context, task *models.Task, alreadyClaimed bool) autoStartOnCreateClaimResult {
-	if task == nil {
-		return autoStartOnCreateClaimError
-	}
-	if alreadyClaimed {
-		s.autoStartOnCreateMu.Lock()
-		if s.autoStartOnCreateInFlight == nil {
-			s.autoStartOnCreateInFlight = make(map[string]struct{})
-		}
-		s.autoStartOnCreateInFlight[task.ID] = struct{}{}
-		s.autoStartOnCreateMu.Unlock()
-		return autoStartOnCreateClaimOwned
-	}
-
-	s.autoStartOnCreateMu.Lock()
-	defer s.autoStartOnCreateMu.Unlock()
-	if s.autoStartOnCreateInFlight == nil {
-		s.autoStartOnCreateInFlight = make(map[string]struct{})
-	}
-	if _, inFlight := s.autoStartOnCreateInFlight[task.ID]; inFlight {
-		return autoStartOnCreateClaimLost
-	}
-
-	intent := models.HasAutoStartOnCreateIntent(task.Metadata)
-	staleInFlight := models.HasAutoStartOnCreateInFlight(task.Metadata)
-	if !intent && !staleInFlight {
-		return autoStartOnCreateNoIntent
-	}
-	setter, setterOK := s.repo.(taskMetadataKeySetter)
-	remover, removerOK := s.repo.(taskMetadataKeyRemover)
-	if !setterOK || !removerOK {
-		s.logger.Warn("auto-start-on-create claim unavailable: repository lacks metadata primitives",
-			zap.String("task_id", task.ID))
-		return autoStartOnCreateClaimError
-	}
-	if staleInFlight {
-		// An in-flight marker without a local owner belongs to a previous
-		// process, or to a claim that crashed between its two writes. Rebuild
-		// the original intent before taking a fresh reservation.
-		if !intent {
-			if err := setter.SetTaskMetadataKey(ctx, task.ID, models.MetaKeyAutoStartOnCreate, true); err != nil {
-				s.logger.Warn("failed to restore stale auto-start-on-create intent",
-					zap.String("task_id", task.ID), zap.Error(err))
-				return autoStartOnCreateClaimError
-			}
-		}
-		if _, err := remover.RemoveTaskMetadataKey(ctx, task.ID, models.MetaKeyAutoStartOnCreateInFlight); err != nil {
-			s.logger.Warn("failed to clear stale auto-start-on-create marker",
-				zap.String("task_id", task.ID), zap.Error(err))
-			return autoStartOnCreateClaimError
-		}
-	}
-	if err := setter.SetTaskMetadataKey(ctx, task.ID, models.MetaKeyAutoStartOnCreateInFlight, true); err != nil {
-		s.logger.Warn("failed to persist auto-start-on-create in-flight marker",
-			zap.String("task_id", task.ID), zap.Error(err))
-		return autoStartOnCreateClaimError
-	}
-	claimed, err := remover.RemoveTaskMetadataKey(ctx, task.ID, models.MetaKeyAutoStartOnCreate)
-	if err != nil {
-		s.logger.Warn("failed to claim auto-start-on-create intent",
-			zap.String("task_id", task.ID), zap.Error(err))
-		return autoStartOnCreateClaimError
-	}
-	if !claimed {
-		_, _ = remover.RemoveTaskMetadataKey(ctx, task.ID, models.MetaKeyAutoStartOnCreateInFlight)
-		return autoStartOnCreateClaimLost
-	}
-	s.autoStartOnCreateInFlight[task.ID] = struct{}{}
-	return autoStartOnCreateClaimOwned
-}
-
-func (s *Service) clearAutoStartOnCreateInFlight(taskID string) {
-	s.autoStartOnCreateMu.Lock()
-	delete(s.autoStartOnCreateInFlight, taskID)
-	s.autoStartOnCreateMu.Unlock()
-}
-
-func (s *Service) ownsAutoStartOnCreateInFlight(taskID string) bool {
-	s.autoStartOnCreateMu.Lock()
-	defer s.autoStartOnCreateMu.Unlock()
-	_, owned := s.autoStartOnCreateInFlight[taskID]
-	return owned
-}
-
-// restoreAutoStartOnCreate restores a failed reservation and leaves a
-// durable intent for the next lifecycle sweep. The original intent is
-// written before the in-flight marker is removed, so either write ordering
-// still leaves recovery work after a process exit.
-func (s *Service) restoreAutoStartOnCreate(ctx context.Context, taskID, eventName string) {
-	setter, setterOK := s.repo.(taskMetadataKeySetter)
-	remover, removerOK := s.repo.(taskMetadataKeyRemover)
-	if !setterOK || !removerOK {
-		s.logger.Warn(eventName+": repository cannot restore auto-start-on-create reservation",
-			zap.String("task_id", taskID))
-		s.clearAutoStartOnCreateInFlight(taskID)
-		return
-	}
-	if err := setter.SetTaskMetadataKey(ctx, taskID, models.MetaKeyAutoStartOnCreate, true); err != nil {
-		s.logger.Warn(eventName+": failed to restore auto-start-on-create intent",
-			zap.String("task_id", taskID), zap.Error(err))
-		s.clearAutoStartOnCreateInFlight(taskID)
-		return
-	}
-	if _, err := remover.RemoveTaskMetadataKey(ctx, taskID, models.MetaKeyAutoStartOnCreateInFlight); err != nil {
-		s.logger.Warn(eventName+": failed to clear auto-start-on-create in-flight marker",
-			zap.String("task_id", taskID), zap.Error(err))
-	}
-	s.clearAutoStartOnCreateInFlight(taskID)
-}
-
-// discardAutoStartOnCreate consumes a reservation when the task no longer
-// needs a create-time launch (for example, a terminal PR or a step without
-// auto-start). It is intentionally separate from restoreAutoStartOnCreate.
-func (s *Service) discardAutoStartOnCreate(ctx context.Context, taskID, eventName string) {
-	if remover, ok := s.repo.(taskMetadataKeyRemover); ok {
-		if _, err := remover.RemoveTaskMetadataKey(ctx, taskID, models.MetaKeyAutoStartOnCreateInFlight); err != nil {
-			s.logger.Warn(eventName+": failed to clear auto-start-on-create in-flight marker",
-				zap.String("task_id", taskID), zap.Error(err))
-		}
-	}
-	s.clearAutoStartOnCreateInFlight(taskID)
-}
-
-// completeAutoStartOnCreate clears both lifecycle markers after a session or
-// run is durable. A session-existence check in startup recovery also calls
-// this helper, which makes cleanup idempotent after a process restart.
-func (s *Service) completeAutoStartOnCreate(ctx context.Context, taskID, eventName string) {
-	if remover, ok := s.repo.(taskMetadataKeyRemover); ok {
-		for _, key := range []string{models.MetaKeyAutoStartOnCreate, models.MetaKeyAutoStartOnCreateInFlight} {
-			if _, err := remover.RemoveTaskMetadataKey(ctx, taskID, key); err != nil {
-				s.logger.Warn(eventName+": failed to clear auto-start-on-create marker",
-					zap.String("task_id", taskID), zap.String("metadata_key", key), zap.Error(err))
-			}
-		}
-	}
-	s.clearAutoStartOnCreateInFlight(taskID)
-}
-
-//nolint:cyclop,gocognit,funlen // launch dispatch combines existing workflow gates with durable token ownership
-func (s *Service) autoStartTaskForLoadedStep(ctx context.Context, task *models.Task, step *wfmodels.WorkflowStep, eventName string, restoreQueuePromotion bool, stepTransitionID int64, autoStartOnCreateClaimed bool) {
-	if task == nil || task.QueuedForStepID != "" || step == nil {
-		if autoStartOnCreateClaimed && task != nil {
-			s.restoreAutoStartOnCreate(ctx, task.ID, eventName)
-		}
-		return
-	}
-	// An automation-created task's initial start is owned by its automation
-	// run. A feeder pull's task.moved (or any other workflow entry) must not
-	// launch a second session for it; the automation dispatch or its ceiling
-	// replay performs the single launch and binds the run. See
-	// models.MetaKeyAutomationStartOwned.
-	if models.AutomationStartOwned(task.Metadata) && s.reconcileAutomationStartOwnership(ctx, task) {
-		delete(task.Metadata, models.MetaKeyAutomationStartOwned)
-	}
-	if models.AutomationStartOwned(task.Metadata) {
-		s.logger.Info(eventName+": automation run owns this task's start; skipping workflow auto-start",
-			zap.String("task_id", task.ID),
-			zap.String("to_step_id", step.ID))
-		if autoStartOnCreateClaimed {
-			s.discardAutoStartOnCreate(ctx, task.ID, eventName)
-		}
-		return
-	}
-	if s.skipForkPRAutoStart(ctx, task, eventName, autoStartOnCreateClaimed) {
-		return
-	}
-	if models.HasAutoStartOnCreateIntent(task.Metadata) || models.HasAutoStartOnCreateInFlight(task.Metadata) || autoStartOnCreateClaimed {
-		sessions, err := s.repo.ListTaskSessions(ctx, task.ID)
-		if err != nil {
-			s.logger.Warn(eventName+": failed to check existing sessions before auto-start-on-create claim",
-				zap.String("task_id", task.ID), zap.Error(err))
-			if autoStartOnCreateClaimed {
-				s.restoreAutoStartOnCreate(ctx, task.ID, eventName)
-			}
-			return
-		}
-		if len(sessions) > 0 {
-			s.completeAutoStartOnCreate(ctx, task.ID, eventName)
-			return
-		}
-	}
-	if s.shouldSkipTerminalPRAutoStart(ctx, task) {
-		s.consumeIdleWorkflowMove(ctx, task)
-		if autoStartOnCreateClaimed {
-			s.discardAutoStartOnCreate(ctx, task.ID, eventName)
-		}
-		return
-	}
-	// One-shot move options can suppress this entry. Read and consume the
-	// transient marker before the deferred-launch check: otherwise an existing
-	// deferred intent would launch the agent even though the move asked to
-	// land idle. Retaining the deferred intent (not deleting it) keeps a later
-	// eligible entry able to use it.
-	moveOptions := s.workflowMovePendingOptions(task)
-	if moveOptions != nil {
-		s.clearWorkflowMovePending(ctx, task.ID)
-	}
-	suppressedByMove := moveOptions != nil && !workflowmove.ShouldAutoStartAgent(step, moveOptions)
-	// A deferred start is task-level intent. A move into an agentless step
-	// preserves the record for the next agent step. Other events retain their
-	// existing deferred-launch eligibility.
-	retainDeferredStart := suppressedByMove ||
-		(eventName == events.TaskMoved && !workflowmove.ShouldAutoStartAgent(step, nil))
-	if !retainDeferredStart && s.launchDeferredTask(ctx, task, eventName, restoreQueuePromotion, autoStartOnCreateClaimed) {
-		return
-	}
-	if !workflowmove.ShouldAutoStartAgent(step, moveOptions) {
-		s.logger.Debug(eventName+": target step has no auto-start",
-			zap.String("task_id", task.ID),
-			zap.String("to_step_id", step.ID))
-		if autoStartOnCreateClaimed {
-			s.discardAutoStartOnCreate(ctx, task.ID, eventName)
-		}
-		return
-	}
-
-	claimResult := s.claimAutoStartOnCreateForLaunch(ctx, task, autoStartOnCreateClaimed)
-	if claimResult == autoStartOnCreateClaimLost || claimResult == autoStartOnCreateClaimError {
-		s.logger.Debug(eventName+": auto-start-on-create claim did not win",
-			zap.String("task_id", task.ID), zap.Uint8("claim_result", uint8(claimResult)))
-		return
-	}
-	restoreAutoStartOnCreate := claimResult == autoStartOnCreateClaimOwned
-
-	if s.isOfficeTask(ctx, task.ID) {
-		s.autoStartOfficeTaskForLoadedStep(ctx, task, step, eventName, restoreQueuePromotion, stepTransitionID, moveOptions, restoreAutoStartOnCreate)
-		return
-	}
-
-	workflowAgentProfileID := s.resolveStepAgentProfileForTask(ctx, task, step)
-	agentProfileID := workflowAgentProfileID
-	if agentProfileID == "" {
-		agentProfileID, _ = task.Metadata[models.MetaKeyAgentProfileID].(string)
-	}
-	executorID, _ := task.Metadata[models.MetaKeyExecutorID].(string)
-	executorProfileID, _ := task.Metadata[models.MetaKeyExecutorProfileID].(string)
-	planMode := step.HasOnEnterAction(wfmodels.OnEnterEnablePlanMode)
-	queuePromotionToken := queuePromotionLifecycleToken(task)
-
-	s.logger.Info(eventName+": starting task (no session, auto-start step)",
-		zap.String("task_id", task.ID),
-		zap.String("to_step_id", step.ID),
-		zap.String("agent_profile_id", agentProfileID),
-		zap.String("executor_id", executorID),
-		zap.String("executor_profile_id", executorProfileID),
-		zap.Bool("plan_mode", planMode))
-
-	// Async: event bus delivers synchronously; blocking here â†’ HTTP timeout (see handleTaskMovedWithSession doc).
-	go func() {
-		asyncCtx := context.WithoutCancel(ctx)
-
-		// When the task has the permanent auto-start guard marker, it means
-		// both this promotion path and the watcher's synchronous path (autoStartReviewTask)
-		// can fire. Only the first atomic claim of MetaKeyAutoStartClaimed wins;
-		// the loser skips launch because the winner will handle it.
-		// Absent guard = ordinary (non-watcher) auto-start; proceed as before.
-		_, hasGuard := task.Metadata[models.MetaKeyAutoStartGuard]
-		if hasGuard {
-			if !s.claimAutoStart(asyncCtx, task.ID, eventName) {
-				s.logger.Debug(eventName+": auto-start claim lost; watcher path will launch",
-					zap.String("task_id", task.ID))
-				return
-			}
-		}
-
-		startAgentProfileID := agentProfileID
-		if workflowAgentProfileID != "" {
-			startAgentProfileID = ""
-		}
-		_, err := s.startTask(asyncCtx, task.ID, startAgentProfileID, executorID, executorProfileID, "", task.Description, step.ID, planMode, true, nil, startTaskOptions{
-			EntryOptions:    moveOptions,
-			WorkflowEntryID: stepTransitionID,
-		})
-		if errors.Is(err, ErrCeilingLaunchDeferred) {
-			// The sweep already persisted a replay record and owns retrying
-			// this launch; restoring the claim tokens here (as the generic
-			// failure path below does) would let a second auto-start attempt
-			// race that replay into a double launch, and marking the task's
-			// auto-start-failed marker would mislabel a queued launch as a
-			// failed one.
-			s.logger.Debug(eventName+": auto-start deferred by session ceiling; will replay once capacity frees up",
-				zap.String("task_id", task.ID))
-			if restoreAutoStartOnCreate {
-				s.completeAutoStartOnCreate(asyncCtx, task.ID, eventName)
-			}
-			return
-		}
-		if err != nil {
-			s.logger.Error(eventName+": failed to auto-start task",
-				zap.String("task_id", task.ID),
-				zap.Error(err))
-			s.handleAutoStartFailure(asyncCtx, task.ID, eventName, autoStartLaunchTokens{
-				hasGuard:                 hasGuard,
-				restoreQueuePromotion:    restoreQueuePromotion,
-				queuePromotionToken:      queuePromotionToken,
-				restoreAutoStartOnCreate: restoreAutoStartOnCreate,
-			})
-			return
-		}
-		if restoreAutoStartOnCreate {
-			s.completeAutoStartOnCreate(asyncCtx, task.ID, eventName)
-		}
-	}()
-}
-
-func taskRequiresManualForkPRStart(task *models.Task) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	required, _ := task.Metadata[models.MetaKeyForkPRRequiresManualStart].(bool)
-	return required
-}
-
-func (s *Service) skipForkPRAutoStart(ctx context.Context, task *models.Task, eventName string, autoStartOnCreateClaimed bool) bool {
-	if !taskRequiresManualForkPRStart(task) {
-		return false
-	}
-	s.logger.Info(eventName+": fork review task is waiting for a manual start",
-		zap.String("task_id", task.ID))
-	if autoStartOnCreateClaimed || models.HasAutoStartOnCreateIntent(task.Metadata) || models.HasAutoStartOnCreateInFlight(task.Metadata) {
-		s.discardAutoStartOnCreate(ctx, task.ID, eventName)
-	}
-	return true
-}
-
-// autoStartOfficeTaskForLoadedStep is the Office-aware counterpart of the
-// kanban launch path above. An Office task has no session-based launch route
-// (see validateOfficeRuntimeEnv) â€” StartTask can never succeed for it, it
-// just logs "office runtime context is incomplete" and starts nothing. Queue
-// a run through the engine's Office adapters instead, the same mechanism the
-// scheduler's recovery sweep and the "assign task" flow already use to start
-// Office work (internal/office/service/scheduler_recovery.go).
-func (s *Service) autoStartOfficeTaskForLoadedStep(ctx context.Context, task *models.Task, step *wfmodels.WorkflowStep, eventName string, restoreQueuePromotion bool, stepTransitionID int64, moveOptions *workflowmove.EntryOptions, restoreAutoStartOnCreate bool) {
-	queuePromotionToken := queuePromotionLifecycleToken(task)
-	// Async for the same reason as the kanban path above: the event bus
-	// delivers synchronously and blocking here would stall the HTTP handler
-	// that published the move.
-	go func() {
-		asyncCtx := context.WithoutCancel(ctx)
-
-		_, hasGuard := task.Metadata[models.MetaKeyAutoStartGuard]
-		if hasGuard {
-			if !s.claimAutoStart(asyncCtx, task.ID, eventName) {
-				s.logger.Debug(eventName+": auto-start claim lost; watcher path will launch",
-					zap.String("task_id", task.ID))
-				return
-			}
-		}
-
-		outcome, err := s.queueOfficeAutoStartRun(asyncCtx, task, step, stepTransitionID, moveOptions)
-		if err != nil {
-			s.logger.Error(eventName+": failed to queue office auto-start run",
-				zap.String("task_id", task.ID),
-				zap.Error(err))
-			s.handleAutoStartFailure(asyncCtx, task.ID, eventName, autoStartLaunchTokens{
-				hasGuard:                 hasGuard,
-				restoreQueuePromotion:    restoreQueuePromotion,
-				queuePromotionToken:      queuePromotionToken,
-				restoreAutoStartOnCreate: restoreAutoStartOnCreate,
-			})
-			return
-		}
-		// Log the outcome only after the attempt actually resolves â€” the log
-		// site this replaced ran before the goroutine below it, so it
-		// asserted a queued run whether or not one was. QueueOutcomeQueued
-		// is the only case that means a new runs row was actually inserted;
-		// deduped/coalesced are logged at Debug so a re-entry that is
-		// correctly suppressed within its own window does not read as a
-		// launch failure.
-		if outcome == engine.QueueOutcomeQueued {
-			s.logger.Info(eventName+": queued office run (no session, auto-start step)",
-				zap.String("task_id", task.ID),
-				zap.String("to_step_id", step.ID))
-			if restoreAutoStartOnCreate {
-				s.completeAutoStartOnCreate(asyncCtx, task.ID, eventName)
-			}
-			return
-		}
-		s.logger.Debug(eventName+": office auto-start run not queued",
-			zap.String("task_id", task.ID),
-			zap.String("to_step_id", step.ID),
-			zap.String("outcome", string(outcome)))
-		if restoreAutoStartOnCreate {
-			s.completeAutoStartOnCreate(asyncCtx, task.ID, eventName)
-		}
-	}()
-}
-
-// officeAutoStartRunReason mirrors office/service.RunReasonTaskAssigned
-// ("task_assigned"). Kept as a literal rather than importing
-// internal/office/service: the two packages intentionally avoid importing
-// each other (see runsServiceEngineAdapter in backendapp/main.go), so a
-// shared reason string is duplicated rather than pulled across the boundary.
-const officeAutoStartRunReason = "task_assigned"
-
-// officeRunPayloadOneTimeInstructionsKey names the run-payload field carrying a
-// move's one-shot instructions into an office run. It must match the reader in
-// office/service (officeservice.RunPayloadOneTimeInstructionsKey); the two
-// packages intentionally avoid importing each other, so the key is duplicated
-// as a literal rather than shared across the boundary (same rationale as
-// officeAutoStartRunReason above).
-const officeRunPayloadOneTimeInstructionsKey = "one_time_instructions"
-
-// queueOfficeAutoStartRun makes auto_start_agent Office-aware: instead of
-// StartTask (kanban-only), it resolves an agent the same way a "primary"
-// queue_run target would â€” preferring the task's current runner participant,
-// falling back to its assignee â€” and queues a run through engineRunQueue.
-func (s *Service) queueOfficeAutoStartRun(ctx context.Context, task *models.Task, step *wfmodels.WorkflowStep, stepTransitionID int64, moveOptions *workflowmove.EntryOptions) (engine.QueueOutcome, error) {
-	if s.engineRunQueue == nil {
-		return "", fmt.Errorf("office run queue is not wired")
-	}
-	agentProfileID := task.AssigneeAgentProfileID
-	if s.enginePrimary != nil {
-		resolved, err := s.enginePrimary.PrimaryAgentProfileID(ctx, step.ID, task.ID)
-		if err != nil {
-			return "", fmt.Errorf("resolve primary agent for office auto-start on task %s: %w", task.ID, err)
-		}
-		if resolved != "" {
-			agentProfileID = resolved
-		}
-	}
-	if agentProfileID == "" {
-		return "", fmt.Errorf("no agent profile resolved for office auto-start on task %s", task.ID)
-	}
-	payload := map[string]any{metaKeyTaskID: task.ID}
-	// An office run builds its prompt from a per-reason template, not the
-	// durable step prompt, so a move's one-shot instructions ride on the run
-	// payload and are appended by the office prompt builder (BuildPrompt reads
-	// officeRunPayloadOneTimeInstructionsKey). reset_context is a no-op for a
-	// fresh office run, and skip_step_prompt with no instructions was already
-	// suppressed by the caller before this path was reached.
-	if moveOptions != nil && moveOptions.Instructions != "" {
-		payload[officeRunPayloadOneTimeInstructionsKey] = moveOptions.Instructions
-	}
-	req := engine.QueueRunRequest{
-		AgentProfileID: agentProfileID,
-		TaskID:         task.ID,
-		CausingTaskID:  task.ID,
-		WorkflowStepID: step.ID,
-		Reason:         officeAutoStartRunReason,
-		IdempotencyKey: officeAutoStartIdempotencyKey(task, agentProfileID, step.ID, stepTransitionID),
-		Payload:        payload,
-	}
-	if stepTransitionID != 0 {
-		req.CausingStepTransitionID = strconv.FormatInt(stepTransitionID, 10)
-	}
-	return s.engineRunQueue.QueueRun(ctx, req)
-}
-
-// officeAutoStartIdempotencyKey uses the immutable workflow-step transition
-// row as the per-entry component. A zero stepTransitionID means the
-// per-occurrence identity is unavailable, so the enqueue goes keyless rather
-// than falling back to a time-derived key that would never suppress a
-// redelivery.
-func officeAutoStartIdempotencyKey(task *models.Task, agentProfileID, stepID string, stepTransitionID int64) string {
-	if stepTransitionID == 0 {
-		runsservice.ReportKeylessEnqueue(officeAutoStartRunReason, runsservice.KeylessCauseUnresolved, "zero_step_transition")
-		return ""
-	}
-	entryID := strconv.FormatInt(stepTransitionID, 10)
-	return fmt.Sprintf("%s:%s:%s:%s:%s",
-		officeAutoStartRunReason, task.ID, agentProfileID, stepID, entryID)
-}
-
-// handleAutoStartFailure records a failed auto-start attempt. It restores the
-// MetaKeyAutoStartClaimed token only when hasGuard is true: claimAutoStart is
-// only ever called (and the token only ever taken) when the task carries
-// MetaKeyAutoStartGuard, so restoring it unconditionally stamps
-// auto_start_claimed onto tasks that never carried the guard, corrupting the
-// invariant documented at MetaKeyAutoStartGuard. It also restores
-// MetaKeyAutoStartOnCreate when this attempt claimed it, so a StartTask/queue
-// failure before a durable session or run exists leaves the task retryable by
-// the next startup sweep instead of stranded with no marker at all. It also
-// stamps MetaKeyAutoStartFailed so the failure surfaces on the task card
-// instead of only in backend logs.
-func (s *Service) handleAutoStartFailure(ctx context.Context, taskID, eventName string, tokens autoStartLaunchTokens) {
-	if tokens.hasGuard {
-		s.restoreAutoStartClaim(ctx, taskID, eventName)
-	}
-	if tokens.restoreQueuePromotion {
-		s.restoreTaskLifecycleToken(ctx, taskID, models.MetaKeyQueuePromotionPending, tokens.queuePromotionToken, eventName)
-	}
-	if tokens.restoreAutoStartOnCreate {
-		s.restoreAutoStartOnCreate(ctx, taskID, eventName)
-	}
-	s.setTaskAutoStartFailedMarker(ctx, taskID, eventName)
-}
-
-//nolint:cyclop,gocognit,funlen // deferred launches coordinate two durable tokens and async success/failure cleanup
-func (s *Service) launchDeferredTask(ctx context.Context, task *models.Task, eventName string, restoreQueuePromotion bool, autoStartOnCreateClaimed ...bool) bool {
-	if task.Metadata == nil {
-		return false
-	}
-	raw, ok := task.Metadata[models.MetaKeyDeferredLaunch]
-	if !ok {
-		return false
-	}
-	encoded, err := json.Marshal(raw)
-	if err != nil {
-		if len(autoStartOnCreateClaimed) > 0 && autoStartOnCreateClaimed[0] {
-			s.restoreAutoStartOnCreate(ctx, task.ID, eventName)
-		}
-		return false
-	}
-	var intent struct {
-		Intent            string                 `json:"intent"`
-		AgentProfileID    string                 `json:"agent_profile_id"`
-		ExecutorID        string                 `json:"executor_id"`
-		ExecutorProfileID string                 `json:"executor_profile_id"`
-		UserID            string                 `json:"user_id"`
-		RecordRecentUse   bool                   `json:"record_recent_use"`
-		Prompt            string                 `json:"prompt"`
-		PlanMode          bool                   `json:"plan_mode"`
-		Attachments       []v1.MessageAttachment `json:"attachments"`
-	}
-	if err := json.Unmarshal(encoded, &intent); err != nil || intent.AgentProfileID == "" {
-		s.logger.Warn(eventName+": invalid deferred launch intent", zap.String("task_id", task.ID), zap.Error(err))
-		if len(autoStartOnCreateClaimed) > 0 && autoStartOnCreateClaimed[0] {
-			s.restoreAutoStartOnCreate(ctx, task.ID, eventName)
-		}
-		return true
-	}
-	createClaimed := false
-	requestedCreateClaim := len(autoStartOnCreateClaimed) > 0 && autoStartOnCreateClaimed[0]
-	if requestedCreateClaim || models.HasAutoStartOnCreateIntent(task.Metadata) || models.HasAutoStartOnCreateInFlight(task.Metadata) {
-		claimResult := s.claimAutoStartOnCreateForLaunch(ctx, task, requestedCreateClaim)
-		switch claimResult {
-		case autoStartOnCreateClaimOwned:
-			createClaimed = true
-		case autoStartOnCreateNoIntent:
-			if requestedCreateClaim {
-				return true
-			}
-		default:
-			return true
-		}
-	}
-	launchIntent := IntentStart
-	if intent.Intent == "prepare" {
-		launchIntent = IntentPrepare
-	}
-	go func() {
-		launchCtx := context.WithoutCancel(ctx)
-		wip, claimOK := s.claimDeferredLaunch(launchCtx, task.ID, eventName)
-		if !claimOK {
-			if createClaimed {
-				s.restoreAutoStartOnCreate(launchCtx, task.ID, eventName)
-			}
-			return
-		}
-		launchResp, launchErr := s.LaunchSession(launchCtx, &LaunchSessionRequest{
-			TaskID: task.ID, Intent: launchIntent, AgentProfileID: intent.AgentProfileID,
-			reusePreparedPrimary: launchIntent == IntentStart && models.HasStartWhenUnblockedIntent(task),
-			ExecutorID:           intent.ExecutorID, ExecutorProfileID: intent.ExecutorProfileID,
-			WorkflowStepID: task.WorkflowStepID, Prompt: intent.Prompt,
-			PlanMode: intent.PlanMode, Attachments: intent.Attachments, LaunchWorkspace: true,
-		})
-		if launchErr != nil || launchResp == nil || !launchResp.Success {
-			if launchErr == nil {
-				launchErr = errors.New("deferred launch returned an unsuccessful response")
-			}
-			s.logger.Error(eventName+": failed to launch deferred task", zap.String("task_id", task.ID), zap.Error(launchErr))
-			s.restoreDeferredLaunch(launchCtx, task.ID, wip, eventName)
-			if restoreQueuePromotion {
-				s.restoreTaskLifecycleToken(launchCtx, task.ID, models.MetaKeyQueuePromotionPending, queuePromotionLifecycleToken(task), eventName)
-			}
-			if createClaimed {
-				s.restoreAutoStartOnCreate(launchCtx, task.ID, eventName)
-			}
-			return
-		}
-		if createClaimed {
-			s.completeAutoStartOnCreate(launchCtx, task.ID, eventName)
-		}
-		if intent.RecordRecentUse {
-			s.recordSuccessfulDeferredTaskProfileAsync(launchCtx, intent.UserID, launchResp.AgentProfileID)
-		}
-		// Publish the repository-backed task, not the pre-claim snapshot this
-		// closure captured: a concurrent ceiling deferral can write a fresh
-		// deferred_launch record while LaunchSession runs, and deleting the
-		// key from the stale in-memory copy would both discard that
-		// concurrent write and publish it as gone.
-		current, err := s.repo.GetTask(launchCtx, task.ID)
-		if err != nil {
-			s.logger.Warn(eventName+": failed to reload task after deferred launch; publishing pre-launch snapshot",
-				zap.String("task_id", task.ID), zap.Error(err))
-			current = task
-			delete(current.Metadata, models.MetaKeyDeferredLaunch)
-			current.UpdatedAt = time.Now().UTC()
-		}
-		s.publishTaskUpdated(launchCtx, current)
-	}()
-	return true
-}
-
-// claimDeferredLaunch reserves the launch-intent keys of a task's shared
-// deferred_launch record for the gate that is about to fire (WIP promotion or
-// dependency resolution). It takes only the launch-intent keys and leaves any
-// concurrently-written ceiling_* keys in place (AC-59a) â€” the same sub-key
-// take/restore protocol claimDeferredLaunchForStart uses for the direct-start
-// path, so the two consumers of the shared record can never clobber each
-// other's half of it.
-func (s *Service) claimDeferredLaunch(ctx context.Context, taskID, eventName string) (map[string]interface{}, bool) {
-	wip, claimed, err := s.repo.TakeTaskDeferredLaunchWIPKeys(ctx, taskID)
-	if err != nil {
-		s.logger.Warn(eventName+": failed to claim deferred launch", zap.String("task_id", taskID), zap.Error(err))
-		return nil, false
-	}
-	return wip, claimed
-}
-
-// restoreDeferredLaunch puts a failed launch's claimed keys back, merging
-// into whatever the record holds now rather than replacing it â€” so a ceiling
-// record written while the launch was in flight survives the restore.
-func (s *Service) restoreDeferredLaunch(ctx context.Context, taskID string, wip map[string]interface{}, eventName string) {
-	if len(wip) == 0 {
-		return
-	}
-	if err := s.repo.RestoreTaskDeferredLaunchWIPKeys(ctx, taskID, wip); err != nil {
-		s.logger.Warn(eventName+": failed to restore deferred launch intent", zap.String("task_id", taskID), zap.Error(err))
-	}
-}
-
-// claimAutoStart atomically removes the MetaKeyAutoStartClaimed token from a
-// task. It returns true only for the first caller that removes the key.
-// Both Path A (event-driven autoStartTaskForStep) and Path B (watcher's
-// synchronous autoStartReviewTask) must call this when the token is present;
-// only the winner proceeds to StartTask. When the token is absent (ordinary
-// non-watcher auto-start), the caller skips the claim and launches as before.
-func (s *Service) claimAutoStart(ctx context.Context, taskID, eventName string) bool {
-	remover, ok := s.repo.(taskMetadataKeyRemover)
-	if !ok {
-		return true // repo doesn't support atomic removal; allow launch
-	}
-	claimed, err := remover.RemoveTaskMetadataKey(ctx, taskID, models.MetaKeyAutoStartClaimed)
-	if err != nil {
-		s.logger.Warn(eventName+": failed to claim auto-start token",
-			zap.String("task_id", taskID), zap.Error(err))
-		return false
-	}
-	return claimed
-}
-
-// restoreAutoStartClaim puts the MetaKeyAutoStartClaimed token back when a
-// launch fails so a later event trigger can retry. Mirrors restoreDeferredLaunch.
-func (s *Service) restoreAutoStartClaim(ctx context.Context, taskID, eventName string) {
-	setter, ok := s.repo.(interface {
-		SetTaskMetadataKey(context.Context, string, string, interface{}) error
-	})
-	if !ok {
-		return
-	}
-	if err := setter.SetTaskMetadataKey(ctx, taskID, models.MetaKeyAutoStartClaimed, true); err != nil {
-		s.logger.Warn(eventName+": failed to restore auto-start claim",
-			zap.String("task_id", taskID), zap.Error(err))
-	}
-}
-
-// setTaskAutoStartFailedMarker stamps MetaKeyAutoStartFailed on a task and
-// republishes task.updated so the failure surfaces on the card. Cleared by
-// clearTaskAutoStartFailedMarker when a session for the task next reaches
-// STARTING/RUNNING.
-func (s *Service) setTaskAutoStartFailedMarker(ctx context.Context, taskID, eventName string) {
-	setter, ok := s.repo.(taskMetadataKeySetterIfNoActiveSession)
-	if !ok {
-		s.logger.Warn(eventName+": repository cannot conditionally set auto-start-failed marker",
-			zap.String("task_id", taskID))
-		return
-	}
-	written, err := setter.SetTaskMetadataKeyIfNoActiveSession(ctx, taskID, models.MetaKeyAutoStartFailed, true)
-	if err != nil {
-		s.logger.Warn(eventName+": failed to set auto-start-failed marker",
-			zap.String("task_id", taskID), zap.Error(err))
-		return
-	}
-	if !written {
-		s.logger.Debug(eventName+": skipped auto-start-failed marker because task work is active",
-			zap.String("task_id", taskID))
-		return
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil || task == nil {
-		s.logger.Warn(eventName+": failed to load task for auto-start-failed publish",
-			zap.String("task_id", taskID), zap.Error(err))
-		return
-	}
-	s.publishTaskUpdated(ctx, task)
-}
-
-// handleTaskMovedWithSession handles the case where a task with an existing session
-// is moved between steps. It processes on_exit for the source step and on_enter
-// for the target step.
-//
-// The on_exit/on_enter processing is launched asynchronously because this handler
-// runs synchronously inside the in-memory event bus Publish call. If processOnEnter
-// blocks (e.g., auto_start_agent waiting for the agent turn), the MoveTask HTTP
-// handler that published the event also blocks, causing browser request timeouts.
-func (s *Service) handleTaskMovedWithSession(ctx context.Context, data watcher.TaskMovedEventData) {
-	s.handleTaskMovedWithBarrier(ctx, data, false, nil)
-}
-
-func (s *Service) handleTaskMovedWithBarrier(ctx context.Context, data watcher.TaskMovedEventData, manualBarrier bool, queuePromotionToken interface{}) {
-	session, err := s.repo.GetTaskSession(ctx, data.SessionID)
-	if err != nil {
-		s.logger.Warn("task.moved: failed to load session",
-			zap.String("session_id", data.SessionID),
-			zap.Error(err))
-		return
-	}
-	s.fromStepAndTargetForTaskMoved(ctx, data, session, nil, nil, manualBarrier, queuePromotionToken)
-}
-
-func (s *Service) handleTaskMovedWithLoadedSession(
-	ctx context.Context,
-	data watcher.TaskMovedEventData,
-	session *models.TaskSession,
-	fromStep, targetStep *wfmodels.WorkflowStep,
-	manualBarrier bool,
-	queuePromotionToken interface{},
-) {
-	s.fromStepAndTargetForTaskMoved(ctx, data, session, fromStep, targetStep, manualBarrier, queuePromotionToken)
-}
-
-func (s *Service) fromStepAndTargetForTaskMoved(
-	ctx context.Context,
-	data watcher.TaskMovedEventData,
-	session *models.TaskSession,
-	fromStep, targetStep *wfmodels.WorkflowStep,
-	manualBarrier bool,
-	queuePromotionToken interface{},
-) {
-	if session == nil {
-		return
-	}
-
-	if data.QueuedForStepID != "" && !data.WIPAdmitted {
-		go s.processQueuedMoveExit(
-			context.WithoutCancel(ctx), data.TaskID, session, fromStep, data.FromStepID,
-		)
-		return
-	}
-	if manualBarrier {
-		go s.processManualMoveLifecycleWithFeederBarrier(
-			context.WithoutCancel(ctx), data.TaskID, session, fromStep, targetStep,
-			data.FromStepID, data.ToStepID, data.TaskDescription, data.StepTransitionID,
-		)
-		return
-	}
-	go func() {
-		if err := s.processStepExitAndEnterWithSteps(
-			context.WithoutCancel(ctx), data.TaskID, session, fromStep, targetStep,
-			data.FromStepID, data.ToStepID, data.TaskDescription, data.QueuePromotion, queuePromotionToken, data.StepTransitionID,
-		); err != nil {
-			s.logger.Warn("task.moved: step exit and enter lifecycle failed",
-				zap.String("task_id", data.TaskID),
-				zap.String("from_step_id", data.FromStepID),
-				zap.String("to_step_id", data.ToStepID),
-				zap.Error(err))
-		}
-	}()
-}
-
-func (s *Service) processStepExit(ctx context.Context, taskID string, session *models.TaskSession, fromStepID string) {
-	fromStep, err := s.loadWorkflowStepForLifecycle(ctx, fromStepID, "queued move source")
-	if err != nil {
-		s.logger.Warn("failed to load from-step for queued move on_exit",
-			zap.String("step_id", fromStepID), zap.Error(err))
-		return
-	}
-	if err := s.processStepExitWithStep(ctx, taskID, session, fromStep, fromStepID); err != nil {
-		s.logger.Warn("failed to process queued move on_exit",
-			zap.String("task_id", taskID), zap.String("step_id", fromStepID), zap.Error(err))
-	}
-}
-
-func (s *Service) processStepExitWithStep(ctx context.Context, taskID string, session *models.TaskSession, fromStep *wfmodels.WorkflowStep, fromStepID string) error {
-	if fromStep == nil {
-		var err error
-		fromStep, err = s.loadWorkflowStepForLifecycle(ctx, fromStepID, "queued move source")
-		if err != nil {
-			return err
-		}
-	}
-	s.processOnExit(ctx, taskID, session, fromStep)
-	return nil
-}
-
-// ensureQueuedMoveExitDescriptor records the source step on the durable
-// queued-move token. Older rows may contain only true; the event payload lets
-// the first delivery upgrade those rows before the asynchronous side effect.
-func (s *Service) ensureQueuedMoveExitDescriptor(ctx context.Context, task *models.Task, fromStepID string) bool {
-	if task == nil || fromStepID == "" || task.Metadata == nil {
-		return false
-	}
-	if _, completed := task.Metadata[models.MetaKeyQueuedMoveExitCompleted]; completed {
-		return false
-	}
-	value, marked := task.Metadata[models.MetaKeyQueuedMoveExitPending]
-	if !marked {
-		return false
-	}
-	if descriptor, ok := value.(map[string]interface{}); ok {
-		if source, _ := descriptor["from_step_id"].(string); source == fromStepID {
-			return true
-		}
-	}
-	setter, ok := s.repo.(taskMetadataKeySetter)
-	if !ok {
-		return false
-	}
-	if err := setter.SetTaskMetadataKey(ctx, task.ID, models.MetaKeyQueuedMoveExitPending, map[string]interface{}{
-		"from_step_id": fromStepID,
-	}); err != nil {
-		s.logger.Warn("failed to persist queued move source step",
-			zap.String("task_id", task.ID), zap.Error(err))
-		return false
-	}
-	return true
-}
-
-func queuedMoveExitCompleted(task *models.Task) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	_, completed := task.Metadata[models.MetaKeyQueuedMoveExitCompleted]
-	return completed
-}
-
-func manualMoveLifecyclePending(task *models.Task) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	if _, pending := task.Metadata[models.MetaKeyManualMoveLifecyclePending]; !pending {
-		return false
-	}
-	_, completed := task.Metadata[models.MetaKeyManualMoveLifecycleCompleted]
-	return !completed
-}
-
-func manualMoveLifecycleCompleted(task *models.Task) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	_, completed := task.Metadata[models.MetaKeyManualMoveLifecycleCompleted]
-	return completed
-}
-
-func manualMoveLifecycleSourceStep(task *models.Task) string {
-	if task == nil || task.Metadata == nil {
-		return ""
-	}
-	value, ok := task.Metadata[models.MetaKeyManualMoveLifecyclePending]
-	if !ok {
-		return ""
-	}
-	if descriptor, ok := value.(map[string]interface{}); ok {
-		source, _ := descriptor["from_step_id"].(string)
-		return source
-	}
-	return ""
-}
-
-// processQueuedMoveExit runs the source-step side effect exactly once per
-// task. The in-memory lock serializes duplicate event deliveries, while the
-// pending/completed metadata pair makes the ordering recoverable after a
-// process restart.
-func (s *Service) processQueuedMoveExit(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	fromStep *wfmodels.WorkflowStep,
-	fromStepID string,
-) {
-	lockValue, _ := s.queuedMoveLifecycleLocks.LoadOrStore(taskID, &sync.Mutex{})
-	lock := lockValue.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
-
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil || task == nil || queuedMoveExitCompleted(task) {
-		return
-	}
-	if _, pending := task.Metadata[models.MetaKeyQueuedMoveExitPending]; !pending {
-		return
-	}
-	if sourceStepID := queuedMoveExitSourceStep(task); sourceStepID != "" && sourceStepID != fromStepID {
-		// A stale delivery from an earlier move must not execute against the
-		// marker for a newer queued move on the same task.
-		return
-	}
-	if s.onQueuedMoveExitStart != nil {
-		s.onQueuedMoveExitStart()
-	}
-	if err := s.processStepExitWithStep(ctx, taskID, session, fromStep, fromStepID); err != nil {
-		s.logger.Warn("failed to process queued move on_exit",
-			zap.String("task_id", taskID), zap.String("step_id", fromStepID), zap.Error(err))
-		return
-	}
-	if !s.persistQueuedMoveExitCompletion(ctx, taskID) {
-		return
-	}
-	s.clearManualMoveLifecyclePending(ctx, taskID)
-	if s.onQueuedMoveExitComplete != nil {
-		s.onQueuedMoveExitComplete()
-	}
-	s.continueQueuedMoveLifecycle(ctx, taskID, fromStepID)
-}
-
-func (s *Service) persistQueuedMoveExitCompletion(ctx context.Context, taskID string) bool {
-	setter, ok := s.repo.(taskMetadataKeySetter)
-	if !ok {
-		s.logger.Warn("queued move source-exit completion cannot be persisted",
-			zap.String("task_id", taskID))
-		return false
-	}
-	if err := setter.SetTaskMetadataKey(ctx, taskID, models.MetaKeyQueuedMoveExitCompleted, true); err != nil {
-		s.logger.Warn("failed to persist queued move source-exit completion",
-			zap.String("task_id", taskID), zap.Error(err))
-		return false
-	}
-	if remover, ok := s.repo.(taskMetadataKeyRemover); ok {
-		if _, err := remover.RemoveTaskMetadataKey(ctx, taskID, models.MetaKeyQueuedMoveExitPending); err != nil {
-			s.logger.Warn("failed to clear queued move source-exit token",
-				zap.String("task_id", taskID), zap.Error(err))
-		}
-	}
-	return true
-}
-
-func (s *Service) clearManualMoveLifecyclePending(ctx context.Context, taskID string) {
-	remover, ok := s.repo.(taskMetadataKeyRemover)
-	if !ok {
-		return
-	}
-	if _, err := remover.RemoveTaskMetadataKey(ctx, taskID, models.MetaKeyManualMoveLifecyclePending); err != nil {
-		s.logger.Warn("failed to clear manual move lifecycle token",
-			zap.String("task_id", taskID), zap.Error(err))
-	}
-}
-
-func (s *Service) persistManualMoveLifecycleCompletion(ctx context.Context, taskID string) bool {
-	setter, ok := s.repo.(taskMetadataKeySetter)
-	if !ok {
-		s.logger.Warn("manual move lifecycle completion cannot be persisted",
-			zap.String("task_id", taskID))
-		return false
-	}
-	if err := setter.SetTaskMetadataKey(ctx, taskID, models.MetaKeyManualMoveLifecycleCompleted, true); err != nil {
-		s.logger.Warn("failed to persist manual move lifecycle completion",
-			zap.String("task_id", taskID), zap.Error(err))
-		return false
-	}
-	s.clearManualMoveLifecyclePending(ctx, taskID)
-	return true
-}
-
-func (s *Service) continueManualMoveLifecycle(ctx context.Context, taskID string) error {
-	latest, err := s.repo.GetTask(ctx, taskID)
-	if err != nil || latest == nil {
-		if err != nil {
-			return err
-		}
-		return errors.New("manual move lifecycle task not found")
-	}
-	if !manualMoveLifecycleCompleted(latest) {
-		return nil
-	}
-	if s.feederPulls == nil {
-		s.logger.Warn("manual move lifecycle has no feeder reconciler",
-			zap.String("task_id", taskID))
-		return errors.New("manual move lifecycle feeder reconciler is unavailable")
-	}
-	if err := s.feederPulls.ReconcileFeederPulls(ctx, latest.WorkflowID, latest.WorkflowStepID); err != nil {
-		s.logger.Warn("manual move lifecycle feeder reconciliation failed",
-			zap.String("task_id", taskID), zap.Error(err))
-		return err
-	}
-	return nil
-}
-
-func (s *Service) clearManualMoveLifecycleMarkersIfCompleted(ctx context.Context, taskID string, completedAt time.Time) (bool, error) {
-	cleaner, ok := s.repo.(manualMoveLifecycleMarkerCleaner)
-	if !ok {
-		return false, errors.New("repository cannot atomically clear manual move lifecycle markers")
-	}
-	cleared, err := cleaner.ClearManualMoveLifecycleMarkersIfCompleted(ctx, taskID, completedAt)
-	if err != nil {
-		s.logger.Warn("failed to clear manual move lifecycle markers",
-			zap.String("task_id", taskID), zap.Error(err))
-		return false, err
-	}
-	if cleared {
-		if task, loadErr := s.repo.GetTask(ctx, taskID); loadErr == nil && task != nil {
-			s.publishTaskUpdated(ctx, task)
-		}
-	}
-	return cleared, nil
-}
-
-// processManualMoveLifecycleWithFeederBarrier runs the original move lifecycle
-// before waking feeder pulls. The per-task lock and durable pending/completed
-// markers make duplicate deliveries and restart recovery safe.
-func (s *Service) processManualMoveLifecycleWithFeederBarrier(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	fromStep, targetStep *wfmodels.WorkflowStep,
-	fromStepID, toStepID, taskDescription string,
-	entryIDs ...int64,
-) {
-	lockValue, _ := s.queuedMoveLifecycleLocks.LoadOrStore(taskID, &sync.Mutex{})
-	lock := lockValue.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
-
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil || task == nil || !manualMoveLifecyclePending(task) {
-		return
-	}
-	if sourceStepID := manualMoveLifecycleSourceStep(task); sourceStepID != "" && sourceStepID != fromStepID {
-		return
-	}
-	if task.WorkflowStepID != toStepID {
-		return
-	}
-	if s.onManualMoveLifecycleStart != nil {
-		s.onManualMoveLifecycleStart()
-	}
-	if err := s.processStepExitAndEnterWithSteps(
-		ctx, taskID, session, fromStep, targetStep,
-		fromStepID, toStepID, taskDescription, false, nil, entryIDs...,
-	); err != nil {
-		s.logger.Warn("manual move lifecycle stopped before completion",
-			zap.String("task_id", taskID), zap.String("from_step_id", fromStepID),
-			zap.String("to_step_id", toStepID), zap.Error(err))
-		return
-	}
-	if !s.persistManualMoveLifecycleCompletion(ctx, taskID) {
-		return
-	}
-	s.continueManualMoveLifecycle(ctx, taskID)
-}
-
-func (s *Service) continueQueuedMoveLifecycle(ctx context.Context, taskID, vacatedStepID string) {
-	latest, err := s.repo.GetTask(ctx, taskID)
-	if err != nil || latest == nil {
-		return
-	}
-	if hasQueuePromotionPending(latest) {
-		s.handleTaskQueuePromoted(ctx, watcher.TaskEventData{TaskID: taskID})
-	} else if latest.QueuedForStepID != "" && s.workflowStore != nil && vacatedStepID != "" {
-		s.workflowStore.pullNextTaskOnVacate(ctx, vacatedStepID, "")
-	}
-}
-
-// processStepExitAndEnter runs the on_exit â†’ clear review â†’ reload session â†’ on_enter
-// sequence for a step transition. Used by handleTaskMovedWithSession (where MoveTask
-// already persisted the step change in the DB).
-func (s *Service) processStepExitAndEnter(ctx context.Context, taskID string, session *models.TaskSession, fromStepID, toStepID, taskDescription string) error {
-	// Process on_exit for the step we're leaving
-	if err := s.processStepExitAndEnterWithSteps(ctx, taskID, session, nil, nil, fromStepID, toStepID, taskDescription, false, nil); err != nil {
-		s.logger.Warn("step exit and enter lifecycle failed",
-			zap.String("task_id", taskID), zap.String("from_step_id", fromStepID),
-			zap.String("to_step_id", toStepID), zap.Error(err))
-		return err
-	}
-	return nil
-}
-
-func (s *Service) processStepExitAndEnterWithSteps(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	fromStep, targetStep *wfmodels.WorkflowStep,
-	fromStepID, toStepID, taskDescription string, queuePromotion bool, queuePromotionToken interface{},
-	entryIDs ...int64,
-) error {
-	if fromStep == nil {
-		var err error
-		fromStep, err = s.loadWorkflowStepForLifecycle(ctx, fromStepID, "transition source")
-		if err != nil {
-			if queuePromotion {
-				s.restoreTaskLifecycleToken(ctx, taskID, models.MetaKeyQueuePromotionPending, queuePromotionToken, "task.moved source lookup")
-			}
-			return err
-		}
-	}
-	s.processOnExit(ctx, taskID, session, fromStep)
-
-	if targetStep == nil {
-		var err error
-		targetStep, err = s.loadWorkflowStepForLifecycle(ctx, toStepID, "transition target")
-		if err != nil {
-			if queuePromotion {
-				s.restoreTaskLifecycleToken(ctx, taskID, models.MetaKeyQueuePromotionPending, queuePromotionToken, "task.moved target lookup")
-			}
-			return err
-		}
-	}
-
-	clearReview := targetStep.HasOnEnterAction(wfmodels.OnEnterAutoStartAgent)
-	if err := s.finalizeStepEnter(ctx, taskID, session.ID, targetStep, taskDescription, clearReview, fromStep, entryIDs...); err != nil {
-		if queuePromotion {
-			s.restoreTaskLifecycleToken(ctx, taskID, models.MetaKeyQueuePromotionPending, queuePromotionToken, "task.moved")
-		}
-		return err
-	}
-	return nil
-}
-
-// finalizeStepEnter optionally clears review status, reloads the session, and
-// processes on_enter actions for the target step. Shared by executeStepTransition
-// and processStepExitAndEnter.
-func (s *Service) finalizeStepEnter(ctx context.Context, taskID, sessionID string, targetStep *wfmodels.WorkflowStep, taskDescription string, clearReview bool, sourceStep *wfmodels.WorkflowStep, entryIDs ...int64) error {
-	if clearReview {
-		if err := s.repo.UpdateSessionReviewStatus(ctx, sessionID, ""); err != nil {
-			s.logger.Warn("failed to clear session review status",
-				zap.String("session_id", sessionID),
-				zap.Error(err))
-			return fmt.Errorf("clear session review status: %w", err)
-		}
-	}
-
-	// Reload session after on_exit may have changed metadata
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		s.logger.Warn("failed to load session for on_enter",
-			zap.String("session_id", sessionID), zap.Error(err))
-		s.setSessionWaitingForInput(ctx, taskID, sessionID)
-		return fmt.Errorf("load session for on_enter: %w", err)
-	}
-
-	// transitionID 0: this path (manual move / legacy on_turn_start/complete) does
-	// not attach a step-entry ResultHolder before ApplyTransition, so no
-	// entry was allocated for this step-entry. processOnEnter's engine-owned
-	// action cases treat transitionID==0 as "not this Build round's dispatch
-	// path" and skip with a log rather than executing â€” see
-	// docs/specs/workflow-on-enter-action-dispatch/spec.md and the task
-	// plan's scope note for why E2-E5 dispatch is deferred.
-	var transitionID int64
-	if len(entryIDs) > 0 {
-		transitionID = entryIDs[0]
-	}
-	s.processOnEnter(ctx, taskID, session, targetStep, taskDescription, transitionID, sourceStep)
-	return nil
-}
-
-// resolveStepPlanMode determines whether plan mode should be active for a step.
-// Returns false for passthrough sessions, steps without enable_plan_mode, or when the agent
-// doesn't support MCP. Plan mode is only cleared by explicit on_exit/on_turn_complete
-// disable_plan_mode actions, not automatically when entering a non-plan-mode step.
-// This preserves user-initiated plan mode across workflow transitions.
-func (s *Service) resolveStepPlanMode(ctx context.Context, session *models.TaskSession, step *wfmodels.WorkflowStep, isPassthrough bool) bool {
-	hasPlanMode := step.HasOnEnterAction(wfmodels.OnEnterEnablePlanMode)
-
-	// Plan mode requires MCP support.
-	if hasPlanMode && !s.resolveSessionMCPSupport(ctx, session) {
-		s.logger.Warn("skipping plan mode for step: agent does not support MCP",
-			zap.String("session_id", session.ID),
-			zap.String("step_id", step.ID))
-		hasPlanMode = false
-	}
-
-	return hasPlanMode
-}
-
-// resolveStepAgentProfile returns the effective agent profile ID for a step.
-// Resolution order: step override -> workflow default -> empty (use current session's profile).
-func (s *Service) resolveStepAgentProfile(ctx context.Context, step *wfmodels.WorkflowStep) string {
-	if step == nil || step.SessionTarget != nil {
-		return ""
-	}
-	if step.AgentProfileID != "" {
-		return step.AgentProfileID
-	}
-	return s.workflowDefaultProfile(ctx, step)
-}
-
-// workflowDefaultProfile returns the default agent profile of the step's
-// workflow, or "" when there is none or it cannot be read.
-func (s *Service) workflowDefaultProfile(ctx context.Context, step *wfmodels.WorkflowStep) string {
-	if s.workflowStepGetter == nil || step.WorkflowID == "" {
-		return ""
-	}
-	meta, err := s.getWorkflowMeta(ctx, step.WorkflowID)
-	if err != nil {
-		s.logger.Warn("failed to resolve workflow agent profile, falling back to task defaults",
-			zap.String("workflow_id", step.WorkflowID),
-			zap.String("step_id", step.ID),
-			zap.Error(err))
-		return ""
-	}
-	return meta.AgentProfileID
-}
-
-// stepProfileInputs returns the task's fixed-step replacement and the step's
-// own agent profile. replaced reports whether the task carries a replacement
-// for the step at all, which an empty replacement still settles.
-func (s *Service) stepProfileInputs(task *models.Task, step *wfmodels.WorkflowStep) (replacement string, replaced bool, own string) {
-	if task != nil && step.SessionTarget == nil && task.WorkflowID == step.WorkflowID {
-		replacement, replaced = task.WorkflowAgentOverrides.ReplacementFor(task.WorkflowID, step.ID)
-	}
-	return replacement, replaced, step.AgentProfileID
-}
-
-// completingEntryKeepsCurrentSession reports whether entering a completing
-// step carries no agent work of its own. Such an entry keeps the current
-// session rather than following the workflow default profile, so completing a
-// task cannot replace the conversation that finished the work. A finality
-// lookup failure returns an error so routing never treats an unknown
-// completing step as an ordinary profile-routed entry.
-func (s *Service) completingEntryKeepsCurrentSession(
-	ctx context.Context, task *models.Task, step *wfmodels.WorkflowStep,
-) (bool, error) {
-	if task == nil || step == nil || !step.CompleteTaskOnEnter ||
-		step.SessionTarget != nil || step.AgentProfileID != "" || len(step.Events.OnEnter) > 0 {
-		return false, nil
-	}
-	if _, replaced, _ := s.stepProfileInputs(task, step); replaced {
-		return false, nil
-	}
-	return s.workflowStepCompletesTaskOnEnter(ctx, step)
-}
-
-// workflowStepCompletesTaskOnEnter reports whether step is final and completes
-// its task on entry. Read failures return an error instead of an unknown
-// result.
-func (s *Service) workflowStepCompletesTaskOnEnter(
-	ctx context.Context, step *wfmodels.WorkflowStep,
-) (bool, error) {
-	if step == nil || !step.CompleteTaskOnEnter {
-		return false, nil
-	}
-	if s.workflowStepGetter == nil {
-		return false, fmt.Errorf("workflow step getter unavailable while checking completing step %q", step.ID)
-	}
-	nextStep, err := s.workflowStepGetter.GetNextStepByPosition(ctx, step.WorkflowID, step.Position)
-	if err != nil {
-		return false, fmt.Errorf("load next workflow step for completing check: %w", err)
-	}
-	return wfmodels.CompletesTaskOnEnter(step, nextStep), nil
-}
-
-// resolveStepAgentProfileForTask applies a task's fixed-step substitution
-// before the ordinary workflow profile resolution. Explicit session targets
-// remain authoritative and therefore never consult this map.
-func (s *Service) resolveStepAgentProfileForTask(ctx context.Context, task *models.Task, step *wfmodels.WorkflowStep) string {
-	if task != nil && step != nil && step.SessionTarget == nil && task.WorkflowID == step.WorkflowID {
-		if replacement, ok := task.WorkflowAgentOverrides.ReplacementFor(task.WorkflowID, step.ID); ok {
-			return replacement
-		}
-	}
-	return s.resolveStepAgentProfile(ctx, step)
-}
-
-func (s *Service) resolveStepAgentProfileForTaskID(ctx context.Context, taskID string, step *wfmodels.WorkflowStep) (string, error) {
-	task, err := s.loadTaskForWorkflowProfile(ctx, taskID)
-	if err != nil {
-		return "", err
-	}
-	return s.resolveStepAgentProfileForTask(ctx, task, step), nil
-}
-
-// loadTaskForWorkflowProfile loads the task whose fixed-step replacements may
-// affect workflow profile resolution. An empty task ID keeps the profile-only
-// resolution path.
-func (s *Service) loadTaskForWorkflowProfile(ctx context.Context, taskID string) (*models.Task, error) {
-	if taskID == "" {
-		return nil, nil
-	}
-	if s.repo == nil {
-		return nil, fmt.Errorf("task repository unavailable while resolving workflow profile for task %q", taskID)
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		return nil, fmt.Errorf("load task %q while resolving workflow profile: %w", taskID, err)
-	}
-	if task == nil {
-		return nil, fmt.Errorf("task %q not found while resolving workflow profile", taskID)
-	}
-	return task, nil
-}
-
-// resolveWorkflowEntryProfile resolves the profile a task entry must follow.
-// A completing entry without agent work resolves none so the current session
-// stays the step's recipient.
-func (s *Service) resolveWorkflowEntryProfile(ctx context.Context, taskID string, step *wfmodels.WorkflowStep) (string, error) {
-	task, err := s.loadTaskForWorkflowProfile(ctx, taskID)
-	if err != nil {
-		return "", err
-	}
-	return s.resolveWorkflowStepProfileForTask(ctx, task, step)
-}
-
-// resolveWorkflowStepProfileForTask resolves the profile a step expects for
-// this task. A completing entry without agent work imposes no profile
-// constraint, so every entry and primary-selection reader agrees on the
-// destination.
-func (s *Service) resolveWorkflowStepProfileForTask(
-	ctx context.Context, task *models.Task, step *wfmodels.WorkflowStep,
-) (string, error) {
-	keepCurrent, err := s.completingEntryKeepsCurrentSession(ctx, task, step)
-	if err != nil {
-		return "", err
-	}
-	if keepCurrent {
-		return "", nil
-	}
-	return s.resolveStepAgentProfileForTask(ctx, task, step), nil
-}
-
-// resolveStepProfileSessionStartPolicy returns the destination step's session
-// start behavior. Invalid or absent values use the safe reuse default.
-func (s *Service) resolveStepProfileSessionStartPolicy(step *wfmodels.WorkflowStep) models.WorkflowProfileSessionStartPolicy {
-	if step == nil {
-		return models.WorkflowProfileSessionStartPolicyReuse
-	}
-	return models.NormalizeWorkflowProfileSessionStartPolicy(string(step.ProfileSessionStartPolicy))
-}
-
-// shouldKeepCurrentWorkflowStepSession reports whether profile-only routing
-// can keep the current session without applying replacement policy.
-func shouldKeepCurrentWorkflowStepSession(
-	effectiveProfile string,
-	currentProfile string,
-	startPolicy models.WorkflowProfileSessionStartPolicy,
-) bool {
-	return effectiveProfile == "" ||
-		(effectiveProfile == currentProfile && startPolicy == models.WorkflowProfileSessionStartPolicyReuse)
-}
-
-// resolveStepProfileSessionEndPolicy returns the source step's session end
-// behavior. Invalid or absent values use the conversation-preserving park default.
-func (s *Service) resolveStepProfileSessionEndPolicy(step *wfmodels.WorkflowStep) models.WorkflowProfileSessionEndPolicy {
-	if step == nil {
-		return models.WorkflowProfileSessionEndPolicyPark
-	}
-	return models.NormalizeWorkflowProfileSessionEndPolicy(string(step.ProfileSessionEndPolicy))
-}
-
-// tagSessionAsWorkflowSwitched records that a session's profile came from a
-// workflow step override rather than direct user selection. Uses the atomic
-// SetSessionMetadataKey (json_set) so other metadata keys are preserved.
-func (s *Service) tagSessionAsWorkflowSwitched(ctx context.Context, sessionID string) {
-	s.persistWorkflowSwitchTag(ctx, sessionID, true)
-}
-
-// tagSessionAsWorkflowSwitchedForSnapshot records workflow ownership using the
-// metadata observed by the caller. A workflow entry can run asynchronously
-// with a stale session snapshot, so it must not clear a conversational
-// follow-up marker written after that snapshot was loaded.
-func (s *Service) tagSessionAsWorkflowSwitchedForSnapshot(ctx context.Context, session *models.TaskSession) {
-	if session == nil {
-		return
-	}
-	s.persistWorkflowSwitchTag(ctx, session.ID, models.IsCompletionFollowUpSession(session.Metadata))
-}
-
-func (s *Service) persistWorkflowSwitchTag(ctx context.Context, sessionID string, clearCompletionFollowUp bool) {
-	if err := s.repo.SetSessionMetadataKey(ctx, sessionID, models.SessionMetaKeyCreatedBy, models.SessionCreatedByWorkflowSwitch); err != nil {
-		s.logger.Warn("failed to persist workflow-switch tag",
-			zap.String("session_id", sessionID), zap.Error(err))
-	}
-	if !clearCompletionFollowUp {
-		return
-	}
-	// A workflow step explicitly taking ownership of this session is the only
-	// path that clears conversational-only follow-up ownership. Ordinary sends,
-	// page activation, and automatic profile lookup must leave the marker set.
-	if err := s.repo.SetSessionMetadataKey(ctx, sessionID, models.SessionMetaKeyCompletionFollowUp, nil); err != nil {
-		s.logger.Warn("failed to clear completed-conversation follow-up marker",
-			zap.String("session_id", sessionID), zap.Error(err))
-	}
-}
-
-// switchSessionForStep activates a session for the new agent profile.
-// If a nonterminal session on this task already uses the target profile, it
-// is reused (re-promoted to primary). Otherwise a new session is prepared â€”
-// including when the only matching session is terminal (COMPLETED, FAILED,
-// or CANCELLED): workflow re-entry never resumes a terminal session's ACP
-// conversation, because prior-completion state in that conversation can
-// mislead the agent into replaying stale routing intent (see
-// findReusableSessionForProfile). In both cases the previous session is
-// stopped and either marked COMPLETED or parked according to the source
-// step's end policy.
-func (s *Service) switchSessionForStep(ctx context.Context, taskID string, currentSession *models.TaskSession, newAgentProfileID string) (*models.TaskSession, error) {
-	return s.switchSessionForStepWithPolicies(
-		ctx,
-		taskID,
-		currentSession,
-		newAgentProfileID,
-		models.WorkflowProfileSessionStartPolicyReuse,
-		models.WorkflowProfileSessionEndPolicyComplete,
-	)
-}
-
-func (s *Service) switchSessionForStepWithPolicies(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	newAgentProfileID string,
-	startPolicy models.WorkflowProfileSessionStartPolicy,
-	endPolicy models.WorkflowProfileSessionEndPolicy,
-) (*models.TaskSession, error) {
-	return s.switchSessionForStepWithPoliciesAndCandidate(
-		ctx, taskID, currentSession, newAgentProfileID, startPolicy, endPolicy, nil,
-	)
-}
-
-func (s *Service) switchSessionForStepWithPoliciesAndCandidate(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	newAgentProfileID string,
-	startPolicy models.WorkflowProfileSessionStartPolicy,
-	endPolicy models.WorkflowProfileSessionEndPolicy,
-	validatedExisting *models.TaskSession,
-) (*models.TaskSession, error) {
-	return s.switchSessionForStepWithPoliciesAndCandidateAndRoute(
-		ctx, taskID, currentSession, newAgentProfileID, startPolicy, endPolicy, validatedExisting, nil,
-	)
-}
-
-func (s *Service) resolveWorkflowSessionSwitchExisting(
-	ctx context.Context,
-	taskID, newAgentProfileID string,
-	currentSession *models.TaskSession,
-	startPolicy models.WorkflowProfileSessionStartPolicy,
-	validatedExisting *models.TaskSession,
-) *models.TaskSession {
-	if startPolicy != models.WorkflowProfileSessionStartPolicyReuse {
-		return nil
-	}
-	if validatedExisting != nil {
-		return validatedExisting
-	}
-	existing, err := s.findReusableSessionForProfile(ctx, taskID, newAgentProfileID, currentSession.ID)
-	if err != nil {
-		s.logger.Warn("failed to look up reusable session, falling through to create new",
-			zap.String("task_id", taskID),
-			zap.String("agent_profile_id", newAgentProfileID),
-			zap.Error(err))
-		return nil
-	}
-	return existing
-}
-
-func (s *Service) switchSessionForStepWithPoliciesAndCandidateAndRoute(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	newAgentProfileID string,
-	startPolicy models.WorkflowProfileSessionStartPolicy,
-	endPolicy models.WorkflowProfileSessionEndPolicy,
-	validatedExisting *models.TaskSession,
-	workflowRoute *models.WorkflowSessionRoute,
-) (result *models.TaskSession, switchErr error) {
-	startPolicy = models.NormalizeWorkflowProfileSessionStartPolicy(string(startPolicy))
-	endPolicy = models.NormalizeWorkflowProfileSessionEndPolicy(string(endPolicy))
-	s.logger.Info("switching session for workflow step agent profile change",
-		zap.String("task_id", taskID),
-		zap.String("current_session", currentSession.ID),
-		zap.String("current_profile", currentSession.AgentProfileID),
-		zap.String("new_profile", newAgentProfileID),
-		zap.String("profile_session_start_policy", string(startPolicy)),
-		zap.String("profile_session_end_policy", string(endPolicy)))
-	existing := s.resolveWorkflowSessionSwitchExisting(
-		ctx, taskID, newAgentProfileID, currentSession, startPolicy, validatedExisting,
-	)
-	targetSession := currentSession
-	if existing != nil {
-		targetSession = existing
-	}
-
-	// Validate managed-credential repository bindings before mutating either
-	// session's ownership. Reusing or replacing the current session only to
-	// discover at launch that a repository binding is irreparable would leave
-	// the task stuck on a doomed session with no recovery path back to the one
-	// that was still working.
-	dbTask, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get task for session switch preflight: %w", err)
-	}
-	if dbTask == nil {
-		return nil, fmt.Errorf("task %s not found for session switch preflight", taskID)
-	}
-	if err := s.executor.PreflightManagedGitCredentials(
-		ctx, dbTask.WorkspaceID, taskID, targetSession.ExecutorID, targetSession.ExecutorProfileID,
-	); err != nil {
-		return nil, err
-	}
-
-	// Signal to the frontend that the task is preparing a new agent. A
-	// terminal task keeps its state; only an active task shows preparation.
-	// The write is conditional so a completion committed during preflight is
-	// never overwritten by the stale state read above.
-	priorTaskState := dbTask.State
-	schedulingWritten := false
-	if !models.IsTerminalTaskState(priorTaskState) {
-		updated, err := s.taskRepo.UpdateTaskStateIfCurrentIn(
-			ctx, taskID, v1.TaskStateScheduling, []v1.TaskState{priorTaskState},
-		)
-		if err != nil {
-			s.logger.Warn("failed to set task SCHEDULING during agent switch",
-				zap.String("task_id", taskID), zap.Error(err))
-		} else {
-			schedulingWritten = updated
-		}
-	}
-	defer func() {
-		if switchErr != nil && schedulingWritten {
-			s.restoreTaskStateAfterWorkflowSwitchFailure(ctx, taskID, priorTaskState)
-		}
-	}()
-
-	if existing != nil {
-		var reused *models.TaskSession
-		var err error
-		if workflowRoute != nil {
-			route := *workflowRoute
-			route.DestinationID = existing.ID
-			route.Phase = workflowSessionRoutePrepared
-			if err := s.persistWorkflowSessionRoute(ctx, taskID, route); err != nil {
-				return nil, err
-			}
-			reused, err = s.reuseSessionForStepWithEndPolicy(ctx, taskID, currentSession, existing, endPolicy, &route)
-		} else {
-			reused, err = s.reuseSessionForStepWithEndPolicy(ctx, taskID, currentSession, existing, endPolicy)
-		}
-		if err == nil {
-			return reused, nil
-		}
-		if !errors.Is(err, errReusableSessionNoLongerActive) {
-			return nil, err
-		}
-		s.logger.Info("reusable session became terminal before workflow promotion; creating fresh session",
-			zap.String("task_id", taskID),
-			zap.String("session_id", existing.ID),
-			zap.String("agent_profile_id", newAgentProfileID))
-	}
-
-	return s.createNewSessionForStepWithEndPolicyAndRoute(
-		ctx, taskID, currentSession, newAgentProfileID, endPolicy, workflowRoute,
-	)
-}
-
-func (s *Service) restoreTaskStateAfterWorkflowSwitchFailure(ctx context.Context, taskID string, priorState v1.TaskState) {
-	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	updated, err := s.taskRepo.UpdateTaskStateIfCurrentIn(
-		restoreCtx, taskID, priorState, []v1.TaskState{v1.TaskStateScheduling},
-	)
-	if err != nil {
-		s.logger.Warn("failed to restore task state after workflow session switch",
-			zap.String("task_id", taskID), zap.Error(err))
-		return
-	}
-	if updated {
-		s.publishTaskUpdatedByID(restoreCtx, taskID)
-	}
-}
-
-// findReusableSessionForProfile returns the most-recently-updated
-// *nonterminal* session on this task that uses the target profile (and is
-// not the session being switched away from), or nil if none exists.
-//
-// Terminal sessions (COMPLETED, FAILED, CANCELLED) are always excluded â€”
-// they are historical endpoints, not workflow-reusable. A prior incident
-// showed why: reviving a COMPLETED session lazily resumed its persisted ACP
-// conversation, which still contained the agent's earlier completion state.
-// Seeing the task routed back to that step, the agent reasonably inferred
-// its prior completion had been cancelled and moved the task backward,
-// re-arming the same cycle on the next re-entry. Terminal-profile re-entry
-// always goes through createNewSessionForStep instead, which gets a fresh
-// ACP conversation and the canonical current task/workflow context.
-func (s *Service) findReusableSessionForProfile(ctx context.Context, taskID, profileID, excludeSessionID string) (*models.TaskSession, error) {
-	if profileID == "" {
-		return nil, nil
-	}
-	sessions, err := s.repo.ListTaskSessions(ctx, taskID)
-	if err != nil {
-		return nil, err
-	}
-	return selectReusableWorkflowSession(sessions, profileID, excludeSessionID), nil
-}
-
-// transferQueuedSessionState keeps queue rows and their claimed attachment
-// bindings aligned when workflow session ownership changes.
-func (s *Service) transferQueuedSessionState(ctx context.Context, taskID, oldSessionID, newSessionID string) error {
-	if s.messageQueue == nil {
-		return nil
-	}
-	transferErr := s.messageQueue.TransferSessionWithDurableAttachmentPreparation(
-		ctx,
-		taskID,
-		oldSessionID,
-		newSessionID,
-		func(admittedCtx context.Context, attachmentIDs []string) error {
-			if len(attachmentIDs) == 0 {
-				return nil
-			}
-			if !sessionAttachmentTransfererAvailable(s.sessionAttachmentTransferer) {
-				return errSessionAttachmentTransferUnavailable
-			}
-			return s.sessionAttachmentTransferer.TransferSessionMessageAttachments(
-				admittedCtx, taskID, oldSessionID, newSessionID, attachmentIDs,
-			)
-		},
-		func(rollbackCtx context.Context, attachmentIDs []string) error {
-			if len(attachmentIDs) == 0 {
-				return nil
-			}
-			if !sessionAttachmentTransfererAvailable(s.sessionAttachmentTransferer) {
-				return errSessionAttachmentTransferUnavailable
-			}
-			return s.sessionAttachmentTransferer.TransferSessionMessageAttachments(
-				rollbackCtx, taskID, newSessionID, oldSessionID, attachmentIDs,
-			)
-		},
-	)
-	if transferErr != nil {
-		return fmt.Errorf("transfer queued state: %w", transferErr)
-	}
-	s.publishQueueStatusEvent(ctx, oldSessionID)
-	s.publishQueueStatusEvent(ctx, newSessionID)
-	return nil
-}
-
-func (s *Service) reconcileSessionTransferCompensationsOnStartup(ctx context.Context) error {
-	if s.messageQueue == nil || !s.messageQueue.SessionTransferCompensationPersistenceAvailable() {
-		return nil
-	}
-	compensations, err := s.messageQueue.ListSessionTransferCompensations(ctx)
-	if err != nil {
-		return fmt.Errorf("list session transfer compensations: %w", err)
-	}
-	if sessionTransferCompensationsNeedAttachmentTransfer(compensations) &&
-		!sessionAttachmentTransfererAvailable(s.sessionAttachmentTransferer) {
-		return errors.New("reconcile session transfer compensations: attachment transfer service is unavailable")
-	}
-	for _, compensation := range compensations {
-		if err := s.reconcileSessionTransferCompensation(ctx, compensation); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func sessionTransferCompensationsNeedAttachmentTransfer(
-	compensations []messagequeue.SessionTransferCompensation,
-) bool {
-	for _, compensation := range compensations {
-		if len(compensation.AttachmentIDs) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Service) reconcileSessionTransferCompensation(
-	ctx context.Context,
-	compensation messagequeue.SessionTransferCompensation,
-) (resultErr error) {
-	ownerID, err := s.messageQueue.ClaimSessionTransferCompensationRecovery(ctx, compensation)
-	if err != nil {
-		return fmt.Errorf("claim session transfer compensation recovery: %w", err)
-	}
-	transferCtx, cancelTransfer := context.WithCancel(ctx)
-	defer cancelTransfer()
-	operationCtx, stopLeaseRenewal := s.messageQueue.MaintainSessionTransferCompensationLeaseWithCancel(
-		transferCtx, compensation, ownerID, cancelTransfer,
-	)
-	stopped := false
-	defer func() {
-		if stopped {
-			return
-		}
-		if leaseErr := stopLeaseRenewal(); leaseErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("session transfer lease lost: %w", leaseErr))
-		}
-	}()
-	targetSessionID, err := s.sessionTransferCompensationTarget(operationCtx, compensation)
-	if err != nil {
-		return err
-	}
-	fromSessionID, toSessionID := compensation.FromSessionID, compensation.ToSessionID
-	if targetSessionID == compensation.FromSessionID {
-		fromSessionID, toSessionID = compensation.ToSessionID, compensation.FromSessionID
-	}
-	var transferErr error
-	if len(compensation.AttachmentIDs) > 0 {
-		transferErr = s.sessionAttachmentTransferer.TransferSessionMessageAttachments(
-			operationCtx,
-			compensation.TaskID,
-			fromSessionID,
-			toSessionID,
-			compensation.AttachmentIDs,
-		)
-	}
-	leaseErr := stopLeaseRenewal()
-	stopped = true
-	if transferErr != nil {
-		transferErr = fmt.Errorf("reconcile session transfer attachments: %w", transferErr)
-		if leaseErr != nil {
-			return errors.Join(transferErr, fmt.Errorf("session transfer lease lost: %w", leaseErr))
-		}
-		return transferErr
-	}
-	if leaseErr != nil {
-		return fmt.Errorf("session transfer lease lost: %w", leaseErr)
-	}
-	if err := s.messageQueue.DeleteClaimedSessionTransferCompensation(
-		context.WithoutCancel(ctx),
-		compensation,
-		ownerID,
-	); err != nil {
-		return fmt.Errorf("delete session transfer compensation: %w", err)
-	}
-	return nil
-}
-
-func (s *Service) pendingDispatchTransferCompensationTarget(
-	ctx context.Context,
-	compensation messagequeue.SessionTransferCompensation,
-) (string, bool, error) {
-	entryIDs := make(map[string]struct{}, len(compensation.EntryIDs))
-	for _, entryID := range compensation.EntryIDs {
-		entryIDs[entryID] = struct{}{}
-	}
-	dispatches, err := s.messageQueue.ListPendingQueueDispatches(ctx)
-	if err != nil {
-		return "", false, fmt.Errorf("list compensated queue dispatches: %w", err)
-	}
-	for _, dispatch := range dispatches {
-		if _, ok := entryIDs[dispatch.Message.ID]; !ok {
-			continue
-		}
-		sessionID := dispatch.Message.SessionID
-		if sessionID != compensation.FromSessionID && sessionID != compensation.ToSessionID {
-			return "", false, fmt.Errorf(
-				"compensated queue dispatch %s belongs to unexpected session %s",
-				dispatch.Message.ID,
-				sessionID,
-			)
-		}
-		return sessionID, true, nil
-	}
-	return "", false, nil
-}
-
-func (s *Service) sessionTransferCompensationTarget(
-	ctx context.Context,
-	compensation messagequeue.SessionTransferCompensation,
-) (string, error) {
-	for _, entryID := range compensation.EntryIDs {
-		entry, err := s.messageQueue.FindEntryByID(ctx, entryID)
-		if err == nil {
-			if entry.SessionID != compensation.FromSessionID && entry.SessionID != compensation.ToSessionID {
-				return "", fmt.Errorf(
-					"compensated queue entry %s belongs to unexpected session %s",
-					entryID,
-					entry.SessionID,
-				)
-			}
-			return entry.SessionID, nil
-		}
-		if !errors.Is(err, messagequeue.ErrEntryNotFound) {
-			return "", fmt.Errorf("locate compensated queue entry %s: %w", entryID, err)
-		}
-	}
-	if sessionID, found, err := s.pendingDispatchTransferCompensationTarget(
-		ctx, compensation,
-	); err != nil {
-		return "", err
-	} else if found {
-		return sessionID, nil
-	}
-	for _, locator := range compensation.CleanupLocators {
-		cleanup, err := s.messageQueue.GetAttachmentCleanup(
-			ctx, locator.SessionID, locator.EntryID, locator.OperationID,
-		)
-		if err != nil {
-			return "", fmt.Errorf("locate compensated attachment cleanup %s: %w", locator.EntryID, err)
-		}
-		if cleanup == nil {
-			continue
-		}
-		currentSessionID := cleanup.CurrentSessionID
-		if currentSessionID == "" {
-			currentSessionID = cleanup.SessionID
-		}
-		if currentSessionID != compensation.FromSessionID && currentSessionID != compensation.ToSessionID {
-			return "", fmt.Errorf(
-				"compensated attachment cleanup %s belongs to unexpected session %s",
-				locator.EntryID,
-				currentSessionID,
-			)
-		}
-		return currentSessionID, nil
-	}
-	return compensation.ToSessionID, nil
-}
-
-func (s *Service) reuseSessionForStepWithEndPolicy(
-	ctx context.Context,
-	taskID string,
-	currentSession, existing *models.TaskSession,
-	endPolicy models.WorkflowProfileSessionEndPolicy,
-	routes ...*models.WorkflowSessionRoute,
-) (*models.TaskSession, error) {
-	endPolicy = models.NormalizeWorkflowProfileSessionEndPolicy(string(endPolicy))
-	s.logger.Info("reusing existing session for profile",
-		zap.String("task_id", taskID),
-		zap.String("current_session", currentSession.ID),
-		zap.String("reused_session", existing.ID),
-		zap.String("reused_profile", existing.AgentProfileID),
-		zap.String("reused_state", string(existing.State)))
-
-	var promoted bool
-	var err error
-	var route *models.WorkflowSessionRoute
-	if len(routes) > 0 {
-		route = routes[0]
-	}
-	if route != nil {
-		promoted, err = s.promoteWorkflowSessionRoute(ctx, taskID, existing, route)
-	} else {
-		promoted, err = s.setNonterminalSessionPrimary(ctx, existing.ID)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("conditional primary promotion: %w", err)
-	}
-	if !promoted {
-		return nil, errReusableSessionNoLongerActive
-	}
-	if route == nil {
-		if task, taskErr := s.repo.GetTask(ctx, taskID); taskErr != nil {
-			s.logger.Warn("failed to load task after promoting reused session",
-				zap.String("task_id", taskID), zap.Error(taskErr))
-		} else if task != nil {
-			s.publishTaskUpdated(ctx, task)
-		}
-	}
-
-	// Parking can fail while persisting stop ownership. Do it before queue
-	// transfer so that failure leaves both source and destination queues under
-	// their original owners and needs no destructive reverse transfer.
-	if endPolicy == models.WorkflowProfileSessionEndPolicyPark {
-		if err := s.parkAndTransferReusedWorkflowSession(ctx, taskID, currentSession, existing.ID); err != nil {
-			return nil, err
-		}
-		return existing, nil
-	}
-	s.tagSessionAsWorkflowSwitchedForSnapshot(ctx, existing)
-
-	if err := s.transferWorkflowProfileSwitchQueue(ctx, currentSession.ID, existing.ID); err != nil {
-		transferErr := fmt.Errorf("transfer queued state to reused session: %w", err)
-		if restoreErr := s.restoreWorkflowProfileSwitchSourcePrimary(ctx, currentSession); restoreErr != nil {
-			return nil, errors.Join(transferErr, restoreErr)
-		}
-		return nil, transferErr
-	}
-	if _, err := s.finishWorkflowProfileSwitchSource(ctx, taskID, currentSession, endPolicy); err != nil {
-		return nil, err
-	}
-	return existing, nil
-}
-func (s *Service) parkAndTransferReusedWorkflowSession(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	destinationSessionID string,
-) error {
-	parked, err := s.finishWorkflowProfileSwitchSource(
-		ctx,
-		taskID,
-		currentSession,
-		models.WorkflowProfileSessionEndPolicyPark,
-	)
-	if err != nil {
-		if parked || !currentSession.IsPrimary {
-			return err
-		}
-		if restoreErr := s.restoreWorkflowProfileSwitchSourcePrimary(ctx, currentSession); restoreErr != nil {
-			return errors.Join(err, restoreErr)
-		}
-		return err
-	}
-	if err := s.transferWorkflowProfileSwitchQueue(ctx, currentSession.ID, destinationSessionID); err == nil {
-		return nil
-	} else {
-		transferErr := fmt.Errorf("transfer queued state to reused session: %w", err)
-		if restoreErr := s.restoreWorkflowProfileSwitchSourcePrimary(ctx, currentSession); restoreErr != nil {
-			return errors.Join(transferErr, restoreErr)
-		}
-		return transferErr
-	}
-}
-
-// setNonterminalSessionPrimary promotes a workflow-reused session only when
-// its persisted state is still nonterminal.
-func (s *Service) setNonterminalSessionPrimary(ctx context.Context, sessionID string) (bool, error) {
-	return s.repo.SetSessionPrimaryIfNonterminal(ctx, sessionID)
-}
-
-// createNewSessionForStep is the original switch-and-create-fresh-session path,
-// used when there is no existing session for the target profile.
-func (s *Service) createNewSessionForStep(ctx context.Context, taskID string, currentSession *models.TaskSession, newAgentProfileID string) (*models.TaskSession, error) {
-	return s.createNewSessionForStepWithEndPolicy(
-		ctx,
-		taskID,
-		currentSession,
-		newAgentProfileID,
-		models.WorkflowProfileSessionEndPolicyComplete,
-	)
-}
-
-func (s *Service) createNewSessionForStepWithEndPolicy(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	newAgentProfileID string,
-	endPolicy models.WorkflowProfileSessionEndPolicy,
-) (*models.TaskSession, error) {
-	return s.createNewSessionForStepWithEndPolicyAndRoute(ctx, taskID, currentSession, newAgentProfileID, endPolicy, nil)
-}
-
-func (s *Service) createNewSessionForStepWithEndPolicyAndRoute(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	newAgentProfileID string,
-	endPolicy models.WorkflowProfileSessionEndPolicy,
-	workflowRoute *models.WorkflowSessionRoute,
-) (*models.TaskSession, error) {
-	endPolicy = models.NormalizeWorkflowProfileSessionEndPolicy(string(endPolicy))
-	// Prepare the new session BEFORE touching the old one.
-	// If any step below fails, the old session remains active and the task stays recoverable.
-	newSession, err := s.prepareWorkflowReplacementSession(ctx, taskID, currentSession, newAgentProfileID, workflowRoute)
-	if err != nil {
-		return nil, err
-	}
-
-	// Promote the new session to primary so it's loaded when navigating back to this task.
-	// Use SetPrimarySession (not repo.SetSessionPrimary) to broadcast a task.updated WS
-	// event â€” the frontend reads primarySessionId from the task to render the star icon.
-	if workflowRoute != nil {
-		promoted, promoteErr := s.promoteWorkflowSessionRoute(ctx, taskID, newSession, workflowRoute)
-		if promoteErr != nil {
-			return nil, fmt.Errorf("failed to promote new workflow session: %w", promoteErr)
-		}
-		if !promoted {
-			return nil, errReusableSessionNoLongerActive
-		}
-	} else if err := s.SetPrimarySession(ctx, newSession.ID); err != nil {
-		return nil, fmt.Errorf("failed to promote new workflow session: %w", err)
-	}
-
-	// Parking can still fail while recording stop ownership. Complete it before
-	// moving queue state so rollback never has to reverse a whole destination.
-	if endPolicy == models.WorkflowProfileSessionEndPolicyPark {
-		parked, err := s.finishWorkflowProfileSwitchSource(ctx, taskID, currentSession, endPolicy)
-		if err != nil {
-			if parked {
-				return nil, err
-			}
-			return nil, s.rollbackNewWorkflowProfileSwitch(ctx, taskID, currentSession, newSession, err)
-		}
-		if err := s.transferWorkflowProfileSwitchQueue(ctx, currentSession.ID, newSession.ID); err != nil {
-			return nil, s.rollbackNewWorkflowProfileSwitch(ctx, taskID, currentSession, newSession, err)
-		}
-		return newSession, nil
-	}
-
-	if err := s.transferWorkflowProfileSwitchQueue(ctx, currentSession.ID, newSession.ID); err != nil {
-		return nil, s.rollbackNewWorkflowProfileSwitch(ctx, taskID, currentSession, newSession, err)
-	}
-	if _, err := s.finishWorkflowProfileSwitchSource(ctx, taskID, currentSession, endPolicy); err != nil {
-		return nil, err
-	}
-	return newSession, nil
-}
-
-func (s *Service) prepareWorkflowReplacementSession(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	newAgentProfileID string,
-	workflowRoute *models.WorkflowSessionRoute,
-) (*models.TaskSession, error) {
-	if workflowRoute != nil {
-		if err := s.workflowRouteMutationAllowed(ctx, taskID); err != nil {
-			return nil, err
-		}
-	}
-	task, err := s.scheduler.GetTask(ctx, taskID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get task for session switch: %w", err)
-	}
-	if task == nil {
-		return nil, fmt.Errorf("task %s not found for session switch", taskID)
-	}
-	dbTask, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get db task for session switch: %w", err)
-	}
-	if s.profileExecutionResolver != nil {
-		if err := s.profileExecutionResolver.ValidateProfile(ctx, newAgentProfileID); err != nil {
-			return nil, fmt.Errorf("failed to validate workflow replacement profile: %w", err)
-		}
-	}
-
-	// Create a new session with the new agent profile.
-	// Reuse the same executor profile from the current session.
-	var sessionID string
-	if workflowRoute != nil {
-		sessionID, err = s.executor.PrepareSessionForExistingEnvironmentWithWorkflowRoute(ctx, task, newAgentProfileID, currentSession.ExecutorID, currentSession.ExecutorProfileID, dbTask.WorkflowStepID, currentSession.TaskEnvironmentID, workflowRoute)
-	} else {
-		sessionID, err = s.executor.PrepareSessionForExistingEnvironment(ctx, task, newAgentProfileID, currentSession.ExecutorID, currentSession.ExecutorProfileID, dbTask.WorkflowStepID, currentSession.TaskEnvironmentID)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare new session: %w", err)
-	}
-	newSession, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get new session: %w", err)
-	}
-	launchProfileID, err := s.resolveDynamicLaunchExecution(ctx, newSession, newAgentProfileID, true)
-	if err != nil {
-		resolutionErr := fmt.Errorf("failed to resolve workflow replacement profile: %w", err)
-		if deleteErr := s.deleteSessionAndPublishRemoval(ctx, taskID, sessionID); deleteErr != nil {
-			s.logger.Warn("failed to delete workflow replacement after profile resolution failure",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.Error(deleteErr))
-			if terminalErr := s.repo.UpdateTaskSessionState(ctx, sessionID, models.TaskSessionStateFailed, resolutionErr.Error()); terminalErr != nil {
-				s.logger.Warn("failed to terminalize workflow replacement after delete failure",
-					zap.String("task_id", taskID),
-					zap.String("session_id", sessionID),
-					zap.Error(terminalErr))
-			} else {
-				s.releaseCeilingReservation(sessionID)
-			}
-		}
-		return nil, resolutionErr
-	}
-	if _, err := s.executor.LaunchPreparedSession(ctx, task, sessionID, executor.LaunchOptions{
-		AgentProfileID: launchProfileID,
-		ExecutorID:     currentSession.ExecutorID,
-		WorkflowStepID: dbTask.WorkflowStepID,
-		StartAgent:     false,
-	}); err != nil {
-		settleErr := s.settleWorkflowReplacementAttachFailure(
-			ctx, taskID, currentSession.ID, newSession, err,
-		)
-		return nil, errors.Join(
-			fmt.Errorf("failed to attach workflow replacement workspace: %w", err),
-			settleErr,
-		)
-	}
-
-	newSession, err = s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get new session: %w", err)
-	}
-
-	return newSession, nil
-}
-
-func (s *Service) transferWorkflowProfileSwitchQueue(ctx context.Context, fromSessionID, toSessionID string) error {
-	if s.messageQueue == nil {
-		return nil
-	}
-	from, err := s.repo.GetTaskSession(ctx, fromSessionID)
-	if err != nil {
-		return fmt.Errorf("load source queue session: %w", err)
-	}
-	if from == nil {
-		return fmt.Errorf("load source queue session %q: not found", fromSessionID)
-	}
-	if err := s.transferQueuedSessionState(ctx, from.TaskID, fromSessionID, toSessionID); err != nil {
-		return fmt.Errorf("transfer queue to new workflow session: %w", err)
-	}
-	return nil
-}
-
-func (s *Service) rollbackNewWorkflowProfileSwitch(
-	ctx context.Context,
-	taskID string,
-	source, destination *models.TaskSession,
-	cause error,
-) error {
-	if err := s.restoreWorkflowProfileSwitchSourcePrimary(ctx, source); err != nil {
-		return errors.Join(cause, err)
-	}
-	queueEmpty, inspectErr := s.workflowDestinationQueueEmpty(ctx, destination)
-	if inspectErr != nil {
-		retainErr := s.retainFailedWorkflowDestination(ctx, taskID, destination, inspectErr)
-		return errors.Join(cause, inspectErr, retainErr)
-	}
-	if !queueEmpty {
-		if err := s.retainFailedWorkflowDestination(ctx, taskID, destination, cause); err != nil {
-			return errors.Join(cause, err)
-		}
-		return cause
-	}
-	if s.agentManager != nil {
-		if err := s.agentManager.CleanupStaleExecutionBySessionID(ctx, destination.ID); err != nil {
-			cleanupErr := fmt.Errorf("clean up failed workflow destination runtime: %w", err)
-			if terminalErr := s.repo.UpdateTaskSessionState(
-				ctx, destination.ID, models.TaskSessionStateFailed, cleanupErr.Error(),
-			); terminalErr != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("terminalize failed workflow destination: %w", terminalErr))
-			} else {
-				s.releaseCeilingReservation(destination.ID)
-			}
-			return errors.Join(cause, cleanupErr)
-		}
-	}
-	if err := s.deleteSessionAndCleanAttachments(ctx, destination); err != nil {
-		deleteErr := fmt.Errorf("delete failed workflow destination: %w", err)
-		if terminalErr := s.repo.UpdateTaskSessionState(
-			ctx, destination.ID, models.TaskSessionStateFailed, deleteErr.Error(),
-		); terminalErr != nil {
-			deleteErr = errors.Join(deleteErr, fmt.Errorf("terminalize failed workflow destination: %w", terminalErr))
-		} else {
-			s.releaseCeilingReservation(destination.ID)
-		}
-		return errors.Join(cause, deleteErr)
-	}
-	s.logger.Warn("rolled back workflow profile switch after queue transfer failure",
-		zap.String("task_id", taskID),
-		zap.String("source_session_id", source.ID),
-		zap.String("destination_session_id", destination.ID),
-		zap.Error(cause))
-	return cause
-}
-
-func (s *Service) workflowDestinationQueueEmpty(
-	ctx context.Context,
-	destination *models.TaskSession,
-) (bool, error) {
-	if s.messageQueue == nil {
-		return true, nil
-	}
-	identity := messagequeue.QueueSessionIdentity{
-		TaskID:               destination.TaskID,
-		SessionID:            destination.ID,
-		SessionIncarnationID: destination.QueueIncarnationID,
-	}
-	if identity.SessionIncarnationID == "" {
-		var err error
-		identity, err = s.messageQueue.ResolveSessionIdentity(ctx, destination.TaskID, destination.ID)
-		if err != nil {
-			return false, fmt.Errorf("resolve failed workflow destination queue: %w", err)
-		}
-	}
-	entries, pendingMove, err := s.messageQueue.SnapshotSessionForIdentity(ctx, identity)
-	if err != nil {
-		return false, fmt.Errorf("inspect failed workflow destination queue: %w", err)
-	}
-	return len(entries) == 0 && pendingMove == nil, nil
-}
-
-func (s *Service) retainFailedWorkflowDestination(
-	ctx context.Context,
-	taskID string,
-	destination *models.TaskSession,
-	cause error,
-) error {
-	if err := s.repo.UpdateTaskSessionState(
-		ctx, destination.ID, models.TaskSessionStateFailed, cause.Error(),
-	); err != nil {
-		return fmt.Errorf("terminalize retained workflow destination: %w", err)
-	}
-	s.releaseCeilingReservation(destination.ID)
-	s.logger.Warn("retained failed workflow destination for durable recovery",
-		zap.String("task_id", taskID),
-		zap.String("session_id", destination.ID),
-		zap.Error(cause))
-	return nil
-}
-
-func (s *Service) finishWorkflowProfileSwitchSource(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	endPolicy models.WorkflowProfileSessionEndPolicy,
-) (bool, error) {
-	if endPolicy == models.WorkflowProfileSessionEndPolicyPark {
-		return s.parkSessionForProfileSwitch(ctx, taskID, session)
-	}
-	s.completeAndStopSession(ctx, taskID, session)
-	return true, nil
-}
-
-func (s *Service) restoreWorkflowProfileSwitchSourcePrimary(ctx context.Context, session *models.TaskSession) error {
-	if err := s.SetPrimarySession(ctx, session.ID); err != nil {
-		s.logger.Warn("failed to restore source session after profile switch failure",
-			zap.String("session_id", session.ID),
-			zap.Error(err))
-		return fmt.Errorf("restore source session primary: %w", err)
-	}
-	return nil
-}
-
-// completeAndStopSession stops the agent for a session and marks it COMPLETED.
-// Used by both the reuse path and the create-new path to terminate the
-// previous session in a uniform way. The state transition is the only session
-// row write here: SetPrimarySession already cleared the old primary flag, and
-// writing the caller's stale full row could resurrect a concurrently stopped
-// session.
-func (s *Service) completeAndStopSession(ctx context.Context, taskID string, session *models.TaskSession) {
-	// Flip state to COMPLETED *before* stopping the agent. StopAgent fires an
-	// agent.completed event, and handleAgentCompleted's terminal-state guard
-	// only short-circuits when the session is already in a terminal state. If
-	// we stopped first, the event would fire while state is still RUNNING (or
-	// WAITING_FOR_INPUT for the deferred-move flow), the guard would miss it,
-	// and processOnTurnCompleteViaEngine would evaluate the *new* (already
-	// transitioned) step's on_turn_complete â€” re-firing the very transition we
-	// just performed and ping-ponging the task between steps.
-	s.updateTaskSessionState(ctx, taskID, session.ID, models.TaskSessionStateCompleted, "", false)
-
-	if execID, err := s.agentManager.GetExecutionIDForSession(ctx, session.ID); err == nil && execID != "" {
-		if stopErr := s.agentManager.StopAgent(ctx, execID, false); stopErr != nil {
-			s.logger.Warn("failed to stop agent for session switch",
-				zap.String("session_id", session.ID),
-				zap.Error(stopErr))
-		} else {
-			s.settleBackgroundWork(ctx, session.ID, execID)
-		}
-	}
-}
-
-// prepareWorkflowStepSession resolves the session that must execute a workflow
-// step before any on_enter action runs. Steps without an effective profile keep
-// the current session. Profile changes delegate to the existing reuse/create
-// lifecycle helpers regardless of the source session transport.
-func (s *Service) prepareWorkflowStepSession(
-	ctx context.Context, taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep,
-	sourceStep *wfmodels.WorkflowStep, entryIDs ...int64,
-) (*models.TaskSession, bool, error) {
-	if session == nil {
-		return nil, false, fmt.Errorf("workflow step session is nil")
-	}
-	if step == nil {
-		return nil, false, fmt.Errorf("workflow step is nil")
-	}
-	ctx = withWorkflowMetaCache(ctx)
-	if step.SessionTarget != nil {
-		return s.prepareExplicitWorkflowSession(ctx, taskID, session, step, sourceStep, entryIDs...)
-	}
-	effectiveProfile, err := s.resolveWorkflowEntryProfile(ctx, taskID, step)
-	if err != nil {
-		return nil, false, err
-	}
-	startPolicy := s.resolveStepProfileSessionStartPolicy(step)
-	profileRoute := workflowProfileSessionRoute(
-		taskID,
-		session,
-		step,
-		effectiveProfile,
-		s.workflowEntryIdentity(ctx, taskID, entryIDs...),
-		startPolicy,
-	)
-	if shouldKeepCurrentWorkflowStepSession(effectiveProfile, session.AgentProfileID, startPolicy) {
-		requiresFreshSession, err := s.workflowEntryRequiresFreshExactModelSession(ctx, session, step, sourceStep, effectiveProfile)
-		if err != nil {
-			return nil, false, err
-		}
-		if requiresFreshSession {
-			if sourceStep == nil {
-				return nil, false, fmt.Errorf("workflow profile switch source step is unavailable")
-			}
-			endPolicy := s.resolveStepProfileSessionEndPolicy(sourceStep)
-			return s.replaceExactModelWorkflowStepSession(ctx, taskID, session, step, effectiveProfile, endPolicy, profileRoute, entryIDs...)
-		}
-		return s.keepCurrentWorkflowStepSession(ctx, taskID, session, step, profileRoute, entryIDs...)
-	}
-	if sourceStep == nil {
-		return nil, false, fmt.Errorf("workflow profile switch source step is unavailable")
-	}
-	startPolicy, validatedExisting, err := s.exactModelWorkflowStartPolicy(ctx, taskID, session.ID, step, sourceStep, effectiveProfile, startPolicy)
-	if err != nil {
-		return nil, false, err
-	}
-	endPolicy := s.resolveStepProfileSessionEndPolicy(sourceStep)
-	newSession, err := s.switchSessionForStepWithPoliciesAndCandidateAndRoute(ctx, taskID, session, effectiveProfile, startPolicy, endPolicy, validatedExisting, profileRoute)
-	if err != nil {
-		return nil, false, err
-	}
-	if err := s.recordWorkflowSourceBinding(ctx, taskID, step, newSession, entryIDs...); err != nil {
-		return nil, false, err
-	}
-	return newSession, true, nil
-}
-
-// replaceExactModelWorkflowStepSession creates a clean session for a step whose
-// profile matches the current session but whose persisted runtime model drifted
-// from the profile's configured model. It shares the switch path's source
-// binding semantics so entry routing observes one uniform hand-off.
-func (s *Service) replaceExactModelWorkflowStepSession(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	step *wfmodels.WorkflowStep,
-	profileID string,
-	endPolicy models.WorkflowProfileSessionEndPolicy,
-	workflowRoute *models.WorkflowSessionRoute,
-	entryIDs ...int64,
-) (*models.TaskSession, bool, error) {
-	newSession, err := s.createNewSessionForStepWithEndPolicyAndRoute(ctx, taskID, session, profileID, endPolicy, workflowRoute)
-	if err != nil {
-		return nil, false, err
-	}
-	if err := s.recordWorkflowSourceBinding(ctx, taskID, step, newSession, entryIDs...); err != nil {
-		return nil, false, err
-	}
-	return newSession, true, nil
-}
-
-func (s *Service) exactModelWorkflowStartPolicy(
-	ctx context.Context,
-	taskID, currentSessionID string,
-	step, sourceStep *wfmodels.WorkflowStep,
-	profileID string,
-	startPolicy models.WorkflowProfileSessionStartPolicy,
-) (models.WorkflowProfileSessionStartPolicy, *models.TaskSession, error) {
-	if startPolicy != models.WorkflowProfileSessionStartPolicyReuse {
-		return startPolicy, nil, nil
-	}
-	existing, err := s.findReusableSessionForProfile(ctx, taskID, profileID, currentSessionID)
-	if err != nil {
-		s.logger.Warn("failed to inspect reusable session for exact model identity",
-			zap.String("task_id", taskID),
-			zap.String("agent_profile_id", profileID),
-			zap.Error(err))
-		return startPolicy, nil, fmt.Errorf("find reusable session for exact model identity: %w", err)
-	}
-	if existing == nil {
-		// The lookup above is the validated candidate decision. Do not return
-		// reuse with a nil candidate, because the switch path would perform a
-		// second lookup against a potentially changed session set.
-		return models.WorkflowProfileSessionStartPolicyNew, nil, nil
-	}
-	requiresFreshSession, err := s.workflowEntryRequiresFreshExactModelSession(ctx, existing, step, sourceStep, profileID)
-	if err != nil {
-		return startPolicy, nil, err
-	}
-	if requiresFreshSession {
-		return models.WorkflowProfileSessionStartPolicyNew, nil, nil
-	}
-	return startPolicy, existing, nil
-}
-
-// workflowEntryRequiresFreshExactModelSession prevents a workflow lane from
-// resuming a parked session whose persisted provider model disagrees with the
-// profile's configured model policy. Explicit session overrides remain valid
-// within a lane; this boundary applies only while entering a different workflow
-// step. Only profiles with exactness explicitly enabled require a fresh session
-// when the persisted effective model is unknown or different.
-func (s *Service) workflowEntryRequiresFreshExactModelSession(
-	ctx context.Context,
-	session *models.TaskSession,
-	step, sourceStep *wfmodels.WorkflowStep,
-	profileID string,
-) (bool, error) {
-	if session == nil || step == nil || sourceStep == nil || sourceStep.ID == step.ID || profileID == "" {
-		return false, nil
-	}
-	drifted, err := s.sessionHasUnauthorizedExactModelDrift(ctx, session, profileID)
-	if err != nil || !drifted {
-		return drifted, err
-	}
-	profile, err := s.agentManager.ResolveAgentProfile(ctx, profileID)
-	if err != nil {
-		return false, fmt.Errorf("resolve exact workflow profile %q: %w", profileID, err)
-	}
-	effective, _ := models.LoadEffectiveSessionRuntimeConfig(session)
-	s.logger.Info("creating fresh workflow session for exact model identity",
-		zap.String("session_id", session.ID),
-		zap.String("profile_id", profileID),
-		zap.String("source_step_id", sourceStep.ID),
-		zap.String("target_step_id", step.ID),
-		zap.String("configured_model", profile.Model),
-		zap.String("persisted_model", effective.Model))
-	return true, nil
-}
-
-func (s *Service) sessionHasUnauthorizedExactModelDrift(
-	ctx context.Context,
-	session *models.TaskSession,
-	profileID string,
-) (bool, error) {
-	if session == nil || profileID == "" {
-		return false, nil
-	}
-	profile, err := s.agentManager.ResolveAgentProfile(ctx, profileID)
-	if err != nil {
-		if errors.Is(err, agentruntime.ErrVirtualProfile) {
-			return false, nil
-		}
-		return false, fmt.Errorf("resolve exact workflow profile %q: %w", profileID, err)
-	}
-	if profile == nil {
-		return false, fmt.Errorf("resolve exact workflow profile %q: profile is unavailable", profileID)
-	}
-	if !profile.RequireExactModel || profile.Model == "" {
-		return false, nil
-	}
-	effective, ok := models.LoadEffectiveSessionRuntimeConfig(session)
-	if !ok || effective.Model == "" {
-		return true, nil
-	}
-	return effective.Model != profile.Model, nil
-}
-
-func (s *Service) keepCurrentWorkflowStepSession(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	step *wfmodels.WorkflowStep,
-	workflowRoute *models.WorkflowSessionRoute,
-	entryIDs ...int64,
-) (*models.TaskSession, bool, error) {
-	s.tagSessionAsWorkflowSwitchedForSnapshot(ctx, session)
-	if workflowRoute != nil {
-		if err := s.promoteKeptWorkflowStepSession(ctx, taskID, session, workflowRoute); err != nil {
-			return nil, false, err
-		}
-	} else if !session.IsPrimary {
-		if err := s.SetPrimarySession(ctx, session.ID); err != nil {
-			s.logger.Warn("failed to preserve session as primary for workflow step",
-				zap.String("task_id", taskID),
-				zap.String("session_id", session.ID),
-				zap.String("step_id", step.ID),
-				zap.Error(err))
-		} else {
-			session.IsPrimary = true
-		}
-	}
-	if err := s.recordWorkflowSourceBinding(ctx, taskID, step, session, entryIDs...); err != nil {
-		return nil, false, err
-	}
-	return session, false, nil
-}
-
-func (s *Service) promoteKeptWorkflowStepSession(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	workflowRoute *models.WorkflowSessionRoute,
-) error {
-	preparedRoute := *workflowRoute
-	preparedRoute.DestinationID = session.ID
-	preparedRoute.Phase = workflowSessionRoutePrepared
-	if err := s.persistWorkflowSessionRoute(ctx, taskID, preparedRoute); err != nil {
-		return err
-	}
-	promoted, err := s.promoteWorkflowSessionRoute(ctx, taskID, session, &preparedRoute)
-	if err != nil {
-		return err
-	}
-	if !promoted {
-		return errReusableSessionNoLongerActive
-	}
-	return nil
-}
-
-func (s *Service) preflightWorkflowStepCredentials(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	targetStep *wfmodels.WorkflowStep,
-) error {
-	return s.preflightWorkflowStepCredentialsWithCandidate(ctx, taskID, nil, currentSession, targetStep)
-}
-
-func (s *Service) preflightWorkflowStepCredentialsWithCandidate(
-	ctx context.Context,
-	taskID string,
-	candidate *models.Task,
-	currentSession *models.TaskSession,
-	targetStep *wfmodels.WorkflowStep,
-) error {
-	if currentSession == nil || targetStep == nil {
-		return nil
-	}
-	ctx = withWorkflowMetaCache(ctx)
-	if targetStep.SessionTarget != nil {
-		return s.preflightExplicitWorkflowStepCredentials(ctx, taskID, candidate, currentSession, targetStep)
-	}
-	effectiveProfile, err := s.resolveWorkflowMovePreflightProfile(ctx, taskID, candidate, targetStep)
-	if err != nil {
-		return err
-	}
-	return s.preflightFixedWorkflowStepCredentials(ctx, taskID, candidate, currentSession, targetStep, effectiveProfile)
-}
-
-func (s *Service) preflightExplicitWorkflowStepCredentials(
-	ctx context.Context,
-	taskID string,
-	candidate *models.Task,
-	currentSession *models.TaskSession,
-	targetStep *wfmodels.WorkflowStep,
-) error {
-	var resolution workflowSessionTargetResolution
-	var err error
-	if candidate != nil {
-		resolution, err = s.resolveWorkflowSessionTargetWithTask(ctx, taskID, targetStep, candidate)
-	} else {
-		resolution, err = s.resolveWorkflowSessionTarget(ctx, taskID, targetStep)
-	}
-	if err != nil {
-		return err
-	}
-	startPolicy := s.resolveStepProfileSessionStartPolicy(targetStep)
-	targetSession := currentSession
-	if startPolicy == models.WorkflowProfileSessionStartPolicyReuse && resolution.session != nil {
-		targetSession = resolution.session
-		if targetSession.ID == currentSession.ID {
-			return nil
-		}
-	}
-	task, err := s.preflightTaskProjection(ctx, taskID, candidate)
-	if err != nil {
-		return fmt.Errorf("get task for explicit credential preflight: %w", err)
-	}
-	if err := s.preflightDestinationExecutorAdmission(ctx, task, targetSession); err != nil {
-		return err
-	}
-	return s.executor.PreflightManagedGitCredentials(
-		ctx, task.WorkspaceID, taskID, targetSession.ExecutorID, targetSession.ExecutorProfileID,
-	)
-}
-
-func (s *Service) preflightFixedWorkflowStepCredentials(
-	ctx context.Context,
-	taskID string,
-	candidate *models.Task,
-	currentSession *models.TaskSession,
-	targetStep *wfmodels.WorkflowStep,
-	effectiveProfile string,
-) error {
-	startPolicy := s.resolveStepProfileSessionStartPolicy(targetStep)
-	if shouldKeepCurrentWorkflowStepSession(effectiveProfile, currentSession.AgentProfileID, startPolicy) {
-		if effectiveProfile == "" || startPolicy != models.WorkflowProfileSessionStartPolicyReuse {
-			return nil
-		}
-		drifted, err := s.sessionHasUnauthorizedExactModelDrift(ctx, currentSession, effectiveProfile)
-		if err != nil {
-			return err
-		}
-		if !drifted {
-			return nil
-		}
-	}
-	targetSession := currentSession
-	if startPolicy == models.WorkflowProfileSessionStartPolicyReuse {
-		existing, err := s.findReusableSessionForProfile(ctx, taskID, effectiveProfile, currentSession.ID)
-		if err != nil {
-			return fmt.Errorf("find reusable session for credential preflight: %w", err)
-		}
-		if existing != nil {
-			targetSession = existing
-		}
-	}
-	task, err := s.preflightTaskProjection(ctx, taskID, candidate)
-	if err != nil {
-		return fmt.Errorf("get task for credential preflight: %w", err)
-	}
-	if err := s.preflightDestinationExecutorAdmission(ctx, task, targetSession); err != nil {
-		return err
-	}
-	return s.executor.PreflightManagedGitCredentials(
-		ctx, task.WorkspaceID, taskID, targetSession.ExecutorID, targetSession.ExecutorProfileID,
-	)
-}
-
-func (s *Service) preflightDestinationExecutorAdmission(
-	ctx context.Context,
-	task *models.Task,
-	targetSession *models.TaskSession,
-) error {
-	if task == nil || targetSession == nil {
-		return nil
-	}
-	err := s.executor.PreflightSessionExecutorAdmission(
-		ctx,
-		task.ToAPI(),
-		targetSession.ExecutorID,
-		targetSession.ExecutorProfileID,
-		targetSession.TaskEnvironmentID,
-	)
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, repoerrors.ErrExecutorProfileNotFound) ||
-		errors.Is(err, models.ErrExecutorNotFound) ||
-		errors.Is(err, models.ErrExecutorMutationDenied) ||
-		errors.Is(err, models.ErrExecutorOwnershipInvalid) {
-		return fmt.Errorf("%w: %w", workflowmove.ErrDestinationExecutorUnavailable, err)
-	}
-	return err
-}
-
-func (s *Service) preflightTaskProjection(ctx context.Context, taskID string, candidate *models.Task) (*models.Task, error) {
-	if candidate != nil {
-		return candidate, nil
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		return nil, err
-	}
-	if task == nil {
-		return nil, fmt.Errorf("task %s not found for credential preflight", taskID)
-	}
-	return task, nil
-}
-
-func (s *Service) resolveWorkflowMovePreflightProfile(
-	ctx context.Context,
-	taskID string,
-	candidate *models.Task,
-	targetStep *wfmodels.WorkflowStep,
-) (string, error) {
-	if candidate == nil {
-		return s.resolveWorkflowEntryProfile(ctx, taskID, targetStep)
-	}
-	return s.resolveWorkflowStepProfileForTask(ctx, candidate, targetStep)
-}
-
-// PreflightWorkflowStepMove exposes the destination lifecycle preflight to
-// the task service, which must run it before committing a manual move.
-func (s *Service) PreflightWorkflowStepMove(
-	ctx context.Context,
-	taskID string,
-	currentSession *models.TaskSession,
-	targetStep *wfmodels.WorkflowStep,
-) error {
-	return s.preflightWorkflowStepCredentials(ctx, taskID, currentSession, targetStep)
-}
-
-// PreflightWorkflowStepChange validates credentials against a candidate task
-// carrying the form's normalized destination profile choices.
-func (s *Service) PreflightWorkflowStepChange(
-	ctx context.Context,
-	candidate *models.Task,
-	currentSession *models.TaskSession,
-	targetStep *wfmodels.WorkflowStep,
-) error {
-	if candidate == nil {
-		return fmt.Errorf("workflow change candidate is required")
-	}
-	return s.preflightWorkflowStepCredentialsWithCandidate(ctx, candidate.ID, candidate, currentSession, targetStep)
-}
-
-// maybySwitchSessionForProfile preserves the legacy processOnEnter failure
-// handling while sharing the error-returning step-entry preflight with direct
-// workflow-engine dispatch.
-func (s *Service) maybySwitchSessionForProfile(
-	ctx context.Context, taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep,
-	sourceStep *wfmodels.WorkflowStep, entryIDs ...int64,
-) (*models.TaskSession, bool) {
-	effective, _, err := s.prepareWorkflowStepSession(ctx, taskID, session, step, sourceStep, entryIDs...)
-	if err != nil {
-		s.logger.Error("failed to switch session for step agent profile",
-			zap.String("task_id", taskID),
-			zap.String("step_id", step.ID),
-			zap.Error(err))
-		if session != nil {
-			s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		}
-		return nil, false
-	}
-	return effective, true
-}
-
-// dispatchOnEnterActions runs each on_enter action declared on step, in
-// order, and reports whether an auto_start_agent action was among them.
-// Extracted from processOnEnter to keep that function's cognitive
-// complexity within the repo's lint threshold.
-//
-// The ledger-owned kinds (clear_decisions, queue_run_for_each_participant,
-// queue_run, run_code_review, ensure_participant_seat) are entirely absent
-// from this loop's dispatch â€” engine.DispatchStepEntry owns all five,
-// including the AC-OFFICE-STEP-ENTRY-DISPATCH-002.10 stop rule for the two
-// marker-bearing ones. This function only ever runs the session-shaped
-// kinds, none of which can abort the sequence, so it has no abort path of
-// its own.
-type onEnterDispatchResult struct {
-	hasAutoStart bool
-}
-
-func (s *Service) dispatchOnEnterActions(ctx context.Context, taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep, isPassthrough, hasPlanMode bool) onEnterDispatchResult {
-	result := onEnterDispatchResult{}
-	for _, action := range step.Events.OnEnter {
-		switch action.Type {
-		case wfmodels.OnEnterEnablePlanMode:
-			// Skip plan mode for passthrough â€” CLI manages its own state.
-			// Also skip if agent doesn't support MCP (hasPlanMode is already false above).
-			if !isPassthrough && hasPlanMode {
-				s.setSessionPlanMode(ctx, session, true)
-			}
-		case wfmodels.OnEnterSetSessionMode:
-			mode, _ := action.Config["mode"].(string)
-			s.applyStepSessionMode(ctx, session, mode, isPassthrough)
-		case wfmodels.OnEnterAutoStartAgent:
-			result.hasAutoStart = true
-		case wfmodels.OnEnterResetAgentContext, wfmodels.OnEnterConfigureSession:
-			// Already handled earlier in processOnEnter (context reset must run
-			// before auto_start_agent; session config runs right after it).
-		default:
-			if stepentry.OwnedByLedger(string(action.Type)) {
-				// engine.DispatchStepEntry (internal/workflow/engine/entrydispatch.go)
-				// owns this kind and already dispatches it synchronously after
-				// commit via every step-transition writer. Dispatching it here
-				// too would run it twice, so this dispatcher skips it without
-				// a warning or a marker. Debug-only (not Warn): this fires on
-				// every normal entry through a step declaring a ledger-owned
-				// kind, which is the shipped default â€” a Debug line still lets
-				// a config author confirm the split without noising Warn-level
-				// logs for the common case.
-				s.logger.Debug("processOnEnter: skipping ledger-owned action kind (dispatched via DispatchStepEntry)",
-					zap.String("task_id", taskID),
-					zap.String("step_id", step.ID),
-					zap.String("action_type", string(action.Type)),
-				)
-				continue
-			}
-			s.logger.Warn("processOnEnter: unrecognized on_enter action type",
-				zap.String("task_id", taskID),
-				zap.String("step_id", step.ID),
-				zap.String("action_type", string(action.Type)),
-			)
-		}
-	}
-	return result
-}
-
-// processOnEnter processes the on_enter events for a step after transitioning
-// to it. transitionID is the workflow-step transition ledger row allocated for this
-// step-entry by the write site that persisted the transition (0 when no
-// entry was allocated for this call path â€” see finalizeStepEnter's call
-// site); it is retained on this signature for callers/tests, but this
-// function no longer dispatches through it itself â€” every ledger-owned
-// kind, marker-bearing or not, now runs exactly once via
-// engine.DispatchStepEntry (Repository.dispatchStepEntry's call chain),
-// entirely outside processOnEnter. See
-// docs/specs/office/system-design/step-entry-dispatch-convergence.md.
-func (s *Service) processOnEnter(
-	ctx context.Context, taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep,
-	taskDescription string, transitionID int64, sourceStep *wfmodels.WorkflowStep,
-) {
-	s.processOnEnterWithCompletion(ctx, taskID, session, step, taskDescription, transitionID, sourceStep, nil)
-}
-
-func (s *Service) processOnEnterWithCompletion(
-	ctx context.Context, taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep,
-	taskDescription string, transitionID int64, sourceStep *wfmodels.WorkflowStep,
-	onComplete func(bool),
-) {
-	complete := func(delivered bool) {
-		if onComplete != nil {
-			onComplete(delivered)
-		}
-	}
-	// The step transition is already durable before on_enter runs. Its effects
-	// must finish even if the request or agent-event context that triggered the
-	// transition is cancelled.
-	ctx = context.WithoutCancel(ctx)
-	// One GetWorkflowMeta read shared by profile resolution and prompt build.
-	ctx = withWorkflowMetaCache(ctx)
-	if !s.workflowEntryDispatchIsCurrentForSession(ctx, taskID, session.ID, step, transitionID) {
-		complete(false)
-		return
-	}
-	// Switch session if this step requires a different agent profile.
-	var ok bool
-	prevSessionID := session.ID
-	if session, ok = s.maybySwitchSessionForProfile(ctx, taskID, session, step, sourceStep, transitionID); !ok {
-		complete(false)
-		return
-	}
-	sessionSwitched := session.ID != prevSessionID
-	sessionID := session.ID
-	isPassthrough := s.agentManager.IsPassthroughSession(ctx, sessionID)
-
-	// Stale session.State left over from a previous turn (e.g. the agent's
-	// agent.ready fired before this goroutine resumed) would otherwise trick
-	// queueAutoStartPromptIfRunning into queueing the auto-start prompt against
-	// a session that's actually idle â€” and nothing would drain it because no
-	// future agent.ready is pending. Flip to WAITING_FOR_INPUT when activeTurns
-	// confirms no in-flight turn.
-	//
-	// This must run before the len(step.Events.OnEnter)==0 early-return below.
-	// A stale-RUNNING session on a no-OnEnter step should still transition to
-	// WAITING_FOR_INPUT and drain its queue; without the pre-flip it would
-	// early-return unchanged, leaving session.State==RUNNING with no drain path.
-	s.flipStaleRunningToWaiting(ctx, taskID, session, isPassthrough)
-
-	hasPlanMode := s.resolveStepPlanMode(ctx, session, step, isPassthrough)
-
-	if len(step.Events.OnEnter) == 0 && !sessionSwitched {
-		// Active-turn case (e.g. move_task_kandev mid-turn): the agent is still
-		// running and will fire agent.ready when the turn ends. Don't flip state
-		// to WAITING here â€” handleAgentReady's RUNNING/STARTING guard would then
-		// silence the event and orphan the queue. handleAgentReady runs
-		// on_turn_complete against the new step and drains the queue itself.
-		if session.State == models.TaskSessionStateRunning || session.State == models.TaskSessionStateStarting {
-			complete(true)
-			return
-		}
-		s.queueMoveInstructionsForSession(ctx, taskID, sessionID, step)
-		s.setSessionWaitingForInput(ctx, taskID, sessionID, session)
-		s.publishSessionWaitingEvent(ctx, taskID, sessionID, step.ID, session)
-		// This step entry never reaches buildWorkflowEntryPrompt or
-		// launchAfterOnEnterDispatch (no on_enter actions, no profile switch),
-		// so a single-use claim helper covers it.
-		s.drainQueuedMessageForPromptableSessionWithHandoff(ctx, taskID, sessionID, step.ID, newStepHandoffOnce())
-		complete(true)
-		return
-	}
-
-	// Process reset_agent_context FIRST â€” must complete before auto_start_agent.
-	// Context reset works for both ACP and passthrough sessions.
-	if step.HasOnEnterAction(wfmodels.OnEnterResetAgentContext) {
-		// A CREATED session has no prior conversation, so resetAgentContext
-		// skips the actual reset and no "Context reset" divider should show.
-		// Capture this before the call, which may flip session.State.
-		hadConversation := session.State != models.TaskSessionStateCreated
-		_, resetErr := s.resetAgentContextWithError(ctx, taskID, session, step.Name, func(executionID string, err error) {
-			s.persistWorkflowResetFailure(ctx, taskID, sessionID, step.ID, step.Name, executionID, err)
-		})
-		if resetErr != nil {
-			complete(false)
-			return
-		}
-		s.markIdleAfterReset(ctx, taskID, sessionID, session, step, isPassthrough)
-		// Mirror the manual reset path so a workflow-driven reset (durable
-		// reset_agent_context action or a one-time move override) shows the
-		// same chat divider as the toolbar reset button.
-		if hadConversation {
-			s.createContextResetMessage(ctx, taskID, sessionID)
-		}
-	}
-
-	// Conditional session configuration is applied after a context reset so the
-	// new ACP session receives the workflow-selected settings before any
-	// auto-start prompt is dispatched. It never switches or creates a tab.
-	s.applyWorkflowSessionConfigOnEnter(ctx, taskID, session, step)
-
-	dispatchResult := s.dispatchOnEnterActions(ctx, taskID, session, step, isPassthrough, hasPlanMode)
-
-	s.launchAfterOnEnterDispatchWithCompletion(
-		ctx, taskID, session, step, taskDescription, hasPlanMode, dispatchResult.hasAutoStart,
-		sessionSwitched, complete, transitionID,
-	)
-}
-
-func (s *Service) launchAfterOnEnterDispatch(
-	ctx context.Context, taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep,
-	taskDescription string, hasPlanMode, hasAutoStart, sessionSwitched bool, entryIDs ...int64,
-) {
-	s.launchAfterOnEnterDispatchWithCompletion(
-		ctx, taskID, session, step, taskDescription, hasPlanMode, hasAutoStart, sessionSwitched, nil, entryIDs...,
-	)
-}
-
-// launchAfterOnEnterDispatchWithCompletion runs the auto-start decision that
-// follows on_enter action dispatch: passthrough vs. ACP auto-start, the
-// profile-switch fallback launch, and the plain wait-for-input path. Extracted
-// from processOnEnter to keep that function's complexity within the repo's
-// lint thresholds.
-//
-//nolint:cyclop,funlen,gocognit // profile-switch recovery has independent terminal and retry branches.
-func (s *Service) launchAfterOnEnterDispatchWithCompletion(
-	ctx context.Context, taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep,
-	taskDescription string, hasPlanMode, hasAutoStart, sessionSwitched bool,
-	onComplete func(bool), entryIDs ...int64,
-) {
-	completed := false
-	deferred := false
-	complete := func(delivered bool) {
-		if onComplete != nil {
-			onComplete(delivered)
-		}
-	}
-	defer func() {
-		if !deferred {
-			complete(completed)
-		}
-	}()
-	if !s.workflowEntryDispatchIsCurrentForSession(ctx, taskID, session.ID, step, entryIDs...) {
-		return
-	}
-	sessionID := session.ID
-	if binding, bound := s.workflowEntryBindingForStep(ctx, taskID, step, sessionID, entryIDs...); bound {
-		ctx = withCeilingEntryBinding(ctx, binding)
-	}
-	isPassthrough := s.agentManager.IsPassthroughSession(ctx, sessionID)
-	// One claim for this whole step entry: every branch and replacement
-	// launch below shares it, so a successful claim's text is reused rather
-	// than silently lost to a second, always-empty DB attempt.
-	handoffOnce := newStepHandoffOnce()
-	var effectivePrompt, promptReferenceContext string
-	if hasAutoStart || (sessionSwitched && step.Prompt != "") {
-		var err error
-		effectivePrompt, promptReferenceContext, err = s.buildWorkflowEntryPrompt(
-			ctx, taskDescription, step, taskID, sessionID, session.QueueIncarnationID, isPassthrough,
-		)
-		if err != nil {
-			s.handleWorkflowEntryPromptError(ctx, taskID, session, step, err)
-			return
-		}
-	}
-
-	switch {
-	case hasAutoStart && isPassthrough && session.State != models.TaskSessionStateCreated:
-		if s.initialCreatePromptPassthroughQueuePending(ctx, sessionID) {
-			// Queue promotion enters the destination step before its queued
-			// creation prompt is delivered. Let the guarded queue worker send
-			// that prompt once; the destination's automatic prompt must not
-			// create a competing passthrough turn.
-			s.drainQueuedMessageForPromptableSessionWithHandoff(ctx, taskID, sessionID, step.ID, handoffOnce)
-			completed = true
-			return
-		}
-		// Started passthrough path: write prompt directly to PTY stdin.
-		// By the time processOnEnter runs (from an on_turn_complete transition),
-		// the agent has finished its previous turn and the PTY is waiting for input.
-		if strings.TrimSpace(effectivePrompt) == "" {
-			// The empty workflow prompt is suppressed for an already-prompted
-			// session, but a queued handoff may still be the next user input.
-			// Drain it through the normal executor path so passthrough attachments
-			// are materialized and the handoff is not stranded in the queue. This
-			// branch still DISPATCHES, so it carries the completion handoff too.
-			s.drainQueuedMessageForPromptableSessionWithHandoff(ctx, taskID, sessionID, step.ID, handoffOnce)
-			completed = true
-			return
-		}
-		// Claimed after the actionability decision above (effectivePrompt was
-		// non-blank), over content that excludes the handoff text.
-		effectivePrompt = appendStepHandoffToPrompt(
-			effectivePrompt, s.resolveStepHandoffText(ctx, handoffOnce, taskID, step.ID, true),
-		)
-		if err := s.autoStartPassthroughPrompt(ctx, taskID, session, step.Name, effectivePrompt); err != nil {
-			s.logger.Error("failed to auto-start passthrough agent for step",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.String("step_name", step.Name),
-				zap.Error(err))
-			s.setSessionWaitingForInput(ctx, taskID, sessionID, session)
-			s.publishSessionWaitingEvent(ctx, taskID, sessionID, step.ID, session)
-		} else {
-			completed = true
-		}
-
-	case hasAutoStart:
-		// ACP path: build prompt from step configuration.
-		// When called from applyEngineTransition (on_turn_complete), processOnEnter
-		// runs in a goroutine and the session is already WAITING_FOR_INPUT, so
-		// autoStartStepPrompt sends the prompt directly via PromptTask.
-		if err := s.autoStartStepPromptWithPromptContext(
-			ctx, taskID, session, step, effectivePrompt, hasPlanMode, true, handoffOnce, promptReferenceContext,
-		); err != nil {
-			if errors.Is(err, errWorkflowAutoStartSessionTerminalized) {
-				completed = s.replaceTerminalizedAutoStartSession(
-					ctx, taskID, taskDescription, session, step, isPassthrough, hasPlanMode, handoffOnce, err,
-				)
-				return
-			}
-			s.logger.Error("failed to auto-start agent for step",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.String("step_name", step.Name),
-				zap.Error(err))
-			s.setSessionWaitingForInput(ctx, taskID, sessionID, session)
-			s.publishSessionWaitingEvent(ctx, taskID, sessionID, step.ID, session)
-		} else {
-			completed = true
-		}
-
-	default:
-		// When the session was just switched (agent profile change) but the step
-		// has no auto_start_agent, launch the agent anyway â€” the profile override
-		// implies the user wants this agent to run on this step.
-		if sessionSwitched && step.Prompt != "" {
-			planMode := hasPlanMode
-			stepID := step.ID
-			s.logger.Info("auto-launching agent after profile switch (no explicit auto_start)",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.String("step_name", step.Name))
-			// Launch asynchronously because processOnEnter may also be called
-			// synchronously from finalizeStepEnter (manual task move). In that path,
-			// autoStartStepPrompt would block the caller's goroutine.
-			//
-			// Before dispatching, reload the session under the cancel-in-flight guard
-			// to atomically detect concurrent terminalization. If the session is
-			// already terminal, create a replacement directly for automatic recovery states instead of attempting
-			// an auto-start that will fail and lose the hand-off. An explicit cancellation remains terminal.
-			deferred = true
-			go func() {
-				asyncCompleted := false
-				defer func() { complete(asyncCompleted) }()
-				asyncCtx := context.WithoutCancel(ctx)
-				lock, release := s.acquireCancelInFlightGuard(sessionID)
-				lock.Lock()
-				fresh, reloadErr := s.repo.GetTaskSession(asyncCtx, sessionID)
-				if reloadErr != nil || fresh == nil || isTerminalSessionState(fresh.State) {
-					lock.Unlock()
-					release()
-					if reloadErr != nil {
-						s.logger.Error("implicit profile switch: failed to reload session before dispatch",
-							zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(reloadErr))
-						return
-					}
-					if fresh != nil && fresh.State == models.TaskSessionStateCancelled {
-						s.logger.Info("implicit profile switch cancelled before dispatch; not creating replacement",
-							zap.String("task_id", taskID), zap.String("session_id", sessionID))
-						return
-					}
-					s.logger.Info("implicit profile switch: reused session terminalized before dispatch, creating replacement",
-						zap.String("task_id", taskID), zap.String("session_id", sessionID))
-					replacementRoute := s.workflowReplacementRoute(asyncCtx, taskID, step.ID, sessionID)
-					replacement, replacementErr := s.createNewSessionForStepWithEndPolicyAndRoute(
-						asyncCtx, taskID, session, session.AgentProfileID,
-						models.WorkflowProfileSessionEndPolicyComplete, replacementRoute,
-					)
-					if replacementErr != nil {
-						s.logger.Error("failed to create replacement after terminalized profile switch",
-							zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(replacementErr))
-						return
-					}
-					replacementCtx := withCeilingEntryBindingForSession(asyncCtx, replacement.ID)
-					replacementPrompt, replacementReferenceContext, promptErr := s.buildWorkflowEntryPrompt(
-						replacementCtx, taskDescription, step, taskID, replacement.ID, replacement.QueueIncarnationID, isPassthrough,
-					)
-					if promptErr != nil {
-						s.handleWorkflowEntryPromptError(replacementCtx, taskID, replacement, step, promptErr)
-						return
-					}
-					if replacementErr = s.autoStartStepPromptWithPromptContext(
-						replacementCtx, taskID, replacement, step, replacementPrompt, planMode, true, handoffOnce,
-						replacementReferenceContext,
-					); replacementErr != nil {
-						s.logger.Error("failed to auto-start replacement after terminalized profile switch",
-							zap.String("task_id", taskID), zap.String("session_id", replacement.ID), zap.Error(replacementErr))
-						s.setSessionWaitingForInput(asyncCtx, taskID, replacement.ID, replacement)
-						s.publishSessionWaitingEvent(asyncCtx, taskID, replacement.ID, stepID, replacement)
-					} else {
-						asyncCompleted = true
-					}
-					return
-				}
-				lock.Unlock()
-				release()
-
-				err := s.autoStartStepPromptWithPromptContext(
-					asyncCtx, taskID, fresh, step, effectivePrompt, planMode, true, handoffOnce, promptReferenceContext,
-				)
-				if err != nil {
-					if errors.Is(err, errWorkflowAutoStartSessionTerminalized) {
-						if workflowAutoStartWasCancelled(err) {
-							s.logger.Info("implicit profile switch cancelled during dispatch; not creating replacement",
-								zap.String("task_id", taskID), zap.String("session_id", sessionID))
-							return
-						}
-						s.logger.Info("implicit profile switch: reused session terminalized during dispatch, creating replacement",
-							zap.String("task_id", taskID), zap.String("session_id", sessionID))
-						replacementRoute := s.workflowReplacementRoute(asyncCtx, taskID, step.ID, sessionID)
-						replacement, replacementErr := s.createNewSessionForStepWithEndPolicyAndRoute(
-							asyncCtx, taskID, fresh, fresh.AgentProfileID,
-							models.WorkflowProfileSessionEndPolicyComplete, replacementRoute,
-						)
-						if replacementErr != nil {
-							s.logger.Error("failed to create replacement after terminalized dispatch",
-								zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(replacementErr))
-							return
-						}
-						replacementCtx := withCeilingEntryBindingForSession(asyncCtx, replacement.ID)
-						replacementPrompt, replacementReferenceContext, promptErr := s.buildWorkflowEntryPrompt(
-							replacementCtx, taskDescription, step, taskID, replacement.ID, replacement.QueueIncarnationID, isPassthrough,
-						)
-						if promptErr != nil {
-							s.handleWorkflowEntryPromptError(replacementCtx, taskID, replacement, step, promptErr)
-							return
-						}
-						if replacementErr = s.autoStartStepPromptWithPromptContext(
-							replacementCtx, taskID, replacement, step, replacementPrompt, planMode, true, handoffOnce,
-							replacementReferenceContext,
-						); replacementErr != nil {
-							s.logger.Error("failed to auto-start replacement after terminalized dispatch",
-								zap.String("task_id", taskID), zap.String("session_id", replacement.ID), zap.Error(replacementErr))
-							s.setSessionWaitingForInput(asyncCtx, taskID, replacement.ID, replacement)
-							s.publishSessionWaitingEvent(asyncCtx, taskID, replacement.ID, stepID, replacement)
-						} else {
-							asyncCompleted = true
-						}
-						return
-					}
-					s.logger.Error("failed to launch agent after profile switch",
-						zap.String("task_id", taskID),
-						zap.String("session_id", sessionID),
-						zap.Error(err))
-					s.setSessionWaitingForInput(asyncCtx, taskID, sessionID, fresh)
-					s.publishSessionWaitingEvent(asyncCtx, taskID, sessionID, stepID, fresh)
-					s.drainQueuedMessageForPromptableSessionWithHandoff(asyncCtx, taskID, sessionID, stepID, handoffOnce)
-					return
-				}
-				asyncCompleted = true
-			}()
-			return
-		}
-		if session.State == models.TaskSessionStateRunning || session.State == models.TaskSessionStateStarting {
-			completed = true
-			return
-		}
-		// An existing session that neither auto-starts nor switches profile would
-		// never receive the overlaid step prompt: queue the one-shot move
-		// instructions once so the agent's next turn picks them up.
-		s.queueMoveInstructionsForSession(ctx, taskID, sessionID, step)
-		s.setSessionWaitingForInput(ctx, taskID, sessionID, session)
-		s.publishSessionWaitingEvent(ctx, taskID, sessionID, step.ID, session)
-		// handleAgentReady early-returns when a workflow transition occurs (#677),
-		// so user-queued messages would otherwise stick forever on transitions to
-		// steps without auto_start_agent (e.g. Review). Drain here to match the
-		// pre-#677 behavior where handleAgentReady always drained after returning
-		// from inline processOnEnter. This is the ordinary no-on_enter-actions
-		// step shape, so it carries the completion handoff too.
-		s.drainQueuedMessageForPromptableSessionWithHandoff(ctx, taskID, sessionID, step.ID, handoffOnce)
-		completed = true
-	}
-
-}
-
-// replaceTerminalizedAutoStartSession handles the ACP auto-start path's
-// errWorkflowAutoStartSessionTerminalized outcome: an explicit cancellation
-// stays terminal, otherwise a fresh replacement session is created and
-// launched with the same shared handoffOnce so the completion handoff (if any
-// was already claimed) is not silently dropped.
-func (s *Service) replaceTerminalizedAutoStartSession(
-	ctx context.Context, taskID, taskDescription string, session *models.TaskSession, step *wfmodels.WorkflowStep,
-	isPassthrough, hasPlanMode bool, handoffOnce *stepHandoffOnce, err error,
-) bool {
-	sessionID := session.ID
-	if workflowAutoStartWasCancelled(err) {
-		s.logger.Info("workflow auto-start cancelled before dispatch; not creating replacement",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID))
-		return false
-	}
-	s.logger.Info("creating fresh workflow session after reused session terminalized",
-		zap.String("task_id", taskID), zap.String("session_id", sessionID))
-	replacementRoute := s.workflowReplacementRoute(ctx, taskID, step.ID, sessionID)
-	replacement, replacementErr := s.createNewSessionForStepWithEndPolicyAndRoute(
-		ctx, taskID, session, session.AgentProfileID,
-		models.WorkflowProfileSessionEndPolicyComplete, replacementRoute,
-	)
-	if replacementErr != nil {
-		s.logger.Error("failed to create replacement after reused session terminalized",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(replacementErr))
-		return false
-	}
-	replacementCtx := withCeilingEntryBindingForSession(ctx, replacement.ID)
-	replacementPrompt, replacementReferenceContext, promptErr := s.buildWorkflowEntryPrompt(
-		replacementCtx, taskDescription, step, taskID, replacement.ID, replacement.QueueIncarnationID, isPassthrough,
-	)
-	if promptErr != nil {
-		s.handleWorkflowEntryPromptError(replacementCtx, taskID, replacement, step, promptErr)
-		return false
-	}
-	if replacementErr = s.autoStartStepPromptWithPromptContext(
-		replacementCtx, taskID, replacement, step, replacementPrompt, hasPlanMode, true, handoffOnce,
-		replacementReferenceContext,
-	); replacementErr != nil {
-		s.logger.Error("failed to auto-start replacement after reused session terminalized",
-			zap.String("task_id", taskID), zap.String("session_id", replacement.ID), zap.Error(replacementErr))
-		s.setSessionWaitingForInput(ctx, taskID, replacement.ID, replacement)
-		s.publishSessionWaitingEvent(ctx, taskID, replacement.ID, step.ID, replacement)
-		return false
-	}
-	return true
-}
-
-func (s *Service) handleWorkflowEntryPromptError(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	step *wfmodels.WorkflowStep,
-	err error,
-) {
-	s.logger.Error("failed to build workflow entry prompt",
-		zap.String("task_id", taskID),
-		zap.String("session_id", session.ID),
-		zap.String("step_name", step.Name),
-		zap.Error(err))
-	s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-	s.publishSessionWaitingEvent(ctx, taskID, session.ID, step.ID, session)
-}
-
-const metaKeyWorkflowMoveInstructions = "workflow_move_instructions"
-
-// queueMoveInstructionsForSession delivers one-shot workflow-move instructions
-// to an existing session that will not otherwise receive the overlaid step
-// prompt (no auto-start, no profile switch). It is a no-op for ordinary steps
-// (no sentinel) and when no message queue is configured.
-func (s *Service) queueMoveInstructionsForSession(ctx context.Context, taskID, sessionID string, step *wfmodels.WorkflowStep) {
-	if step == nil || s.messageQueue == nil {
-		return
-	}
-	block := workflowmove.ExtractInstructions(step.Prompt)
-	if block == "" {
-		return
-	}
-	if _, err := s.messageQueue.QueueMessageWithMetadata(
-		ctx, sessionID, taskID, block, "",
-		messagequeue.QueuedByUser, false, nil, map[string]interface{}{metaKeyWorkflowMoveInstructions: true},
-	); err != nil {
-		s.logger.Warn("failed to queue one-shot workflow move instructions",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(err))
-	}
-}
-
-// ExecuteMarkerBearingStepEntryAction satisfies
-// engine.MarkerBearingStepEntryExecutor â€” the ledger dispatcher's hook
-// (Engine.DispatchStepEntry) for executing clear_decisions and
-// queue_run_for_each_participant with marker CAS protection
-// (AC-OFFICE-STEP-ENTRY-DISPATCH-002.3/.4). action and step are already
-// engine-compiled by the time DispatchStepEntry's loop reaches this call, so
-// unlike the pre-convergence marker dispatcher this needs no
-// engine.CompileOnEnterAction step of its own.
-func (s *Service) ExecuteMarkerBearingStepEntryAction(
-	ctx context.Context, taskID string, step engine.StepSpec, action engine.Action, position int,
-	stepTransitionID string, markerEntryID int64,
-) (abandon bool, err error) {
-	abandon, failed, cause := s.dispatchEngineOwnedOnEnterAction(ctx, taskID, step, action, position, stepTransitionID, markerEntryID)
-	if failed {
-		if cause == "" {
-			cause = "step entry marker-bearing action failed"
-		}
-		return abandon, errors.New(cause)
-	}
-	return abandon, nil
-}
-
-// dispatchEngineOwnedOnEnterAction executes a marker-bearing on_enter action
-// once for this step-entry. The marker CAS prevents duplicate execution.
-func (s *Service) dispatchEngineOwnedOnEnterAction(
-	ctx context.Context, taskID string, step engine.StepSpec, action engine.Action, position int,
-	stepTransitionID string, entryID int64,
-) (abandon, failed bool, cause string) {
-	callback := s.engineOnEnterCallback(action.Kind)
-	if callback == nil {
-		return false, false, ""
-	}
-	operationID := fmt.Sprintf("step_entry:%d:%d", entryID, position)
-	claimed, err := s.repo.ClaimStepEntryMarker(ctx, entryID, position, string(action.Kind), operationID, time.Now())
-	if err != nil {
-		s.logger.Error("DispatchStepEntry: claim step entry marker failed",
-			zap.Error(err), zap.String("task_id", taskID), zap.String("step_id", step.ID),
-			zap.Int64("entry_id", entryID), zap.Int("position", position))
-		return false, true, err.Error()
-	}
-	if !claimed {
-		priorState, priorCause, found, stateErr := s.repo.GetStepEntryMarkerState(ctx, entryID, position)
-		if stateErr != nil || !found {
-			return false, false, ""
-		}
-		switch priorState {
-		case stepentry.MarkerFailed:
-			return false, true, priorCause
-		case stepentry.MarkerInProgress:
-			return true, false, ""
-		default:
-			return false, false, ""
-		}
-	}
-
-	if action.Kind == engine.ActionClearDecisions {
-		if handled, atomicFailed, atomicCause := s.dispatchClearDecisionsAtomic(ctx, taskID, step.ID, entryID, position); handled {
-			return false, atomicFailed, atomicCause
-		}
-	}
-
-	in := engine.ActionInput{
-		Trigger:                 engine.TriggerOnEnter,
-		State:                   engine.MachineState{TaskID: taskID, CurrentStepID: step.ID, WorkflowID: step.WorkflowID},
-		Step:                    step,
-		Action:                  action,
-		OperationID:             operationID,
-		CausingStepTransitionID: stepTransitionID,
-	}
-	state, execCause := stepentry.MarkerDone, ""
-	if _, execErr := callback.Execute(ctx, in); execErr != nil {
-		state, execCause = stepentry.MarkerFailed, execErr.Error()
-		s.logger.Error("DispatchStepEntry: marker-bearing on_enter action failed",
-			zap.Error(execErr), zap.String("task_id", taskID), zap.String("step_id", step.ID),
-			zap.String("action_kind", string(action.Kind)))
-	}
-	if err := s.repo.CompleteStepEntryMarker(ctx, entryID, position, state, execCause, time.Now()); err != nil {
-		s.logger.Error("DispatchStepEntry: complete step entry marker failed",
-			zap.Error(err), zap.String("task_id", taskID), zap.String("step_id", step.ID),
-			zap.Int64("entry_id", entryID), zap.Int("position", position))
-	}
-	return false, state == stepentry.MarkerFailed, execCause
-}
-
-// dispatchClearDecisionsAtomic executes clear_decisions through
-// Repository.ClearStepDecisionsAndCompleteMarker (AC-B6) when it is safe to
-// do so: only when engineDecisions is confirmed to be
-// *workflowadapters.DecisionAdapter, the type SetEngineDecisionStore is
-// wired with at the one production construction site
-// (backendapp/main.go:1501, NewDecisionAdapter(repos.Workflow) â€”
-// repos.Workflow is always the real workflow repository, sharing s.repo's
-// writer *sqlx.DB per backendapp/storage.go). Test doubles
-// (fakeDecisionStore, failingDecisionStore in step_entry_dispatch_test.go)
-// are not that type â€” no test constructs a DecisionAdapter â€” so handled is
-// false for them and the caller falls back to the pre-existing, non-atomic
-// callback.Execute + CompleteStepEntryMarker sequence, preserving every
-// existing AC-C2/AC-D3/AC-D4 test's error-injection behavior unchanged.
-//
-// When handled is true, failed/cause report the outcome exactly like
-// dispatchEngineOwnedOnEnterAction's own return values. On error, the
-// transaction rolled back â€” neither the delete nor the marker update
-// committed, so the marker is left in_progress, which is precisely AC-B6's
-// invariant (in_progress proves the delete did not commit). No compensating
-// write is attempted; returning failed=true is enough to trigger the
-// AC-OFFICE-STEP-ENTRY-DISPATCH-002.10 stop rule in Engine.DispatchStepEntry.
-func (s *Service) dispatchClearDecisionsAtomic(
-	ctx context.Context, taskID, stepID string, entryID int64, position int,
-) (handled, failed bool, cause string) {
-	if _, ok := s.engineDecisions.(*workflowadapters.DecisionAdapter); !ok {
-		s.logger.Debug("DispatchStepEntry: clear_decisions falling back to non-atomic path (decisions store is not DecisionAdapter)",
-			zap.String("task_id", taskID), zap.String("step_id", stepID))
-		return false, false, ""
-	}
-	if _, err := s.repo.ClearStepDecisionsAndCompleteMarker(ctx, taskID, stepID, entryID, position, time.Now()); err != nil {
-		s.logger.Error("DispatchStepEntry: atomic clear_decisions failed",
-			zap.Error(err), zap.String("task_id", taskID), zap.String("step_id", stepID),
-			zap.Int64("entry_id", entryID), zap.Int("position", position))
-		return true, true, err.Error()
-	}
-	return true, false, ""
-}
-
-// engineOnEnterCallback returns the Phase 2 callback for a marker-bearing
-// on_enter action kind. The returned callback's Execute reports its own
-// ErrActionNotYetWired when the required adapter isn't wired (kanban-only
-// deployments) â€” that surfaces as a failed marker with a clear cause rather
-// than a silent no-op, matching AC-A6's "never discard" intent.
-func (s *Service) engineOnEnterCallback(kind engine.ActionKind) engine.ActionCallback {
-	switch kind {
-	case engine.ActionClearDecisions:
-		return engine.ClearDecisionsCallback{Decisions: s.engineDecisions}
-	case engine.ActionQueueRunForEachParticipant:
-		return engine.QueueRunForEachParticipantCallback{
-			Adapter:      s.engineRunQueue,
-			Participants: s.engineParticipants,
-			Decisions:    s.engineDecisions,
-			Logger:       s.logger,
-		}
-	default:
-		return nil
-	}
-}
-
-// applyPendingMove applies a deferred move_task_kandev call now that the agent's
-// turn has ended. Synchronous: updates the task's step in the DB, runs on_exit
-// for the source step and on_enter for the target step. Bypasses
-// task.Service.MoveTask (and the task.moved event) so the orchestrator's async
-// task.moved handler doesn't run a second processStepExitAndEnter for the same
-// transition. The move hand-off prompt is correlated by MoveID and removed
-// only when the move is already complete or rejected; unrelated queued
-// messages remain available for the normal drain path.
-func (s *Service) applyPendingMove(ctx context.Context, taskID, sessionID string, session *models.TaskSession, move *messagequeue.PendingMove) {
-	if move.SessionIncarnationID == "" && session != nil {
-		move.SessionIncarnationID = session.QueueIncarnationID
-	}
-
-	if s.workflowStepGetter == nil || s.workflowStore == nil {
-		s.logger.Warn("cannot apply pending move: workflow components missing",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID))
-		return
-	}
-	record := messagequeue.PendingMoveRecord{SessionID: sessionID, Move: *move}
-	if move.MoveID == "" {
-		move.MoveID = legacyPendingMoveID(sessionID, move)
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.logger.Error("failed to load task for pending move",
-			zap.String("task_id", taskID),
-			zap.Error(err))
-		return
-	}
-	currentStepID := task.WorkflowStepID
-	// The recorded-source rule governs replay: the move applies only from the
-	// step it was requested from. A legacy row without the recorded source
-	// keeps the current-step behavior.
-	fromStepID := currentStepID
-	if move.FromStepID != "" {
-		fromStepID = move.FromStepID
-	}
-	if currentStepID == move.WorkflowStepID {
-		s.consumePendingMoveAtCurrentStep(ctx, taskID, sessionID, move, record, currentStepID)
-		return
-	}
-	if s.pendingMoveSuperseded(ctx, taskID, currentStepID, move) {
-		s.discardPendingMove(ctx, taskID, sessionID, move, record, "superseded")
-		return
-	}
-
-	targetStep, err := s.workflowStepGetter.GetStep(ctx, move.WorkflowStepID)
-	if err != nil || targetStep == nil {
-		s.logger.Error("failed to load target step for pending move",
-			zap.String("task_id", taskID),
-			zap.String("target_step_id", move.WorkflowStepID),
-			zap.Error(err))
-		return
-	}
-	if targetStep.WorkflowID != move.WorkflowID {
-		s.logger.Error("pending move target step belongs to a different workflow; dropping move",
-			zap.String("task_id", taskID),
-			zap.String("target_step_id", move.WorkflowStepID),
-			zap.String("step_workflow_id", targetStep.WorkflowID),
-			zap.String("move_workflow_id", move.WorkflowID))
-		s.discardPendingMove(ctx, taskID, sessionID, move, record, "invalid")
-		return
-	}
-
-	// Mark the session WAITING_FOR_INPUT before processOnEnter runs. The agent
-	// just finished its turn; the active-turn guard in processOnEnter would
-	// otherwise see RUNNING and skip the on_enter processing.
-	s.setSessionWaitingForInput(ctx, taskID, sessionID, session)
-
-	// sessionID is the target task's queue/execution session. It is not
-	// necessarily the agent that called move_task_kandev (cross-task hand-offs
-	// are supported), so use the sender persisted with the pending move.
-	deferredMoveAttribution := steptelemetry.Attribution{
-		Trigger:   steptelemetry.TriggerMCPDeferredMove,
-		ActorKind: steptelemetry.ActorSystem,
-	}
-	if move.SenderSessionID != "" {
-		deferredMoveAttribution.ActorKind = steptelemetry.ActorAgent
-		deferredMoveAttribution.ActorID = move.SenderSessionID
-		deferredMoveAttribution.SessionID = move.SenderSessionID
-	}
-	deferredMoveCtx := steptelemetry.WithAttribution(ctx, deferredMoveAttribution)
-	var transitionErr error
-	var transitionID int64
-	if s.messageQueue.SupportsAtomicDeferredMoveTransition() {
-		transitionID, transitionErr = s.workflowStore.ApplyDeferredMoveTransition(
-			deferredMoveCtx, taskID, sessionID, fromStepID, move.WorkflowStepID, move.MoveID, record,
-		)
-	} else {
-		transitionID, transitionErr = s.workflowStore.applyTransition(
-			deferredMoveCtx, taskID, sessionID, fromStepID, move.WorkflowStepID,
-			engine.TriggerOnEnter, move.MoveID, nil,
-		)
-		if transitionErr == nil {
-			s.consumeUnfencedPendingMove(ctx, taskID, sessionID, record)
-		}
-	}
-	if errors.Is(transitionErr, errDeferredMoveAlreadyApplied) {
-		s.logger.Info("dropping already-applied pending move", zap.String("task_id", taskID), zap.String("move_id", move.MoveID))
-		s.removePendingMoveHandoffPromptForSession(deferredMoveCtx, messagequeue.QueueSessionIdentity{
-			TaskID: taskID, SessionID: sessionID, SessionIncarnationID: move.SessionIncarnationID,
-		}, move.MoveID)
-		return
-	} else if errors.Is(transitionErr, errDeferredMoveSourceChanged) {
-		// A rejected source check leaves the pending row armed for exact cleanup.
-		s.discardPendingMove(deferredMoveCtx, taskID, sessionID, move, record, "superseded")
-		return
-	} else if transitionErr != nil {
-		s.logger.Error("failed to apply pending move transition",
-			zap.String("task_id", taskID),
-			zap.Error(transitionErr))
-		return
-	}
-
-	// ADR 0015 â€” record the audit row now that the transition is durably
-	// persisted. This is the agent-initiated move_task_kandev path (the move
-	// couldn't apply inline because the calling session was still
-	// RUNNING/STARTING); the idle-session path records through
-	// task/service.MoveTaskWithOptions instead.
-	actor := wfmodels.StepTransitionActorAgent
-	if move.Actor != "" {
-		actor = wfmodels.StepTransitionActor(move.Actor)
-	}
-	identity := messagequeue.QueueSessionIdentity{
-		TaskID: taskID, SessionID: sessionID, SessionIncarnationID: move.SessionIncarnationID,
-	}
-	current, identityErr := s.messageQueue.ResolveSessionIdentity(ctx, taskID, sessionID)
-	if identityErr != nil || current != identity {
-		s.logger.Info("skipping deferred move session effects for replaced session",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.String("move_id", move.MoveID))
-		return
-	}
-	freshSession, loadErr := s.repo.GetTaskSession(ctx, sessionID)
-	if loadErr != nil || freshSession == nil || freshSession.QueueIncarnationID != identity.SessionIncarnationID {
-		s.logger.Info("skipping deferred move session effects after identity changed",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.String("move_id", move.MoveID))
-		return
-	}
-	s.recordManualStepTransition(ctx, sessionID, fromStepID, move.WorkflowStepID, actor)
-
-	s.logger.Info("applying pending move",
-		zap.String("task_id", taskID),
-		zap.String("session_id", sessionID),
-		zap.String("from_step_id", fromStepID),
-		zap.String("to_step_id", move.WorkflowStepID))
-	if stored, loadErr := s.repo.GetTask(ctx, taskID); loadErr == nil && stored != nil && stored.QueuedForStepID == move.WorkflowStepID && !stored.WIPAdmitted {
-		// The repository persisted the one-shot marker in the same transaction
-		// that admitted the queued destination and consumed PendingMove. The
-		// source exit can now run without a second, lossy task write.
-		go s.processStepExitForDeferredMove(context.WithoutCancel(ctx), identity, freshSession, fromStepID)
-		return
-	}
-
-	s.syncTaskStateForPendingMove(ctx, taskID, fromStepID, move.WorkflowStepID)
-	taskDescription := task.Description
-	go s.processStepExitAndEnterForDeferredMove(
-		context.WithoutCancel(ctx), identity, freshSession,
-		fromStepID, move.WorkflowStepID, taskDescription, move.EntryOptions, transitionID,
-	)
-}
-
-// consumePendingMoveAtCurrentStep records a deferred move whose target equals
-// the task's current step. There is no transition to run, but the row and its
-// hand-off prompt must still be consumed and the session drained exactly as a
-// landed move would.
-func (s *Service) consumePendingMoveAtCurrentStep(
-	ctx context.Context,
-	taskID, sessionID string,
-	move *messagequeue.PendingMove,
-	record messagequeue.PendingMoveRecord,
-	currentStepID string,
-) {
-	var applyErr error
-	if s.messageQueue.SupportsAtomicDeferredMoveTransition() {
-		applyErr = s.workflowStore.MarkDeferredMoveApplied(ctx, taskID, move.MoveID, record)
-	} else {
-		applyErr = s.workflowStore.markDeferredMoveAppliedUnfenced(ctx, taskID, move.MoveID)
-	}
-	if errors.Is(applyErr, errDeferredMoveAlreadyApplied) {
-		s.logger.Info("dropping already-applied pending move at current target",
-			zap.String("task_id", taskID), zap.String("move_id", move.MoveID))
-	} else if applyErr != nil {
-		s.logger.Error("failed to record pending move at current target",
-			zap.String("task_id", taskID), zap.String("move_id", move.MoveID), zap.Error(applyErr))
-		return
-	}
-	s.logger.Info("pending move target equals current step; skipping transition",
-		zap.String("task_id", taskID),
-		zap.String("step_id", currentStepID))
-	identity := messagequeue.QueueSessionIdentity{
-		TaskID: taskID, SessionID: sessionID, SessionIncarnationID: move.SessionIncarnationID,
-	}
-	s.removePendingMoveHandoffPromptForSession(ctx, identity, move.MoveID)
-	_, _ = s.drainQueuedMessageForPromptableSessionForIdentity(ctx, identity)
-	if !s.messageQueue.SupportsAtomicDeferredMoveTransition() {
-		s.consumeUnfencedPendingMove(ctx, taskID, sessionID, record)
-	}
-}
-
-// pendingMoveSuperseded reports whether a later move has changed the task's
-// step since the deferred move was requested. A step that differs from the
-// recorded source is superseded. A task that is back on the source step is
-// superseded when the transition ledger advanced, which tells "came back"
-// apart from "never moved". An unreadable ledger keeps the move, so an
-// uncertain check never drops a move that would otherwise apply.
-func (s *Service) pendingMoveSuperseded(
-	ctx context.Context,
-	taskID, currentStepID string,
-	move *messagequeue.PendingMove,
-) bool {
-	if move.FromStepID == "" {
-		return false
-	}
-	if currentStepID != move.FromStepID {
-		return true
-	}
-	if move.FromTransitionID == 0 {
-		return false
-	}
-	reader, ok := s.repo.(workflowStepTransitionReader)
-	if !ok {
-		return false
-	}
-	latest, err := reader.GetLatestTaskStepTransitionID(ctx, taskID)
-	if err != nil {
-		s.logger.Warn("failed to read latest step transition for pending move; keeping move",
-			zap.String("task_id", taskID), zap.String("move_id", move.MoveID), zap.Error(err))
-		return false
-	}
-	return latest != move.FromTransitionID
-}
-
-// discardPendingMove removes a pending move that must not apply, together with
-// its correlated hand-off prompt. The compare-and-delete leaves a row that a
-// concurrent take or replace swapped out to its new owner.
-func (s *Service) discardPendingMove(
-	ctx context.Context,
-	taskID, sessionID string,
-	move *messagequeue.PendingMove,
-	record messagequeue.PendingMoveRecord,
-	reason string,
-) {
-	logFields := append(pendingMoveLogFields(sessionID, move, move.MoveID), zap.String("reason", reason))
-	if !s.messageQueue.SupportsAtomicDeferredMoveTransition() {
-		if !s.removePendingMoveHandoffPrompt(ctx, sessionID, taskID, move.MoveID) {
-			return
-		}
-		removed, deleteErr := s.messageQueue.DeletePendingMoveIfMatch(ctx, record, "")
-		if deleteErr != nil {
-			s.logger.Warn("failed to discard pending move", append(logFields, zap.Error(deleteErr))...)
-			return
-		}
-		if removed {
-			s.logger.Info("discarded pending move", logFields...)
-		}
-		return
-	}
-	identity := messagequeue.QueueSessionIdentity{
-		TaskID: taskID, SessionID: sessionID, SessionIncarnationID: move.SessionIncarnationID,
-	}
-	entryID, listed := s.pendingMoveHandoffPromptIDForSession(ctx, identity, move.MoveID)
-	if !listed {
-		return
-	}
-	removed, deleteErr := s.messageQueue.DeletePendingMoveIfMatch(ctx, record, entryID)
-	if deleteErr != nil {
-		s.logger.Warn("failed to discard pending move", append(logFields, zap.Error(deleteErr))...)
-		return
-	}
-	if !removed {
-		return
-	}
-	s.logger.Info("discarded pending move", logFields...)
-	if entryID != "" {
-		s.publishQueueStatusEventForIdentity(ctx, identity)
-	}
-}
-
-func (s *Service) consumeUnfencedPendingMove(
-	ctx context.Context,
-	taskID, sessionID string,
-	record messagequeue.PendingMoveRecord,
-) {
-	removed, err := s.messageQueue.DeletePendingMoveIfMatch(ctx, record, "")
-	if err != nil || removed {
-		return
-	}
-	successor, exists, err := s.messageQueue.GetPendingMoveWithError(ctx, sessionID)
-	if err != nil || !exists {
-		return
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil || task == nil || task.WorkflowStepID != successor.WorkflowStepID {
-		return
-	}
-	successorRecord := messagequeue.PendingMoveRecord{SessionID: sessionID, Move: *successor}
-	moveID := normalizedPendingMoveID(sessionID, successor)
-	if err := s.workflowStore.markDeferredMoveAppliedUnfenced(ctx, taskID, moveID); err != nil &&
-		!errors.Is(err, errDeferredMoveAlreadyApplied) {
-		return
-	}
-	_, _ = s.messageQueue.DeletePendingMoveIfMatch(ctx, successorRecord, "")
-}
-
-func (s *Service) processStepExitForDeferredMove(
-	ctx context.Context,
-	identity messagequeue.QueueSessionIdentity,
-	session *models.TaskSession,
-	fromStepID string,
-) {
-	current, err := s.messageQueue.ResolveSessionIdentity(ctx, identity.TaskID, identity.SessionID)
-	if err != nil || current != identity || session.QueueIncarnationID != identity.SessionIncarnationID {
-		return
-	}
-	s.processStepExit(ctx, identity.TaskID, session, fromStepID)
-}
-
-func (s *Service) processStepExitAndEnterForDeferredMove(
-	ctx context.Context,
-	identity messagequeue.QueueSessionIdentity,
-	session *models.TaskSession,
-	fromStepID, toStepID, taskDescription string,
-	entryOptions *workflowmove.EntryOptions,
-	transitionID int64,
-) {
-	current, err := s.messageQueue.ResolveSessionIdentity(ctx, identity.TaskID, identity.SessionID)
-	if err != nil || current != identity || session.QueueIncarnationID != identity.SessionIncarnationID {
-		return
-	}
-	fromStep, err := s.loadWorkflowStepForLifecycle(ctx, fromStepID, "deferred move source")
-	if err != nil {
-		return
-	}
-	s.processOnExit(ctx, identity.TaskID, session, fromStep)
-
-	current, err = s.messageQueue.ResolveSessionIdentity(ctx, identity.TaskID, identity.SessionID)
-	if err != nil || current != identity {
-		return
-	}
-	fresh, err := s.repo.GetTaskSession(ctx, identity.SessionID)
-	if err != nil || fresh == nil || fresh.QueueIncarnationID != identity.SessionIncarnationID {
-		return
-	}
-	targetStep, err := s.loadWorkflowStepForLifecycle(ctx, toStepID, "deferred move target")
-	if err != nil {
-		return
-	}
-	// Overlay one-shot move options onto a transient copy of the target step so
-	// the ordinary on_enter path applies the reset and appended instructions;
-	// the durable step is never mutated.
-	entryStep := targetStep
-	if entryOptions != nil {
-		entryStep = workflowmove.OverlayStep(targetStep, entryOptions)
-	}
-	s.processOnEnter(ctx, identity.TaskID, fresh, entryStep, taskDescription, transitionID, fromStep)
-}
-
-func (s *Service) removePendingMoveHandoffPromptForSession(
-	ctx context.Context,
-	identity messagequeue.QueueSessionIdentity,
-	moveID string,
-) bool {
-	if s.messageQueue == nil {
-		return true
-	}
-	entryID, listed := s.pendingMoveHandoffPromptIDForSession(ctx, identity, moveID)
-	if !listed {
-		return false
-	}
-	if entryID == "" {
-		return true
-	}
-	_, removed, err := s.messageQueue.TakeQueuedEntryForSession(ctx, identity, entryID)
-	if err != nil {
-		return false
-	}
-	if removed {
-		s.publishQueueStatusEventForIdentity(ctx, identity)
-	}
-	return true
-}
-
-func (s *Service) pendingMoveHandoffPromptIDForSession(
-	ctx context.Context,
-	identity messagequeue.QueueSessionIdentity,
-	moveID string,
-) (string, bool) {
-	entries, _, err := s.messageQueue.SnapshotSessionForIdentity(ctx, identity)
-	if err != nil {
-		return "", false
-	}
-	for _, entry := range entries {
-		if entry.TaskID != identity.TaskID || entry.QueuedBy != messagequeue.QueuedByMoveTask {
-			continue
-		}
-		entryMoveID, _ := entry.Metadata[messagequeue.MetadataDeferredMoveID].(string)
-		if entryMoveID != moveID && (entryMoveID != "" || !strings.HasPrefix(moveID, "legacy-")) {
-			continue
-		}
-		return entry.ID, true
-	}
-	return "", true
-}
-
-func legacyPendingMoveID(sessionID string, move *messagequeue.PendingMove) string {
-	identity := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s",
-		sessionID, move.TaskID, move.WorkflowID, move.WorkflowStepID, move.Position,
-		move.QueuedAt.UTC().Format(time.RFC3339Nano), move.Actor, move.SenderSessionID)
-	sum := sha256.Sum256([]byte(identity))
-	return fmt.Sprintf("legacy-%x", sum[:])
-}
-
-// removePendingMoveHandoffPrompt reports whether cleanup is complete. A false
-// result means queue storage failed and a durable caller must preserve enough
-// correlation state to retry.
-func (s *Service) removePendingMoveHandoffPrompt(ctx context.Context, sessionID, taskID, moveID string) bool {
-	if s.messageQueue == nil {
-		return true
-	}
-	entryID, listed := s.pendingMoveHandoffPromptID(ctx, sessionID, taskID, moveID)
-	if !listed {
-		return false
-	}
-	if entryID == "" {
-		return true
-	}
-	_, removed, err := s.messageQueue.TakeQueuedEntry(ctx, sessionID, entryID)
-	if err != nil {
-		s.logger.Warn("failed to remove pending-move hand-off prompt",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(err))
-		return false
-	}
-	if removed {
-		s.pendingMoveHandoffPromptRemoved(ctx, sessionID, taskID, moveID, entryID)
-	}
-	return true
-}
-
-func (s *Service) pendingMoveHandoffPromptID(ctx context.Context, sessionID, taskID, moveID string) (string, bool) {
-	entries, _, err := s.messageQueue.SnapshotSession(ctx, sessionID)
-	if err != nil {
-		s.logger.Warn("failed to list pending-move hand-off prompts",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(err))
-		return "", false
-	}
-	for _, entry := range entries {
-		if entry.TaskID != taskID || entry.QueuedBy != messagequeue.QueuedByMoveTask {
-			continue
-		}
-		entryMoveID, _ := entry.Metadata[messagequeue.MetadataDeferredMoveID].(string)
-		matches := entryMoveID == moveID
-		if entryMoveID == "" && strings.HasPrefix(moveID, "legacy-") {
-			matches = true
-		}
-		if !matches {
-			continue
-		}
-		return entry.ID, true
-	}
-	return "", true
-}
-
-func (s *Service) pendingMoveHandoffPromptRemoved(
-	ctx context.Context,
-	sessionID, taskID, moveID, entryID string,
-) {
-	if entryID == "" {
-		return
-	}
-	s.publishQueueStatusEvent(ctx, sessionID)
-	s.logger.Warn("dropped pending-move hand-off prompt",
-		zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.String("move_id", moveID))
-}
-
-func (s *Service) syncTaskStateForPendingMove(ctx context.Context, taskID, fromStepID, toStepID string) {
-	if s.workflowStepIsTerminal(ctx, toStepID) {
-		s.markTaskCompletedForTerminalStep(ctx, taskID, toStepID)
-		return
-	}
-	if fromStepID == toStepID || !s.workflowStepIsTerminal(ctx, fromStepID) {
-		return
-	}
-
-	s.taskRuntimeStateMu.Lock()
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.taskRuntimeStateMu.Unlock()
-		s.logger.Warn("pending move state sync: failed to load task",
-			zap.String("task_id", taskID),
-			zap.Error(err))
-		return
-	}
-	if task.WorkflowStepID != toStepID || task.State != v1.TaskStateCompleted {
-		s.taskRuntimeStateMu.Unlock()
-		return
-	}
-
-	oldState := task.State
-	task.State = v1.TaskStateTODO
-	task.UpdatedAt = time.Now().UTC()
-	if err := s.repo.UpdateTaskPreservingDeferredLaunch(ctx, task); err != nil {
-		s.taskRuntimeStateMu.Unlock()
-		s.logger.Warn("pending move state sync: failed to reopen completed task",
-			zap.String("task_id", taskID),
-			zap.Error(err))
-		return
-	}
-	s.taskRuntimeStateMu.Unlock()
-	s.publishTaskUpdated(ctx, task)
-	s.publishTaskStateChanged(ctx, task, oldState)
-}
-
-// drainQueuedMessageForPromptableSession acquires sessionID's cancelInFlight
-// guard and takes+dispatches the next queued message, blocking until any
-// concurrent cancel/interrupt/drain for the same session finishes first â€”
-// see the Service.cancelInFlight field doc comment for why every
-// take-and-dispatch decision must serialize through this one guard rather
-// than risk two callers racing to steal the same entry. Blocking (not
-// skipping on contention) matters here because, unlike
-// handleAgentReady/handleAgentBootReady's own take-decision (where a losing
-// side can rely on the winning side's take-and-dispatch, or a future turn's
-// own agent.ready, to eventually retry), callers of this function â€”
-// workflow on_enter branches, manual drain requests, CI automation â€” have
-// no other future trigger that would retry a skipped drain; skipping on
-// contention here could strand an already-queued message.
-//
-// Callers must ensure the session is ready for input *before* calling this
-// â€” exactly as before this was guarded â€” but must not have already claimed
-// the guard themselves; use drainQueuedMessageForPromptableSessionLocked
-// instead when the guard is already held (e.g. inside
-// cancelAndTakeForPeerMessage, handleAgentReady, or applyPendingMove).
-//
-// Reloads the session and re-confirms promptability *after* acquiring the
-// guard rather than trusting the caller's own earlier check: callers like
-// processOnEnter typically call setSessionWaitingForInput and then this
-// function without holding the guard across both, so a concurrent
-// cancel/interrupt for the same session could land in between and this
-// call would otherwise blindly take a message for a session that turned
-// out to no longer be idle.
-type queueDrainOutcome uint8
-
-const (
-	queueDrainSkipped queueDrainOutcome = iota
-	queueDrainDispatched
-	queueDrainPaused
-	queueDrainTaskAdmissionReadFailed
-)
-
-func (s *Service) drainQueuedMessageForPromptableSession(ctx context.Context, sessionID string) bool {
-	return s.drainQueuedMessageForPromptableSessionOutcome(ctx, sessionID) == queueDrainDispatched
-}
-
-func (s *Service) drainQueuedMessageForPromptableSessionOutcome(ctx context.Context, sessionID string) queueDrainOutcome {
-	lock, release := s.acquireCancelInFlightGuard(sessionID)
-	defer release()
-	if err := lock.LockContext(ctx); err != nil {
-		return queueDrainSkipped
-	}
-	defer lock.Unlock()
-	if s.isCancelInFlight(sessionID) {
-		s.logger.Debug("skipping drain while cancellation is in progress",
-			zap.String("session_id", sessionID))
-		return queueDrainSkipped
-	}
-
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		s.logger.Warn("failed to reload session before drain",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return queueDrainSkipped
-	}
-	if session == nil {
-		return queueDrainSkipped
-	}
-	if err := s.checkSessionRecoveryBlock(ctx, sessionID); err != nil {
-		s.logger.Info("skipping queue drain while session recovery is required",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return queueDrainSkipped
-	}
-	if err := s.checkSessionPromptable(session.TaskID, sessionID, session.State); err != nil {
-		s.logger.Debug("skipping drain: session is not promptable once the guard is held",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return queueDrainSkipped
-	}
-	return s.drainQueuedMessageForPromptableSessionLockedOutcome(ctx, sessionID)
-}
-
-// drainQueuedMessageForPromptableSessionWithTaskAdmission is the enqueue-side
-// drain. It rechecks WIP admission after taking the session guard and directly
-// before reserving the queue head, so a stale pre-enqueue task snapshot cannot
-// bypass a workflow capacity wait.
-func (s *Service) drainQueuedMessageForPromptableSessionWithTaskAdmission(
-	ctx context.Context,
-	taskID, sessionID string,
-) queueDrainOutcome {
-	return s.drainQueuedMessageForPromptableSessionWithTaskAdmissionAndIdentity(
-		ctx, taskID, sessionID, nil,
-	)
-}
-
-func (s *Service) drainQueuedMessageForPromptableSessionWithTaskAdmissionAndIdentity(
-	ctx context.Context,
-	taskID, sessionID string,
-	identity *messagequeue.QueueSessionIdentity,
-) queueDrainOutcome {
-	lock, release := s.acquireCancelInFlightGuard(sessionID)
-	defer release()
-	lock.Lock()
-	defer lock.Unlock()
-	if s.isCancelInFlight(sessionID) {
-		return queueDrainSkipped
-	}
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		s.logger.Warn("failed to reload session before admission-gated drain",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return queueDrainSkipped
-	}
-	if session == nil {
-		return queueDrainSkipped
-	}
-	if session.TaskID != taskID {
-		return queueDrainSkipped
-	}
-	if identity != nil && session.QueueIncarnationID != identity.SessionIncarnationID {
-		return queueDrainSkipped
-	}
-	if err := s.checkSessionRecoveryBlock(ctx, sessionID); err != nil {
-		s.logger.Info("skipping admission-gated queue drain while session recovery is required",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return queueDrainSkipped
-	}
-	if err := s.checkSessionPromptable(session.TaskID, sessionID, session.State); err != nil {
-		return queueDrainSkipped
-	}
-	// QueueUserPrompt can race a live clarification between its enqueue-side
-	// checks and this guarded drain. Re-read the clarification ownership while
-	// the guard is held so a parent question or human clarification still owns
-	// the turn when the queue head is reserved. Detached bundles are allowed by
-	// sessionHasLiveClarification and can therefore make progress here.
-	if s.sessionHasLiveClarification(ctx, sessionID) ||
-		s.sessionHasLivePendingPermission(ctx, sessionID) {
-		return queueDrainSkipped
-	}
-	return s.drainQueuedMessageForPromptableSessionLockedWithTaskAdmissionAndIdentity(
-		ctx, taskID, sessionID, identity, nil,
-	)
-}
-
-// drainQueuedMessageForPromptableSessionLocked takes the next queued
-// message and dispatches it for execution. Callers must ensure the session
-// is ready for input first, AND must already hold sessionID's
-// cancelInFlight lock â€” this neither acquires nor releases it. Use the
-// public drainQueuedMessageForPromptableSession instead when the guard is
-// not already held.
-//
-// Backs off without taking anything when any queued dispatch is still settling
-// for this session. This covers a different dispatch already handed off,
-// or an admitted-but-not-yet-dispatched steer. Send Now uses the phase-specific
-// helpers to supersede only a pending automatic FIFO reservation.
-func (s *Service) drainQueuedMessageForPromptableSessionLocked(ctx context.Context, sessionID string) bool {
-	return s.drainQueuedMessageForPromptableSessionLockedOutcome(ctx, sessionID) == queueDrainDispatched
-}
-
-func (s *Service) drainQueuedMessageForPromptableSessionLockedOutcome(ctx context.Context, sessionID string) queueDrainOutcome {
-	return s.drainQueuedMessageForPromptableSessionLockedWithTaskAdmission(ctx, "", sessionID)
-}
-
-func (s *Service) drainQueuedMessageForPromptableSessionLockedWithTaskAdmission(
-	ctx context.Context,
-	taskID, sessionID string,
-) queueDrainOutcome {
-	return s.drainQueuedMessageForPromptableSessionLockedWithTaskAdmissionAndIdentity(
-		ctx, taskID, sessionID, nil, nil,
-	)
-}
-
-func (s *Service) resolveQueueDrainIdentity(
-	ctx context.Context,
-	taskID, sessionID string,
-	identity *messagequeue.QueueSessionIdentity,
-) (messagequeue.QueueSessionIdentity, bool) {
-	if identity != nil {
-		if identity.TaskID != taskID || identity.SessionID != sessionID {
-			return messagequeue.QueueSessionIdentity{}, false
-		}
-		return *identity, true
-	}
-	queueIdentity, err := s.messageQueue.ResolveSessionIdentity(ctx, taskID, sessionID)
-	return queueIdentity, err == nil
-}
-
-func (s *Service) resolveQueueDrainTaskID(
-	ctx context.Context,
-	taskID, sessionID string,
-) (string, bool) {
-	if taskID != "" {
-		return taskID, true
-	}
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil || session == nil {
-		return "", false
-	}
-	return session.TaskID, true
-}
-
-func (s *Service) drainQueuedMessageForPromptableSessionLockedWithTaskAdmissionAndIdentity(
-	ctx context.Context,
-	taskID, sessionID string,
-	identity *messagequeue.QueueSessionIdentity,
-	completionEffect *models.AgentDeliveryEffect,
-) queueDrainOutcome {
-	return s.drainQueuedMessageForPromptableSessionLockedWithTaskAdmissionIdentityAndExecution(
-		ctx, taskID, sessionID, identity, completionEffect, "",
-	)
-}
-
-func (s *Service) drainQueuedMessageForPromptableSessionLockedWithRequiredExecution(
-	ctx context.Context,
-	sessionID, requiredExecutionID string,
-) queueDrainOutcome {
-	return s.drainQueuedMessageForPromptableSessionLockedWithTaskAdmissionIdentityAndExecution(
-		ctx, "", sessionID, nil, nil, requiredExecutionID,
-	)
-}
-
-func (s *Service) drainQueuedMessageForPromptableSessionLockedWithTaskAdmissionIdentityAndExecution(
-	ctx context.Context,
-	taskID, sessionID string,
-	identity *messagequeue.QueueSessionIdentity,
-	completionEffect *models.AgentDeliveryEffect,
-	requiredExecutionID string,
-) queueDrainOutcome {
-	if s.builtinApplicationBlocksQueue(ctx, sessionID) || s.openCodeWakeupsHoldQueue(ctx, sessionID) {
-		return queueDrainPaused
-	}
-
-	if s.messageQueue == nil || s.isCancelInFlight(sessionID) ||
-		s.isQueuedDispatchInFlight(sessionID) || s.isSteerInFlight(sessionID) {
-		return queueDrainSkipped
-	}
-	if s.sessionHasLivePendingPermission(ctx, sessionID) {
-		return queueDrainSkipped
-	}
-	resolvedTaskID, queueIdentity, outcome, ready := s.prepareQueueDrainDispatchIdentity(
-		ctx, taskID, sessionID, identity,
-	)
-	if !ready {
-		return outcome
-	}
-	return s.reserveAndDispatchQueuedMessage(
-		ctx, resolvedTaskID, sessionID, queueIdentity, completionEffect, requiredExecutionID,
-	)
-}
-
-func (s *Service) prepareQueueDrainDispatchIdentity(
-	ctx context.Context,
-	taskID, sessionID string,
-	identity *messagequeue.QueueSessionIdentity,
-) (string, messagequeue.QueueSessionIdentity, queueDrainOutcome, bool) {
-	resolvedTaskID, ok := s.resolveQueueDrainTaskID(ctx, taskID, sessionID)
-	if !ok {
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainSkipped, false
-	}
-	task, err := s.repo.GetTask(ctx, resolvedTaskID)
-	if err != nil {
-		s.logger.Warn("failed to reload task before admission-gated queue reservation",
-			zap.String("task_id", resolvedTaskID), zap.String("session_id", sessionID), zap.Error(err))
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainTaskAdmissionReadFailed, false
-	}
-	if task == nil || (!task.WIPAdmitted && task.QueuedForStepID != "") {
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainSkipped, false
-	}
-	if managedConversationBlocksQueueDispatch(task) {
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainPaused, false
-	}
-	if err := s.checkSessionRecoveryBlock(ctx, sessionID); err != nil {
-		s.logger.Info("skipping admission-gated queue reservation while session recovery is required",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainSkipped, false
-	}
-	if s.queueDrainBlockedByDynamicRoute(ctx, sessionID) {
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainSkipped, false
-	}
-	if s.queueDrainBlockedByFixedProfile(ctx, sessionID) {
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainPaused, false
-	}
-	queueIdentity, ok := s.resolveQueueDrainIdentity(ctx, resolvedTaskID, sessionID, identity)
-	if !ok {
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainSkipped, false
-	}
-	if s.resumeAttemptStore().holdsInitialPromptForSession(sessionID) {
-		return "", messagequeue.QueueSessionIdentity{}, queueDrainSkipped, false
-	}
-	return resolvedTaskID, queueIdentity, queueDrainSkipped, true
-}
-
-func (s *Service) reserveAndDispatchQueuedMessage(
-	ctx context.Context,
-	taskID, sessionID string,
-	queueIdentity messagequeue.QueueSessionIdentity,
-	completionEffect *models.AgentDeliveryEffect,
-	requiredExecutionID string,
-) queueDrainOutcome {
-	queuedMsg, ok, autoRun, err := s.messageQueue.ReserveQueuedWithAutoRunForSession(ctx, queueIdentity)
-	if err != nil {
-		return queueDrainSkipped
-	}
-	if !autoRun {
-		return queueDrainPaused
-	}
-	if ok && queuedMsg != nil && completionEffect != nil {
-		hasInput, inputErr := s.queuedMessageHasDispatchInput(ctx, queuedMsg)
-		if hasInput && inputErr == nil {
-			settleCtx := withSettledDeliverySessionStateGuardHeld(ctx)
-			if err := s.settleQueuedDeliveryPredecessor(settleCtx, taskID, sessionID, completionEffect); err != nil {
-				s.logger.Warn("failed to settle delivery before queued successor",
-					zap.String("session_id", sessionID), zap.Error(err))
-				s.requeueMessageForReservation(ctx, &queuedDispatchReservation{identity: queueIdentity}, queuedMsg, queuedMsg.QueuedBy)
-				return queueDrainSkipped
-			}
-		}
-	}
-	if s.dispatchTakenQueuedMessageForSessionWithRequiredExecution(
-		ctx, queueIdentity, queuedMsg, ok, requiredExecutionID,
-	) {
-		return queueDrainDispatched
-	}
-	return queueDrainSkipped
-}
-
-func managedConversationBlocksQueueDispatch(task *models.Task) bool {
-	if task == nil || task.Metadata == nil {
-		return false
-	}
-	retained, _ := task.Metadata[models.MetaKeyManagedRetained].(bool)
-	if !retained {
-		return false
-	}
-	paused, pausedOK := task.Metadata[models.MetaKeyManagedConversationPaused].(bool)
-	detached, _ := task.Metadata[models.MetaKeyManagedConversationDetached].(bool)
-	return !pausedOK || paused || detached
-}
-
-// dispatchTakenQueuedMessageForSession validates the captured session
-// identity, publishes status, and dispatches a taken queue entry.
-func (s *Service) dispatchTakenQueuedMessageForSession(
-	ctx context.Context,
-	identity messagequeue.QueueSessionIdentity,
-	queuedMsg *messagequeue.QueuedMessage,
-	ok bool,
-) bool {
-	return s.dispatchTakenQueuedMessageForSessionWithRequiredExecution(ctx, identity, queuedMsg, ok, "")
-}
-
-func (s *Service) dispatchTakenQueuedMessageForSessionWithRequiredExecution(
-	ctx context.Context,
-	identity messagequeue.QueueSessionIdentity,
-	queuedMsg *messagequeue.QueuedMessage,
-	ok bool,
-	requiredExecutionID string,
-) bool {
-	if !ok || queuedMsg == nil {
-		return false
-	}
-	if identity.SessionIncarnationID != "" {
-		current, err := s.messageQueue.ResolveSessionIdentity(ctx, identity.TaskID, identity.SessionID)
-		if err != nil || current != identity {
-			s.discardLifecycleReservationForReplacedSession(ctx, queuedMsg, identity)
-			return false
-		}
-	}
-	s.publishQueueStatusEventForIdentity(ctx, identity)
-	hasInput, inputErr := s.queuedMessageHasDispatchInput(ctx, queuedMsg)
-	if inputErr != nil {
-		s.logger.Warn("failed to inspect queued message input; retaining reservation",
-			zap.String("session_id", identity.SessionID),
-			zap.String("queue_id", queuedMsg.ID),
-			zap.Error(inputErr))
-		if identity.SessionIncarnationID != "" {
-			s.requeueMessageForReservation(ctx, &queuedDispatchReservation{identity: identity}, queuedMsg, queuedMsg.QueuedBy)
-		} else {
-			s.requeueMessage(ctx, queuedMsg, queuedMsg.QueuedBy)
-		}
-		return false
-	}
-	if !hasInput {
-		s.logger.Warn("skipping empty queued message after transition",
-			zap.String("session_id", identity.SessionID),
-			zap.String("queue_id", queuedMsg.ID))
-		if queuedMsg.IsDurableLifecycle() {
-			s.acknowledgeLifecycleQueueEntry(ctx, identity.SessionID, queuedMsg)
-		}
-		return false
-	}
-	// Reserve entryID before handing off to the async goroutine. The worker
-	// transitions this reservation to accepted under the same guard used by
-	// Send Now before it performs any visible prompt side effects.
-	var reservation *queuedDispatchReservation
-	if identity.SessionIncarnationID != "" {
-		reservation = s.markQueuedDispatchInFlightWithIdentityLocked(ctx, identity, queuedMsg.ID, queuedMsg)
-	} else {
-		reservation = s.markQueuedDispatchInFlightWithSourceLocked(ctx, identity.SessionID, queuedMsg.ID, queuedMsg)
-	}
-	if reservation != nil {
-		reservation.requiredExecutionID = requiredExecutionID
-	}
-	if s.agentManager != nil && s.agentManager.IsPassthroughSession(ctx, identity.SessionID) {
-		go s.executeQueuedPassthroughMessageWithReservation(identity, queuedMsg, reservation)
-		return true
-	}
-	go s.executeQueuedMessageWithReservation(identity.SessionID, queuedMsg, reservation)
-	return true
-}
-
-// dispatchTakenQueuedMessage keeps the source-session reservation path used by
-// older queue callers and focused tests. New lifecycle code should pass the
-// captured session identity to dispatchTakenQueuedMessageForSession.
-func (s *Service) dispatchTakenQueuedMessage(
-	ctx context.Context,
-	sessionID string,
-	queuedMsg *messagequeue.QueuedMessage,
-	ok bool,
-) bool {
-	if !ok || queuedMsg == nil {
-		return false
-	}
-	if queuedMsg.TaskID != "" {
-		if identity, err := s.messageQueue.ResolveSessionIdentity(ctx, queuedMsg.TaskID, sessionID); err == nil {
-			return s.dispatchTakenQueuedMessageForSession(ctx, identity, queuedMsg, ok)
-		}
-	}
-	s.publishQueueStatusEvent(ctx, sessionID)
-	hasInput, inputErr := s.queuedMessageHasDispatchInput(ctx, queuedMsg)
-	if inputErr != nil {
-		s.logger.Warn("failed to inspect queued message input; retaining reservation",
-			zap.String("session_id", sessionID),
-			zap.String("queue_id", queuedMsg.ID),
-			zap.Error(inputErr))
-		s.requeueMessage(ctx, queuedMsg, queuedMsg.QueuedBy)
-		return false
-	}
-	if !hasInput {
-		s.logger.Warn("discarding empty queued message after transition",
-			zap.String("session_id", sessionID),
-			zap.String("queue_id", queuedMsg.ID))
-		if queuedMsg.IsDurableLifecycle() {
-			s.acknowledgeLifecycleQueueEntry(ctx, sessionID, queuedMsg)
-		}
-		return false
-	}
-	reservation := s.markQueuedDispatchInFlightWithSourceLocked(ctx, sessionID, queuedMsg.ID, queuedMsg)
-	go s.executeQueuedMessageWithReservation(sessionID, queuedMsg, reservation)
-	return true
-}
-
-type passthroughRunningPreparer interface {
-	PreparePassthroughRunning(sessionID string) (func(), error)
-}
-
-// deliverPassthroughPrompt writes a prompt to PTY stdin and marks the session as running.
-// Uses the per-agent PlanPassthroughStdinChunks so Claude's inter-chunk SubmitDelay is
-// honored here too (queued / workflow-auto-start path); other agents stay on the single
-// atomic write. Config resolution is required: an unknown agent contract must not fall
-// back to one unframed write, because a long prompt can be silently truncated.
-//
-// Callers that already hold the per-session cancellation guard must use
-// PreparePassthroughRunning + writePassthroughPrompt instead (see handleAgentReady); this
-// function publishes agent.running synchronously and will re-enter the guard via the event
-// subscriber. Remaining callers: autoStartPassthroughPrompt (workflow auto-start) and the
-// legacy non-preparer fallback in handleAgentReady.
-func (s *Service) deliverPassthroughPrompt(ctx context.Context, sessionID, content string) error {
-	// Mark RUNNING before any writes so concurrent PromptTask / queued-message
-	// delivery is blocked by checkSessionPromptable during the inter-chunk
-	// SubmitDelay window (150ms for Claude). Mark error is non-fatal.
-	if err := s.agentManager.MarkPassthroughRunning(sessionID); err != nil {
-		s.logger.Warn("failed to mark passthrough as running before prompt",
-			zap.String("session_id", sessionID),
-			zap.Error(err))
-	}
-	return s.writePassthroughPrompt(ctx, sessionID, content)
-}
-
-// writePassthroughPrompt writes a prompt to PTY stdin without changing runtime
-// state. The ready-event path uses this after preparing the running state so it
-// can publish the captured event after releasing the session guard.
-func (s *Service) writePassthroughPrompt(ctx context.Context, sessionID, content string) error {
-	pt, cfgErr := s.agentManager.ResolvePassthroughConfig(ctx, sessionID)
-	if cfgErr != nil {
-		s.logger.Warn("failed to resolve passthrough config; refusing unsafe prompt write",
-			zap.String("session_id", sessionID),
-			zap.Error(cfgErr))
-		return fmt.Errorf("resolve passthrough config: %w", cfgErr)
-	}
-	for _, chunk := range agents.PlanPassthroughStdinChunks(content, pt) {
-		if chunk.DelayBefore > 0 {
-			timer := time.NewTimer(chunk.DelayBefore)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
-		if err := s.agentManager.WritePassthroughStdin(ctx, sessionID, chunk.Data); err != nil {
-			return fmt.Errorf("write to passthrough stdin: %w", err)
-		}
-	}
-	return nil
-}
-
-// autoStartPassthroughPrompt writes a workflow prompt to the PTY stdin of a
-// passthrough session and marks it as running. TUI agents read stdin line-by-line;
-// the idle timeout fires when output stops, triggering turn complete.
-func (s *Service) autoStartPassthroughPrompt(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	stepName, prompt string,
-) error {
-	if err := s.deliverPassthroughPrompt(ctx, session.ID, prompt); err != nil {
-		return err
-	}
-	s.logger.Info("auto-start: wrote prompt to passthrough stdin",
-		zap.String("task_id", taskID),
-		zap.String("session_id", session.ID),
-		zap.String("step_name", stepName))
-	return nil
-}
-
-// metaKeyUserMessageRecorded marks a queued workflow auto-start message
-// whose chat-history user row was already inserted by recordAutoStartMessage
-// before the prompt was queued. executeQueuedMessage reads this flag to skip
-// its own CreateUserMessage and avoid the duplicate observed when PromptTask
-// failed transiently and the queue was later drained via boot_ready.
-const metaKeyUserMessageRecorded = "user_message_recorded"
-
-// metaKeyWorkflowDispatchInputPresent records that the original workflow
-// dispatch had effective input, including mode-generated instructions. It is
-// written with the raw queue form so a recovery drain does not need to infer
-// actionability from mutable session metadata.
-const metaKeyWorkflowDispatchInputPresent = "workflow_dispatch_input_present"
-
-// metaKeyWorkflowConfigMode preserves the mode that contributed effective
-// input to a deferred workflow launch. The queue keeps the prompt raw and the
-// mode as metadata so recovery can apply the transform exactly once.
-const metaKeyWorkflowConfigMode = "workflow_config_mode"
-
-// metaKeyWorkflowAutoStart identifies a queue entry whose prompt was composed
-// by workflow entry and must be re-resolved once when the queue drains.
-const metaKeyWorkflowAutoStart = "workflow_auto_start"
-
-// MetaKeyTurnStartAlreadyProcessed marks a queued prompt whose on_turn_start
-// hook already ran synchronously before queuing (see
-// task/handlers.queuePromptIfRuntimeUnavailable, which queues after
-// wsAddMessage already called ProcessOnTurnStart for the same user message).
-// executeQueuedMessageWithReservation reads this flag to skip its own
-// processOnTurnStartViaEngine call and avoid firing on_turn_start twice for
-// one prompt.
-const MetaKeyTurnStartAlreadyProcessed = "turn_start_already_processed"
-
-// MetaKeyInitialTaskBriefDispatchPending marks a queued user prompt that lost
-// the atomic initial-task-brief admission race. Its enqueue path must wait for
-// the admitted candidate to launch before attempting a fast-path drain.
-const MetaKeyInitialTaskBriefDispatchPending = "initial_task_brief_dispatch_pending"
-
-func turnStartAlreadyProcessed(metadata map[string]interface{}) bool {
-	processed, _ := metadata[MetaKeyTurnStartAlreadyProcessed].(bool)
-	return processed
-}
-
-type workflowMessageOrigin struct {
-	StepID    string
-	StepName  string
-	StepColor string
-}
-
-func workflowOriginFromStep(step *wfmodels.WorkflowStep) workflowMessageOrigin {
-	if step == nil {
-		return workflowMessageOrigin{}
-	}
-	return workflowMessageOrigin{
-		StepID:    step.ID,
-		StepName:  step.Name,
-		StepColor: step.Color,
-	}
-}
-
-func workflowMessageMetadata(planMode bool, origin workflowMessageOrigin, references []v1.EntityReference) map[string]interface{} {
-	meta := NewUserMessageMeta().
-		WithPlanMode(planMode).
-		WithAutoStart(true).
-		WithWorkflowStep(origin.StepID, origin.StepName, origin.StepColor).
-		WithEntityReferences(references).
-		ToMap()
-	if meta == nil {
-		meta = make(map[string]interface{})
-	}
-	meta[metaKeyWorkflowAutoStart] = true
-	return meta
-}
-
-func (s *Service) resolveAutoStartPromptContext(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-) (bool, *models.Task, bool, bool, error) {
-	isOfficeTask, err := s.lookupOfficeTask(ctx, taskID)
-	if err != nil {
-		return false, nil, false, false, fmt.Errorf("resolve MCP mode for workflow auto-start: %w", err)
-	}
-	if isOfficeTask {
-		return true, nil, false, false, nil
-	}
-
-	taskForPrompt, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		return false, nil, false, false, fmt.Errorf("load task for autopilot prompt: %w", err)
-	}
-	configMode, _ := session.Metadata["config_mode"].(bool)
-	includeCanvasGuidance := false
-	if !session.IsPassthrough && !configMode {
-		includeCanvasGuidance, err = s.taskSessionCanvasGuidanceEnabled(ctx, taskID, session, true)
-		if err != nil {
-			return false, nil, false, false, fmt.Errorf("resolve canvas prompt capability for workflow auto-start: %w", err)
-		}
-	}
-	if session.State != models.TaskSessionStateCreated {
-		return false, taskForPrompt, false, includeCanvasGuidance, nil
-	}
-
-	if configMode {
-		return false, taskForPrompt, false, includeCanvasGuidance, nil
-	}
-	titleOwner, err := s.ClaimTaskTitleSession(ctx, taskID, session.ID)
-	if err != nil {
-		return false, nil, false, false, fmt.Errorf("claim task title for workflow auto-start: %w", err)
-	}
-	return false, taskForPrompt, titleOwner, includeCanvasGuidance, nil
-}
-
-// handleCreatedAutoStartLaunchFailure preserves a workflow prompt when the
-// created-session launch loses a concurrent-start race. The prompt was already
-// recorded in chat history, so queueing it is the only way to deliver it after
-// the session becomes ready. If queueing is not applicable or fails, restore
-// the hand-off message that was taken before the prompt was merged.
-func (s *Service) handleCreatedAutoStartLaunchFailure(
-	ctx context.Context,
-	taskID, sessionID, stepName, prompt string,
-	launchErr error,
-	planMode, shouldQueueIfBusy, userMessageRecorded bool,
-	attachments []v1.MessageAttachment,
-	origin workflowMessageOrigin,
-	references []v1.EntityReference,
-	takenMsg *messagequeue.QueuedMessage,
-	handoffText string,
-	initialCreatePromptPassthrough bool,
-) {
-	queueCtx := ctx
-	if initialCreatePromptPassthrough {
-		queueCtx = withInitialCreatePromptPassthroughQueue(ctx)
-	}
-	promptQueued := false
-	if isFixedProfileSuspendedError(launchErr) || (shouldQueueIfBusy && (isAgentAlreadyRunningError(launchErr) ||
-		isSessionBusyError(launchErr) || isTransientPromptError(launchErr))) {
-		if queueErr := s.queueAutoStartPrompt(
-			queueCtx, taskID, sessionID, prompt, planMode,
-			attachments, origin, userMessageRecorded, references, handoffText,
-		); queueErr != nil {
-			s.logger.Warn("failed to queue auto-start prompt after launch failure",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.String("step_name", stepName),
-				zap.Error(queueErr))
-		} else {
-			promptQueued = true
-		}
-	}
-	if !promptQueued && takenMsg != nil {
-		s.requeueMessage(ctx, takenMsg, takenMsg.QueuedBy)
-	}
-}
-
-// handoffOnce claims the completion-handoff carry token addressed to step,
-// through the caller's shared per-step-entry stepHandoffOnce, so a
-// replacement launch after this attempt reuses the same handoff text. Pass
-// nil when the caller is not part of a step-entry dispatch (e.g. tests
-// exercising this function directly) â€” resolveStepHandoffText treats a nil
-// once as "never claim".
-func (s *Service) autoStartStepPrompt(
-	ctx context.Context,
-	taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep, prompt string,
-	planMode bool,
-	shouldQueueIfBusy bool,
-	handoffOnce *stepHandoffOnce,
-) error {
-	return s.autoStartStepPromptWithPromptContext(
-		ctx, taskID, session, step, prompt, planMode, shouldQueueIfBusy, handoffOnce, "",
-	)
-}
-
-type autoStartStepPromptState struct {
-	ctx                            context.Context
-	taskID                         string
-	session                        *models.TaskSession
-	sessionID                      string
-	step                           *wfmodels.WorkflowStep
-	stepName                       string
-	cancellationFence              *promptCancellationFence
-	prompt                         string
-	agentPrompt                    string
-	effectiveAgentPrompt           string
-	recordedPrompt                 string
-	dispatchPrompt                 string
-	planMode                       bool
-	shouldQueueIfBusy              bool
-	origin                         workflowMessageOrigin
-	takenMsg                       *messagequeue.QueuedMessage
-	queuedHandoff                  string
-	initialCreatePromptPassthrough bool
-	queueCtx                       context.Context
-	attachments                    []v1.MessageAttachment
-	references                     []v1.EntityReference
-	handoffForQueue                string
-	promptReferenceContext         string
-	dispatchInputPresent           bool
-	userMessageRecorded            bool
-	createdAdmission               *workflowStartPromptAttempt
-	createdHandoffRequeue          sync.Once
-}
-
-func (s *Service) autoStartStepPromptWithPromptContext(
-	ctx context.Context,
-	taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep, prompt string,
-	planMode bool,
-	shouldQueueIfBusy bool,
-	handoffOnce *stepHandoffOnce,
-	promptReferenceContext string,
-) error {
-	state, actionable, err := s.prepareAutoStartStepPrompt(
-		ctx, taskID, session, step, prompt, planMode, shouldQueueIfBusy, handoffOnce, promptReferenceContext,
-	)
-	if err != nil || !actionable {
-		return err
-	}
-	return s.dispatchAutoStartStepPrompt(state)
-}
-
-func (s *Service) prepareAutoStartStepPrompt(
-	ctx context.Context,
-	taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep, prompt string,
-	planMode, shouldQueueIfBusy bool,
-	handoffOnce *stepHandoffOnce,
-	promptReferenceContext string,
-) (*autoStartStepPromptState, bool, error) {
-	state := &autoStartStepPromptState{
-		ctx: ctx, taskID: taskID, session: session, sessionID: session.ID, step: step, prompt: prompt,
-		planMode: planMode, shouldQueueIfBusy: shouldQueueIfBusy, promptReferenceContext: promptReferenceContext,
-		cancellationFence: s.captureAutoStartCancellationFence(ctx, taskID, session.ID),
-		origin:            workflowOriginFromStep(step),
-	}
-	state.stepName = state.origin.StepName
-	state.takenMsg, state.prompt, state.attachments, state.references, state.queuedHandoff =
-		s.takeAndMergeHandoffMessage(ctx, state.sessionID, state.prompt)
-	if state.takenMsg != nil {
-		var intentErr error
-		state.ctx, intentErr = s.prepareQueuedBuiltinIntent(state.ctx, state.takenMsg)
-		if intentErr != nil {
-			s.requeueAutoStartStepMessage(state)
-			return nil, false, intentErr
-		}
-	}
-	state.initialCreatePromptPassthrough = state.takenMsg != nil &&
-		initialCreatePromptPassthroughQueued(state.takenMsg.Metadata)
-	state.queueCtx = state.ctx
-	if state.initialCreatePromptPassthrough {
-		state.queueCtx = withInitialCreatePromptPassthroughQueue(state.ctx)
-	}
-	state.agentPrompt = AppendEntityReferenceContext(state.prompt, state.references)
-	state.effectiveAgentPrompt = s.effectivePromptForSession(state.sessionID, state.agentPrompt, planMode, session)
-	if strings.TrimSpace(state.effectiveAgentPrompt) == "" && len(state.attachments) == 0 &&
-		state.queuedHandoff == "" && state.session.State != models.TaskSessionStateCreated {
-		return state, false, nil
-	}
-
-	handoffText := s.resolveStepHandoffText(ctx, handoffOnce, taskID, step.ID, true)
-	if state.queuedHandoff != "" {
-		state.agentPrompt = appendStepHandoffToPrompt(state.agentPrompt, state.queuedHandoff)
-		state.effectiveAgentPrompt = appendStepHandoffToPrompt(state.effectiveAgentPrompt, state.queuedHandoff)
-	}
-	state.agentPrompt = appendStepHandoffToPrompt(state.agentPrompt, handoffText)
-	state.effectiveAgentPrompt = appendStepHandoffToPrompt(state.effectiveAgentPrompt, handoffText)
-	state.handoffForQueue = joinStepHandoffText(state.queuedHandoff, handoffText)
-
-	var err error
-	state.recordedPrompt, state.dispatchPrompt, err = s.composeAutoStartStepPrompts(state)
-	if err != nil {
-		s.requeueAutoStartStepMessage(state)
-		return nil, false, err
-	}
-	state.dispatchInputPresent = strings.TrimSpace(state.recordedPrompt) != "" ||
-		strings.TrimSpace(state.dispatchPrompt) != "" || len(state.attachments) > 0
-	return state, true, nil
-}
-
-func (s *Service) composeAutoStartStepPrompts(
-	state *autoStartStepPromptState,
-) (string, string, error) {
-	recordedPrompt := state.effectiveAgentPrompt
-	dispatchPrompt := state.agentPrompt
-	titleOwner := false
-	isOfficeTask := false
-	includeCanvasGuidance := false
-	var taskForPrompt *models.Task
-	needsRuntimeContext := state.session.State == models.TaskSessionStateCreated ||
-		(state.step != nil && state.step.HasOnEnterAction(wfmodels.OnEnterResetAgentContext))
-	if needsRuntimeContext {
-		var contextErr error
-		isOfficeTask, taskForPrompt, titleOwner, includeCanvasGuidance, contextErr =
-			s.resolveAutoStartPromptContext(state.ctx, state.taskID, state.session)
-		if contextErr != nil {
-			return "", "", contextErr
-		}
-		state.ctx, contextErr = s.prepareBuiltinPromptContext(state.ctx, state.taskID, state.session)
-		if contextErr != nil {
-			return "", "", contextErr
-		}
-	}
-	var pullRequestTargetContext string
-	if needsRuntimeContext {
-		recordedPrompt, pullRequestTargetContext = s.addTaskPullRequestTargetContext(
-			state.ctx, state.taskID, recordedPrompt, state.session.IsPassthrough,
-		)
-		dispatchPrompt, _ = s.addTaskPullRequestTargetContext(
-			state.ctx, state.taskID, dispatchPrompt, state.session.IsPassthrough,
-		)
-	}
-	recordedPrompt, dispatchPrompt = s.injectAutoStartRuntimeContext(
-		state, recordedPrompt, dispatchPrompt, isOfficeTask, taskForPrompt,
-		titleOwner, includeCanvasGuidance, pullRequestTargetContext,
-	)
-	return recordedPrompt, dispatchPrompt, nil
-}
-
-func (s *Service) injectAutoStartRuntimeContext(
-	state *autoStartStepPromptState,
-	recordedPrompt, dispatchPrompt string,
-	isOfficeTask bool,
-	taskForPrompt *models.Task,
-	titleOwner, includeCanvasGuidance bool,
-	pullRequestTargetContext string,
-) (string, string) {
-	if state.step == nil || (state.session.State != models.TaskSessionStateCreated &&
-		!state.step.HasOnEnterAction(wfmodels.OnEnterResetAgentContext)) ||
-		state.session.IsPassthrough || (state.agentPrompt == "" && len(state.attachments) == 0) {
-		return recordedPrompt, dispatchPrompt
-	}
-	configMode, _ := state.session.Metadata["config_mode"].(bool)
-	requiresSignal := state.step != nil && state.step.AutoAdvanceRequiresSignal
-	referenceContext := EntityReferenceContext(state.references)
-	if isOfficeTask {
-		officeOptions := sysprompt.OfficeContextOptions{
-			RequiresCompletionSignal: requiresSignal,
-			IncludePostMessageTool:   s.postMessageGuidance(state.ctx, state.taskID, state.sessionID),
-			BuiltinPackages:          preparedBuiltinPackages(state.ctx, state.taskID, state.sessionID),
-		}
-		return sysprompt.InjectOfficeContextWithPackages(
-				state.taskID, state.sessionID, recordedPrompt, officeOptions,
-				referenceContext, pullRequestTargetContext, state.promptReferenceContext,
-			),
-			sysprompt.InjectOfficeContextWithPackages(
-				state.taskID, state.sessionID, dispatchPrompt, officeOptions,
-				referenceContext, pullRequestTargetContext, state.promptReferenceContext,
-			)
-	}
-	options := sysprompt.KandevContextOptions{
-		BuiltinPackages:                  preparedBuiltinPackages(state.ctx, state.taskID, state.sessionID),
-		RequiresCompletionSignal:         requiresSignal,
-		IncludeCoordinatorTaskControls:   !configMode,
-		IncludeTaskTitleTool:             !configMode && titleOwner,
-		IncludeCanvasGuidance:            includeCanvasGuidance,
-		IncludeTaskChangeRequestGuidance: !configMode,
-		IncludeWorktreeAdoption:          s.worktreeAdoptionGuidance(state.ctx, state.taskID, state.sessionID),
-		Autopilot:                        taskForPrompt != nil && taskForPrompt.Autopilot,
-		IncludeUserQuestionTool:          taskForPrompt == nil || !taskForPrompt.Autopilot,
-		IncludeParentQuestionTool:        taskForPrompt != nil && taskForPrompt.Autopilot && taskForPrompt.ParentID != "",
-		IncludePostMessageTool:           s.postMessageGuidance(state.ctx, state.taskID, state.sessionID),
-	}
-	return sysprompt.InjectKandevContextWithOptions(
-			state.taskID, state.sessionID, recordedPrompt, options,
-			referenceContext, pullRequestTargetContext, state.promptReferenceContext,
-		),
-		sysprompt.InjectKandevContextWithOptions(
-			state.taskID, state.sessionID, dispatchPrompt, options,
-			referenceContext, pullRequestTargetContext, state.promptReferenceContext,
-		)
-}
-
-func (s *Service) dispatchAutoStartStepPrompt(state *autoStartStepPromptState) error {
-	if state.shouldQueueIfBusy {
-		queued, err := s.queueAutoStartPromptIfRunning(
-			state.queueCtx, state.taskID, state.session, state.prompt, state.planMode,
-			state.attachments, state.origin, false, state.references, state.handoffForQueue,
-		)
-		if err != nil {
-			s.requeueAutoStartStepMessage(state)
-			return err
-		}
-		if queued {
-			return nil
-		}
-	}
-
-	state.userMessageRecorded = s.recordAutoStartMessage(
-		state.ctx, state.taskID, state.sessionID, state.recordedPrompt,
-		state.planMode, state.origin, state.references, state.attachments,
-	)
-	if state.initialCreatePromptPassthrough && state.session.IsPassthrough &&
-		state.session.State != models.TaskSessionStateCreated {
-		s.armInitialCreatePromptPassthrough(
-			state.ctx, state.session, s.initialCreatePromptCurrentTurnID(state.ctx, state.sessionID),
-		)
-	}
-	if state.session.State == models.TaskSessionStateCreated {
-		return s.launchCreatedAutoStartStepPrompt(state)
-	}
-	return s.retryAutoStartStepPrompt(state)
-}
-
-func (s *Service) launchCreatedAutoStartStepPrompt(state *autoStartStepPromptState) error {
-	lock, release := s.acquireCancelInFlightGuard(state.sessionID)
-	lock.Lock()
-	fresh, reloadErr := s.repo.GetTaskSession(state.ctx, state.sessionID)
-	if reloadErr != nil {
-		lock.Unlock()
-		release()
-		s.requeueAutoStartStepMessage(state)
-		return reloadErr
-	}
-	if fresh == nil || isTerminalSessionState(fresh.State) {
-		lock.Unlock()
-		release()
-		s.requeueAutoStartStepMessage(state)
-		return newWorkflowAutoStartSessionTerminalizedError(fresh)
-	}
-	if fresh.State != models.TaskSessionStateCreated {
-		lock.Unlock()
-		release()
-		return s.continueAutoStartAfterCreatedStateLost(state, fresh)
-	}
-	var releaseOnce sync.Once
-	heldRelease := func() {
-		releaseOnce.Do(func() {
-			lock.Unlock()
-			release()
-		})
-	}
-	defer heldRelease()
-
-	s.logger.Info("auto-start: session is CREATED, launching agent via StartCreatedSession",
-		zap.String("task_id", state.taskID),
-		zap.String("session_id", state.sessionID),
-		zap.String("step_name", state.stepName))
-	queueIdentity, workflowEntry, workflowEntryRequired, captureErr :=
-		s.captureWorkflowStartPromptAdmission(state.ctx, state.taskID, fresh)
-	if captureErr != nil {
-		s.requeueAutoStartStepMessage(state)
-		return captureErr
-	}
-	workflowAttempt := newWorkflowStartPromptAttemptWithAdmission(
-		state.taskID, state.sessionID, state.origin, state.prompt, state.planMode,
-		state.attachments, state.references, state.handoffForQueue, state.userMessageRecorded,
-		state.dispatchInputPresent, queueIdentity, workflowEntry, workflowEntryRequired,
-	)
-	workflowAttempt.workflowEntryRequired = workflowEntryRequired
-	workflowAttempt.cancellationFence = state.cancellationFence
-	state.createdAdmission = workflowAttempt
-	workflowAttempt.configMode, _ = fresh.Metadata["config_mode"].(bool)
-	launchCtx := withWorkflowStartPromptAttempt(
-		withWorkflowRequiredSessionState(state.ctx, models.TaskSessionStateCreated), workflowAttempt,
-	)
-	execution, err := s.startCreatedSessionWithComposedPrompt(
-		launchCtx, state.taskID, state.sessionID, state.session.AgentProfileID,
-		state.recordedPrompt, state.agentPrompt, state.promptReferenceContext,
-		true, state.planMode, true, state.initialCreatePromptPassthrough, state.attachments, state.references, false,
-	)
-	if execution == nil {
-		workflowAttempt.retire()
-	}
-	if isCreatedStateLostError(err) {
-		workflowAttempt.retire()
-		heldRelease()
-		latest, reloadErr := s.repo.GetTaskSession(state.ctx, state.sessionID)
-		if reloadErr != nil {
-			s.requeueAutoStartStepMessage(state)
-			return reloadErr
-		}
-		return s.continueAutoStartAfterCreatedStateLost(state, latest)
-	}
-	if err != nil {
-		workflowAttempt.retire()
-		if s.autoStartCancellationFenceChanged(state) {
-			s.requeueAutoStartStepMessage(state)
-			return nil
-		}
-		s.handleCreatedAutoStartLaunchFailure(
-			state.ctx, state.taskID, state.sessionID, state.stepName, state.prompt, err,
-			state.planMode, state.shouldQueueIfBusy, state.userMessageRecorded,
-			state.attachments, state.origin, state.references, state.takenMsg,
-			state.handoffForQueue, state.initialCreatePromptPassthrough,
-		)
-	}
-	return err
-}
-
-func (s *Service) retryAutoStartStepPrompt(state *autoStartStepPromptState) error {
-	const maxRetryAttempts = 5
-	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
-		_, err := s.promptTask(
-			state.ctx, state.taskID, state.sessionID, state.dispatchPrompt, "",
-			state.planMode, state.attachments, false, launchOriginAutomatic, promptTaskOptions{
-				requireNonterminalSession: true,
-				promptAlreadyComposed:     true,
-				fallbackLaunchPrompt:      state.recordedPrompt,
-				fallbackRetryPrompt:       state.dispatchPrompt,
-				promptReferenceContext:    state.promptReferenceContext,
-				beforeDispatch:            autoStartStepPromptAdmissionFromContext(state.ctx),
-				beforeProviderAdmission:   autoStartStepPromptAdmissionFromContext(state.ctx),
-				expectedSessionIdentity:   createdAutoStartSessionIdentity(state),
-				cancellationFence:         createdAutoStartCancellationFence(state),
-			},
-		)
-		stop, result := s.handleAutoStartPromptAttemptError(state, err)
-		if stop {
-			return result
-		}
-		if attempt == maxRetryAttempts {
-			s.requeueAutoStartStepMessage(state)
-			return err
-		}
-		delay := time.Duration(50*(1<<(attempt-1))) * time.Millisecond
-		select {
-		case <-state.ctx.Done():
-			s.requeueAutoStartStepMessage(state)
-			return fmt.Errorf("auto-start context canceled: %w", state.ctx.Err())
-		case <-time.After(delay):
-		}
-	}
-	return nil
-}
-
-func (s *Service) handleAutoStartPromptAttemptError(
-	state *autoStartStepPromptState,
-	err error,
-) (bool, error) {
-	if err == nil {
-		return true, nil
-	}
-	if s.autoStartCancellationFenceChanged(state) {
-		s.requeueAutoStartStepMessage(state)
-		return true, nil
-	}
-	if isCreatedAutoStartContinuationSuperseded(state.ctx, err) {
-		s.requeueAutoStartStepMessage(state)
-		return true, nil
-	}
-	if errors.Is(err, errWorkflowAutoStartSessionTerminalized) {
-		s.requeueAutoStartStepMessage(state)
-		return true, err
-	}
-	if isFixedProfileSuspendedError(err) {
-		return true, s.queueOrRestoreAutoStartPrompt(state)
-	}
-	if refusal, ok := isSeam3Refusal(err); ok {
-		if !refusal.deferred {
-			s.requeueAutoStartStepMessage(state)
-		}
-		return true, err
-	}
-	if errors.Is(err, executor.ErrExecutionNotFound) {
-		s.logger.Warn("auto-start: PromptTask hit missing execution; falling back to fresh launch",
-			zap.String("task_id", state.taskID),
-			zap.String("session_id", state.sessionID),
-			zap.String("step_name", state.stepName))
-		fallbackErr := s.fallbackFreshLaunchOnMissingExecution(
-			state.ctx, state.taskID, state.sessionID, state.recordedPrompt, true,
-			state.dispatchPrompt, state.planMode, state.promptReferenceContext,
-			state.initialCreatePromptPassthrough, state.takenMsg, state.attachments, state.references, false,
-		)
-		if s.autoStartCancellationFenceChanged(state) {
-			s.requeueAutoStartStepMessage(state)
-			return true, nil
-		}
-		return true, fallbackErr
-	}
-	if isAgentAlreadyRunningError(err) && state.shouldQueueIfBusy {
-		return true, s.queueOrRestoreAutoStartPrompt(state)
-	}
-	if !isSessionBusyError(err) && !isTransientPromptError(err) && !isSessionResetInProgressError(err) {
-		s.requeueAutoStartStepMessage(state)
-		return true, err
-	}
-	if state.shouldQueueIfBusy {
-		return true, s.queueOrRestoreAutoStartPrompt(state)
-	}
-	return false, err
-}
-
-func (s *Service) queueOrRestoreAutoStartPrompt(state *autoStartStepPromptState) error {
-	if autoStartStepPromptAdmissionFromContext(state.queueCtx) != nil {
-		err := s.queueCreatedAutoStartContinuation(state)
-		if err != nil {
-			s.requeueAutoStartStepMessage(state)
-			if isCreatedAutoStartContinuationSuperseded(state.ctx, err) {
-				return nil
-			}
-		}
-		return err
-	}
-	if err := s.queueAutoStartPrompt(
-		state.queueCtx, state.taskID, state.sessionID, state.prompt, state.planMode,
-		state.attachments, state.origin, state.userMessageRecorded, state.references, state.handoffForQueue,
-	); err != nil {
-		s.requeueAutoStartStepMessage(state)
-		return err
-	}
-	return nil
-}
-
-func (s *Service) requeueAutoStartStepMessage(state *autoStartStepPromptState) {
-	requeue := func() {
-		if state.takenMsg != nil {
-			s.requeueMessage(state.ctx, state.takenMsg, state.takenMsg.QueuedBy)
-		}
-	}
-	if autoStartStepPromptAdmissionFromContext(state.ctx) != nil {
-		state.createdHandoffRequeue.Do(requeue)
-		return
-	}
-	requeue()
-}
-
-// fallbackFreshLaunchOnMissingExecution recovers from a PromptTask that returned
-// ErrExecutionNotFound â€” the session's stored AgentExecutionID points at an
-// execution the lifecycle manager doesn't have, so the resume path is dead.
-// Clear the stale ID, flip state to CREATED, and relaunch with prompt.
-// promptAlreadyComposed routes the relaunch through the composed-prompt seam
-// (startCreatedSessionWithComposedPrompt, with retryPrompt as its raw dispatch
-// value) instead of the public StartCreatedSession, so a caller that already
-// composed prompt itself (e.g. appending a claimed step handoff) is not
-// recomposed from the destination step's own template â€” which discards
-// everything it was passed when that template lacks {{task_prompt}}. Callers
-// that have not composed the prompt pass promptAlreadyComposed=false and an
-// empty retryPrompt. On further failure, the queued message is restored so a
-// manual retry recovers it.
-func (s *Service) fallbackFreshLaunchOnMissingExecution(
-	ctx context.Context,
-	taskID, sessionID, prompt string,
-	promptAlreadyComposed bool,
-	retryPrompt string,
-	planMode bool,
-	promptReferenceContext string,
-	initialCreatePromptPassthrough bool,
-	takenMsg *messagequeue.QueuedMessage,
-	attachments []v1.MessageAttachment,
-	references []v1.EntityReference,
-	promptReferencesPrepared bool,
-) error {
-	return s.fallbackFreshLaunchOnMissingExecutionWithLifecycleOwnership(
-		ctx, taskID, sessionID, prompt, promptAlreadyComposed, retryPrompt, planMode,
-		promptReferenceContext, initialCreatePromptPassthrough, takenMsg, attachments,
-		references, promptReferencesPrepared, false,
-	)
-}
-
-func (s *Service) fallbackFreshLaunchOnMissingExecutionWithLifecycleOwnership(
-	ctx context.Context,
-	taskID, sessionID, prompt string,
-	promptAlreadyComposed bool,
-	retryPrompt string,
-	planMode bool,
-	promptReferenceContext string,
-	initialCreatePromptPassthrough bool,
-	takenMsg *messagequeue.QueuedMessage,
-	attachments []v1.MessageAttachment,
-	references []v1.EntityReference,
-	promptReferencesPrepared bool,
-	lifecycleLockHeld bool,
-) error {
-	requeue := func() {
-		if restoreAutoStartStepPromptHandoff(ctx) {
-			return
-		}
-		if takenMsg != nil {
-			s.requeueMessage(ctx, takenMsg, takenMsg.QueuedBy)
-		}
-	}
-
-	fresh, err := s.resetSessionForFreshFallbackWithAdmission(ctx, taskID, sessionID)
-	if err != nil {
-		requeue()
-		return err
-	}
-
-	var launchErr error
-	launchCtx := withWorkflowRequiredSessionState(ctx, models.TaskSessionStateCreated)
-	if promptAlreadyComposed {
-		_, launchErr = s.startCreatedSessionWithComposedPromptAndLifecycleOwnership(
-			launchCtx, taskID, sessionID, fresh.AgentProfileID,
-			prompt, retryPrompt, promptReferenceContext,
-			true, planMode, true, initialCreatePromptPassthrough, attachments, references,
-			promptReferencesPrepared, lifecycleLockHeld,
-		)
-	} else {
-		_, launchErr = s.startCreatedSessionWithLifecycleOwnership(
-			launchCtx, taskID, sessionID, fresh.AgentProfileID,
-			prompt, true, planMode, true, attachments, references, promptReferenceContext, lifecycleLockHeld,
-		)
-	}
-	if launchErr != nil {
-		s.logger.Error("auto-start fallback: fresh launch failed",
-			zap.String("session_id", sessionID), zap.Error(launchErr))
-		requeue()
-		return launchErr
-	}
-	return nil
-}
-
-func (s *Service) startCreatedSessionWithLifecycleOwnership(
-	ctx context.Context,
-	taskID, sessionID, agentProfileID, prompt string,
-	skipMessageRecord, planMode, autoStart bool,
-	attachments []v1.MessageAttachment,
-	references []v1.EntityReference,
-	promptReferenceContext string,
-	lifecycleLockHeld bool,
-) (*executor.TaskExecution, error) {
-	return s.startCreatedSession(
-		ctx, taskID, sessionID, agentProfileID, prompt,
-		skipMessageRecord, planMode, autoStart, attachments, references, promptReferenceContext,
-		startCreatedSessionOptions{lifecycleLockHeld: lifecycleLockHeld},
-	)
-}
-
-func (s *Service) resetSessionForFreshFallback(
-	ctx context.Context,
-	sessionID string,
-) (*models.TaskSession, error) {
-	s.taskRuntimeStateMu.Lock()
-	defer s.taskRuntimeStateMu.Unlock()
-
-	fresh, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		s.logger.Error("auto-start fallback: failed to load session",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return nil, err
-	}
-	if fresh == nil {
-		return nil, fmt.Errorf("auto-start fallback: session %q is nil", sessionID)
-	}
-	if isTerminalSessionState(fresh.State) {
-		return nil, &executor.SessionStateSupersededError{
-			SessionID: fresh.ID,
-			State:     fresh.State,
-		}
-	}
-
-	reset := *fresh
-	reset.State = models.TaskSessionStateCreated
-	reset.UpdatedAt = time.Now().UTC()
-	if err := s.persistFullTaskSessionIfCurrent(ctx, &reset, fresh.State); err != nil {
-		s.logger.Error("auto-start fallback: failed to reset session for fresh launch",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return nil, err
-	}
-
-	// Drop the executors_running row only after the guarded state reset wins.
-	// The next StartCreatedSession takes the full LaunchAgent path and creates a
-	// fresh row via lifecycle.persistExecutorRunning.
-	if delErr := s.repo.DeleteExecutorRunningBySessionID(ctx, sessionID); delErr != nil &&
-		!errors.Is(delErr, models.ErrExecutorRunningNotFound) {
-		s.logger.Warn("auto-start fallback: failed to clear executors_running for fresh launch",
-			zap.String("session_id", sessionID), zap.Error(delErr))
-	}
-	return &reset, nil
-}
-
-// takeAndMergeHandoffMessage drains an Auto-run-enabled hand-off message for
-// the session (set by handleMoveTask via move_task_kandev or by
-// drainQueuedMessageForPromptableSession) and merges its content + attachments
-// into the auto-start prompt. Paused queues keep the hand-off parked. Returns
-// the original queued message (so terminal failure paths can re-queue it via
-// requeueMessage), merged prompt, converted attachments, and structurally
-// normalized references.
-func (s *Service) takeAndMergeHandoffMessage(ctx context.Context, sessionID, basePrompt string) (*messagequeue.QueuedMessage, string, []v1.MessageAttachment, []v1.EntityReference, string) {
-	if s.messageQueue == nil {
-		return nil, basePrompt, nil, nil, ""
-	}
-	msg, ok := s.messageQueue.TakeQueuedIfAutoRun(ctx, sessionID)
-	queuedHandoff := ""
-	if msg != nil {
-		queuedHandoff = stepHandoffFromQueuedMetadata(msg.Metadata)
-	}
-	if !ok || msg == nil {
-		return nil, basePrompt, nil, nil, ""
-	}
-	if msg.Content == "" && len(msg.Attachments) == 0 && queuedHandoff == "" {
-		s.logger.Warn("discarding empty hand-off queue entry",
-			zap.String("session_id", sessionID),
-			zap.String("queue_id", msg.ID))
-		return nil, basePrompt, nil, nil, ""
-	}
-	prompt := basePrompt
-	if msg.Content != "" {
-		prompt = basePrompt + "\n\n" + msg.Content
-	}
-	var attachments []v1.MessageAttachment
-	if len(msg.Attachments) > 0 {
-		attachments = make([]v1.MessageAttachment, 0, len(msg.Attachments))
-		for _, a := range msg.Attachments {
-			attachments = append(attachments, v1.MessageAttachment{
-				Type:      a.Type,
-				CommentID: a.CommentID, AttachmentID: a.AttachmentID,
-				Data:         a.Data,
-				MimeType:     a.MimeType,
-				Name:         a.Name,
-				SizeBytes:    a.SizeBytes,
-				DeliveryMode: a.DeliveryMode,
-			})
-		}
-	}
-	s.publishQueueStatusEvent(ctx, sessionID)
-	references := entityrefs.NormalizePersisted(msg.Metadata[messagequeue.MetadataEntityReferences])
-	return msg, prompt, attachments, references, queuedHandoff
-}
-
-// recordAutoStartMessage creates a user message for a workflow auto-start prompt
-// so it appears in the chat history. The prompt content includes system-injected
-// tags which are stripped when displayed to users via ToAPI().
-// Returns true when the chat row was successfully inserted, false otherwise
-// (messageCreator nil, no prompt or attachment, or DB write failure). Callers
-// that queue the prompt after this call must pass the return value to
-// queueAutoStartPrompt as userMessageRecorded, so the drain side only skips
-// CreateUserMessage when the write actually succeeded.
-func (s *Service) recordAutoStartMessage(
-	ctx context.Context,
-	taskID, sessionID, prompt string,
-	planMode bool,
-	origin workflowMessageOrigin,
-	references []v1.EntityReference,
-	attachments []v1.MessageAttachment,
-) bool {
-	if s.messageCreator == nil || (prompt == "" && len(attachments) == 0) {
-		return false
-	}
-	turnID := s.getActiveTurnID(sessionID)
-	if turnID == "" {
-		s.startTurnForSession(ctx, sessionID)
-		turnID = s.getActiveTurnID(sessionID)
-	}
-	// auto_start tags this seed prompt as automation-originated so the
-	// github cleanup filter (HasUserAuthoredMessage) skips it â€” without
-	// this tag, a workflow auto-start fired on a PR-watch task makes the
-	// task look user-authored and the cleanup loop preserves it on merge,
-	// re-creating the exact pileup the cleanup_policy work fixes.
-	// workflow_auto_start is the original tag this function set; preserved
-	// for any consumer reading it directly.
-	metaMap := workflowMessageMetadata(planMode, origin, references)
-	if len(attachments) > 0 {
-		metaMap["attachments"] = attachments
-	}
-	if err := s.messageCreator.CreateUserMessage(ctx, taskID, prompt, sessionID, turnID, metaMap); err != nil {
-		s.logger.Error("failed to create auto-start user message",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.Error(err))
-		return false
-	}
-	return true
-}
-
-// queueAutoStartPromptIfRunning queues the workflow auto-start prompt only
-// when the session is currently RUNNING/STARTING, returning queued=true on
-// success. Callers must ensure session.State is fresh â€” a stale RUNNING flag
-// (no in-flight turn) would queue a prompt that nothing drains. processOnEnter
-// runs flipStaleRunningToWaiting before reaching this path; applyEngineTransition
-// flips the same way inline. New call sites must do the same.
-func (s *Service) queueAutoStartPromptIfRunning(
-	ctx context.Context,
-	taskID string, session *models.TaskSession, prompt string,
-	planMode bool,
-	attachments []v1.MessageAttachment,
-	origin workflowMessageOrigin,
-	userMessageRecorded bool,
-	references []v1.EntityReference,
-	handoffText string,
-) (bool, error) {
-	if session.State != models.TaskSessionStateRunning && session.State != models.TaskSessionStateStarting {
-		return false, nil
-	}
-	if err := s.queueAutoStartPrompt(ctx, taskID, session.ID, prompt, planMode, attachments, origin, userMessageRecorded, references, handoffText); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func toQueuedAttachments(attachments []v1.MessageAttachment) []messagequeue.MessageAttachment {
-	if len(attachments) == 0 {
-		return nil
-	}
-	queued := make([]messagequeue.MessageAttachment, 0, len(attachments))
-	for _, attachment := range attachments {
-		queued = append(queued, messagequeue.MessageAttachment{
-			Type:      attachment.Type,
-			CommentID: attachment.CommentID, AttachmentID: attachment.AttachmentID,
-			Data:         attachment.Data,
-			MimeType:     attachment.MimeType,
-			Name:         attachment.Name,
-			SizeBytes:    attachment.SizeBytes,
-			DeliveryMode: attachment.DeliveryMode,
-		})
-	}
-	return queued
-}
-
-// queueAutoStartPrompt persists a workflow auto-start prompt for later drain.
-// userMessageRecorded must be the return value of recordAutoStartMessage: true
-// only when CreateUserMessage actually succeeded. The flag is stamped onto the
-// queue metadata so executeQueuedMessage skips its own CreateUserMessage and
-// avoids the duplicate-user-message bug observed when PromptTask failed
-// transiently and the queue drained on boot_ready. Passing false (failed write
-// or pre-record queue path) lets the drain side record the message instead.
-// Callers that queue BEFORE recordAutoStartMessage runs (e.g.
-// queueAutoStartPromptIfRunning's early-busy path) must pass false. Prompt
-// content stays raw here; references remain metadata until drain-time context
-// is built, preventing duplicate system blocks across retries. handoffText, if
-// non-empty, is a completion handoff already claimed for this step entry; it
-// rides the same way, so a dispatch deferred through this queue still appends
-// it last, after entity-reference expansion, at actual dispatch time.
-func (s *Service) queueAutoStartPrompt(
-	ctx context.Context,
-	taskID, sessionID, prompt string,
-	planMode bool,
-	attachments []v1.MessageAttachment,
-	origin workflowMessageOrigin,
-	userMessageRecorded bool,
-	references []v1.EntityReference,
-	handoffText string,
-) error {
-	queued, err := s.persistAutoStartPrompt(
-		ctx, taskID, sessionID, prompt, planMode, attachments, origin,
-		userMessageRecorded, references, handoffText,
-	)
-	if err != nil {
-		return err
-	}
-	s.scheduleAutoResumeForWorkflowQueue(ctx, sessionID, queued.ID)
-	return nil
-}
-
-// persistAutoStartPrompt writes a workflow auto-start prompt without starting
-// a resume. Failure callbacks use this boundary so the original launch error
-// remains the recovery signal and cleanup can finish before queue draining.
-func (s *Service) persistAutoStartPrompt(
-	ctx context.Context,
-	taskID, sessionID, prompt string,
-	planMode bool,
-	attachments []v1.MessageAttachment,
-	origin workflowMessageOrigin,
-	userMessageRecorded bool,
-	references []v1.EntityReference,
-	handoffText string,
-) (*messagequeue.QueuedMessage, error) {
-	snapshot := s.workflowStartPromptInputSnapshot(
-		ctx, sessionID, prompt, planMode, attachments, references, handoffText,
-	)
-	var identity *messagequeue.QueueSessionIdentity
-	if admission := workflowAutoStartAdmissionFromContext(ctx, taskID, sessionID); admission != nil {
-		identity = &admission.identity
-	}
-	return s.persistAutoStartPromptWithAdmission(
-		ctx, taskID, sessionID, prompt, planMode, attachments, origin,
-		userMessageRecorded, references, handoffText,
-		snapshot.dispatchInputPresentPtr(), snapshot.configModePtr(), identity, nil,
-	)
-}
-
-func (s *Service) persistAutoStartPromptAtWorkflowEntry(
-	ctx context.Context,
-	taskID, sessionID, prompt string,
-	planMode bool,
-	attachments []v1.MessageAttachment,
-	origin workflowMessageOrigin,
-	userMessageRecorded bool,
-	references []v1.EntityReference,
-	handoffText string,
-	dispatchInputPresent bool,
-	configMode bool,
-	identity messagequeue.QueueSessionIdentity,
-	entry messagequeue.WorkflowEntryIdentity,
-) (*messagequeue.QueuedMessage, error) {
-	inputPresent := dispatchInputPresent
-	launchConfigMode := configMode
-	return s.persistAutoStartPromptWithAdmission(
-		ctx, taskID, sessionID, prompt, planMode, attachments, origin,
-		userMessageRecorded, references, handoffText,
-		&inputPresent, &launchConfigMode, &identity, &entry,
-	)
-}
-
-func (s *Service) persistAutoStartPromptWithAdmission(
-	ctx context.Context,
-	taskID, sessionID, prompt string,
-	planMode bool,
-	attachments []v1.MessageAttachment,
-	origin workflowMessageOrigin,
-	userMessageRecorded bool,
-	references []v1.EntityReference,
-	handoffText string,
-	dispatchInputPresent *bool,
-	configMode *bool,
-	identity *messagequeue.QueueSessionIdentity,
-	entry *messagequeue.WorkflowEntryIdentity,
-) (*messagequeue.QueuedMessage, error) {
-	if s.messageQueue == nil {
-		return nil, fmt.Errorf("message queue is not configured")
-	}
-	meta := workflowMessageMetadata(planMode, origin, references)
-	if err := retainBuiltinIntent(ctx, taskID, sessionID, meta); err != nil {
-		return nil, err
-	}
-	if initialCreatePromptPassthroughQueueFromContext(ctx) {
-		meta[metaKeyInitialCreatePromptPassthrough] = true
-	}
-	if userMessageRecorded {
-		meta[metaKeyUserMessageRecorded] = true
-	}
-	if handoffText != "" {
-		meta[messagequeue.MetadataStepHandoff] = handoffText
-	}
-	if dispatchInputPresent != nil {
-		meta[metaKeyWorkflowDispatchInputPresent] = *dispatchInputPresent
-	}
-	if configMode != nil {
-		meta[metaKeyWorkflowConfigMode] = *configMode
-	}
-	if entry != nil {
-		meta[metaKeyWorkflowStartPromptEntry] = workflowStartPromptEntryMetadataValue(*entry)
-	}
-	var queued *messagequeue.QueuedMessage
-	var err error
-	if identity != nil && entry != nil {
-		queued, err = s.messageQueue.QueueMessageWithMetadataForSessionAtWorkflowEntry(
-			ctx, *identity, *entry, prompt, "", messagequeue.QueuedByWorkflow,
-			planMode, toQueuedAttachments(attachments), meta,
-		)
-	} else if identity != nil {
-		queued, err = s.messageQueue.QueueMessageWithMetadataForSession(ctx, *identity, prompt, "", messagequeue.QueuedByWorkflow, planMode, toQueuedAttachments(attachments), meta)
-	} else {
-		queued, err = s.messageQueue.QueueMessageWithMetadata(
-			ctx, sessionID, taskID, prompt, "", messagequeue.QueuedByWorkflow,
-			planMode, toQueuedAttachments(attachments), meta,
-		)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to queue workflow auto-start prompt: %w", err)
-	}
-	s.publishQueueStatusEvent(ctx, sessionID)
-	return queued, nil
-}
-
-// scheduleAutoResumeForWorkflowQueue kicks off a background resume when a
-// workflow auto-start prompt was just queued but no live agent process exists
-// to drain it. No-op when the agent is already running â€” handleAgentReady
-// will drain on the next turn end. Uses the same tryEnsureExecution path as
-// EnsureSession (office panels), which drives ResumeSession â†’ agent.boot_ready
-// â†’ handleAgentBootReady â†’ drainQueuedMessageAfterTransition.
-//
-// Covers the case where the execution is dead at queue time (e.g. agent
-// crashed just before the on_enter transition). If the agent is alive when
-// the queue is written but dies later, the queue is drained by the next
-// handleAgentBootReady (manual or automatic resume).
-func (s *Service) scheduleAutoResumeForWorkflowQueue(ctx context.Context, sessionID, queuedMessageID string) {
-	if s.executor == nil {
-		return
-	}
-	if exec, ok := s.executor.GetExecutionBySession(sessionID); ok && exec != nil {
-		return
-	}
-	go s.tryEnsureExecution(context.WithoutCancel(ctx), sessionID, seam3CallShapeQueueDrain, launchOriginAutomatic, queuedMessageID)
-}
-
-// flipStaleRunningToWaiting flips the session to WAITING_FOR_INPUT when its
-// state claims RUNNING/STARTING but the orchestrator's authoritative
-// activeTurns map shows no in-flight turn. This catches the manual-move race
-// where processOnEnter runs from the task.moved goroutine with a session
-// pointer loaded *before* the previous turn's agent.ready fired (or after that
-// agent.ready already completed but the DB hadn't propagated yet). Without
-// this flip, queueAutoStartPromptIfRunning would queue the auto-start prompt
-// against a session no longer mid-turn, and no future agent.ready would fire
-// to drain it.
-//
-// Skip when:
-//   - session.State is not RUNNING/STARTING (CREATED routes through
-//     StartCreatedSession; terminal states are immutable);
-//   - the session is passthrough (PTY-driven, manages its own RUNNING/idle
-//     transitions via MarkPassthroughRunning);
-//   - a context reset is in progress (resetAgentContext owns the state
-//     machine until it completes and runs markIdleAfterReset);
-//   - activeTurns has an entry for the session (a turn is genuinely in flight,
-//     queueing is correct and agent.ready will drain).
-//
-// applyEngineTransition (engine-driven on_turn_complete path) already does
-// this flip inline at the call site; that path stays untouched â€” the check
-// here is idempotent, so even if both fired, the second is a no-op.
-//
-// Returns true when the flip happened (mostly useful for tests and logs).
-func (s *Service) flipStaleRunningToWaiting(ctx context.Context, taskID string, session *models.TaskSession, isPassthrough bool) bool {
-	if session.State != models.TaskSessionStateRunning &&
-		session.State != models.TaskSessionStateStarting {
-		return false
-	}
-	if isPassthrough {
-		return false
-	}
-	// Guards against a concurrent goroutine running resetAgentContext for the
-	// same session â€” not the sequential reset_agent_context OnEnter action that
-	// may run later in processOnEnter after this function returns. If both
-	// reset_agent_context and auto_start_agent appear in OnEnter, the flip here
-	// is still correct: resetAgentContext runs after this returns, then
-	// markIdleAfterReset sees WAITING_FOR_INPUT and no-ops (idempotent).
-	if s.isSessionResetInProgress(session.ID) {
-		return false
-	}
-	if _, hasActiveTurn := s.activeTurns.Load(session.ID); hasActiveTurn {
-		return false
-	}
-	priorState := session.State
-	s.updateTaskSessionState(ctx, taskID, session.ID, models.TaskSessionStateWaitingForInput, "", false, session)
-	session.State = models.TaskSessionStateWaitingForInput
-	s.logger.Info("flipped stale RUNNING session to WAITING_FOR_INPUT (no active turn registered)",
-		zap.String("task_id", taskID),
-		zap.String("session_id", session.ID),
-		zap.String("prior_state", string(priorState)))
-	return true
-}
-
-// markIdleAfterReset flips a freshly-reset session to WAITING_FOR_INPUT so a
-// following auto_start_agent sends the prompt directly instead of queueing
-// against a stale RUNNING state. processOnEnter runs from handleAgentReady,
-// which loads the session before the turn finishes â€” the in-memory pointer
-// still reads RUNNING even though the agent is now idle. Without this flip,
-// queueAutoStartPromptIfRunning queues the message and PromptTask later
-// rejects the drained queued send because the DB row also still reads RUNNING.
-//
-// Skip the flip when:
-//   - state was not RUNNING/STARTING (e.g. CREATED, where resetAgentContext
-//     early-returns true without restarting and autoStartStepPrompt routes
-//     the prompt through StartCreatedSession);
-//   - the session is passthrough AND auto_start_agent will write to PTY stdin
-//     next (the agent is actively processing, not idle).
-//
-// Uses updateTaskSessionState directly rather than setSessionWaitingForInput
-// because the helper would also flip the task to TaskStateReview, which would
-// be wrong here â€” auto_start_agent runs next and should leave the task as
-// IN_PROGRESS.
-func (s *Service) markIdleAfterReset(
-	ctx context.Context,
-	taskID, sessionID string,
-	session *models.TaskSession,
-	step *wfmodels.WorkflowStep,
-	isPassthrough bool,
-) {
-	if session.State != models.TaskSessionStateRunning &&
-		session.State != models.TaskSessionStateStarting {
-		return
-	}
-	if isPassthrough && step.HasOnEnterAction(wfmodels.OnEnterAutoStartAgent) {
-		return
-	}
-	s.updateTaskSessionState(ctx, taskID, sessionID, models.TaskSessionStateWaitingForInput, "", false, session)
-	session.State = models.TaskSessionStateWaitingForInput
-}
-
-// resetAgentContext restarts the agent subprocess with a fresh ACP session, clearing
-// the agent's conversation context. The workspace environment is preserved.
-func (s *Service) resetAgentContext(ctx context.Context, taskID string, session *models.TaskSession, stepName string) bool {
-	_, err := s.resetAgentContextWithError(ctx, taskID, session, stepName)
-	return err == nil
-}
-
-type workflowResetFailureHandler func(executionID string, err error)
-
-// resetAgentContextWithError performs a workflow context reset and retains the
-// execution identity for callers that need to report a failed reset. The
-// boolean wrapper above keeps manual and callback callers focused on the
-// existing success contract.
-//
-//nolint:funlen // Reset settlement must keep provider, persistence, and guard stages together.
-func (s *Service) resetAgentContextWithError(
-	ctx context.Context, taskID string, session *models.TaskSession, stepName string,
-	failureHandlers ...workflowResetFailureHandler,
-) (string, error) {
-	sessionID := session.ID
-	settleFailure := func(executionID string, err error) (string, error) {
-		if len(failureHandlers) > 0 && failureHandlers[0] != nil {
-			failureHandlers[0](executionID, err)
-		}
-		return executionID, err
-	}
-
-	// A CREATED session has never been prompted, so there is no agent
-	// conversation to clear. Its execution may still be workspace-only
-	// (prepared, never started), in which case a "restart" here would *start*
-	// the subprocess â€” and auto_start_agent, which reads State==CREATED as
-	// "the agent was never started", would then start it a second time. The
-	// second start is rejected by agentctl's running-process guard, failing
-	// the task and dropping the step prompt. Leave the start to
-	// autoStartStepPrompt: the process it launches begins on a fresh ACP
-	// session regardless, so nothing is lost by skipping.
-	if session.State == models.TaskSessionStateCreated {
-		s.logger.Debug("session has no agent context to reset, skipping",
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName))
-		return "", nil
-	}
-
-	releaseLifecycleLock := s.acquireSessionLifecycleLock(sessionID)
-	defer releaseLifecycleLock()
-	resetGuard := s.lockCancelInFlightGuard(sessionID)
-	keepResetBlocked := s.isSessionResetInProgress(sessionID)
-	s.setSessionResetInProgress(sessionID, true)
-	defer func() {
-		// Publish the end of reset while the same guard is still held. A prompt
-		// that acquires the guard after this point observes a settled marker. A
-		// refused identity commit keeps the marker set until a later reset repairs it.
-		if !keepResetBlocked {
-			s.setSessionResetInProgress(sessionID, false)
-		}
-		resetGuard.release()
-	}()
-
-	if err := s.quiesceActiveResetTurn(ctx, taskID, sessionID, stepName, resetGuard); err != nil {
-		s.logger.Error("failed to quiesce active turn before context reset",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName),
-			zap.Error(err))
-		return settleFailure(session.AgentExecutionID, fmt.Errorf("quiesce active turn: %w", err))
-	}
-
-	executionID, err := s.agentManager.GetExecutionIDForSession(ctx, sessionID)
-	if err != nil || executionID == "" {
-		// No in-memory execution exists yet â€” most commonly a lazily-resumed
-		// session whose process has not been relaunched since the last run.
-		// The resume path (applyRunningRecordToResumeRequest) reads the ACP
-		// resume token straight from the executors_running row, bypassing any
-		// in-memory execution lookup entirely, so leaving that token in place
-		// here would let the next lazy launch reconnect to the pre-reset
-		// conversation and silently skip the reset. Clear the same persisted
-		// state the live-execution path clears below so the reset survives
-		// until the agent's first turn regardless of when the process starts.
-		s.logger.Debug("no live agent execution for context reset, clearing persisted resume state",
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName))
-		if err := s.clearResumeToken(ctx, sessionID); err != nil {
-			s.logger.Error("failed to clear lazy resume token before context reset",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.String("step_name", stepName),
-				zap.Error(err))
-			return settleFailure("", fmt.Errorf("clear lazy resume token: %w", err))
-		}
-		s.clearPersistedResetState(ctx, sessionID, session)
-		return "", nil
-	}
-
-	if reconciled, pendingErr := s.reconcilePendingResetReconciliation(
-		ctx, taskID, session, executionID,
-	); pendingErr != nil {
-		s.logger.Error("failed to reconcile pending context reset",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName),
-			zap.Error(pendingErr))
-		return settleFailure(executionID, pendingErr)
-	} else if reconciled {
-		keepResetBlocked = false
-		s.clearPersistedResetState(ctx, sessionID, session)
-		return executionID, nil
-	}
-
-	s.logger.Info("resetting agent context for workflow step",
-		zap.String("task_id", taskID),
-		zap.String("session_id", sessionID),
-		zap.String("step_name", stepName),
-		zap.String("agent_execution_id", executionID))
-
-	previousACPSessionID := s.currentACPSessionID(sessionID)
-	// Pin both durable identities while the reset guard still fences event
-	// writes. A resumed session can have a live and stored token that differs
-	// from the committed generation; the provider call must not erase either.
-	resetIdentity, identityErr := s.captureResetNativeIdentity(
-		ctx, taskID, session, executionID, previousACPSessionID,
-	)
-	if identityErr != nil {
-		s.logger.Error("refusing context reset with unverified native identity",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName),
-			zap.Error(identityErr))
-		return settleFailure(executionID, fmt.Errorf("verify native identity before context reset: %w", identityErr))
-	}
-	// The lifecycle manager synchronously republishes setup events that arrived
-	// during session replacement. Those publications enter the orchestrator's
-	// stream handler, which acquires this same guard. Keep reset admission fenced
-	// by the reset marker and lifecycle lock, but yield the stream guard while the
-	// provider operation and its event replay run; reacquire it before any result
-	// reconciliation or failure settlement.
-	resetGuard.unlock()
-	resetErr := s.agentManager.ResetAgentContext(ctx, executionID)
-	resetGuard.relock()
-	if resetErr != nil {
-		s.logger.Error("failed to reset agent context",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName),
-			zap.Error(resetErr))
-		reconciled, reconcileErr := s.reconcileFailedContextReset(
-			ctx, taskID, session, executionID, previousACPSessionID, resetIdentity,
-		)
-		if reconcileErr != nil {
-			s.logger.Error("failed to reconcile partial context reset",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.String("agent_execution_id", executionID),
-				zap.Error(reconcileErr))
-			if liveACPSessionID := s.currentACPSessionID(sessionID); liveACPSessionID != "" && liveACPSessionID != previousACPSessionID {
-				keepResetBlocked = true
-			}
-			resetErr = errors.Join(resetErr, fmt.Errorf("reconcile partial context reset: %w", reconcileErr))
-		} else if reconciled {
-			keepResetBlocked = false
-		}
-		return settleFailure(executionID, fmt.Errorf("provider context reset: %w", resetErr))
-	}
-
-	if err := s.replaceResetResumeToken(ctx, taskID, session, executionID, resetIdentity); err != nil {
-		s.logger.Error("failed to replace resume token after context reset",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName),
-			zap.Error(err))
-		if liveACPSessionID := s.currentACPSessionID(sessionID); liveACPSessionID != "" && liveACPSessionID != previousACPSessionID {
-			keepResetBlocked = true
-		}
-		return settleFailure(executionID, err)
-	}
-	keepResetBlocked = false
-
-	// Clear the remaining persisted state (ACP session metadata, context window)
-	// after the provider reset succeeds. The token is handled explicitly above.
-	s.clearPersistedResetState(ctx, sessionID, session)
-	return executionID, nil
-}
-
-// persistWorkflowResetFailure settles the visible failure while the caller's
-// session lifecycle lock and cancel guard still own reset admission. A queued
-// successor or deletion therefore cannot observe the reset error midway
-// through its metadata/state publication and overwrite the successor turn.
-func (s *Service) persistWorkflowResetFailure(
-	ctx context.Context,
-	taskID, sessionID, stepID, stepName, executionID string,
-	resetErr error,
-) {
-	failureCtx, cancelFailure := context.WithTimeout(
-		context.WithoutCancel(ctx), workflowResetFailureCleanupTimeout,
-	)
-	defer cancelFailure()
-	if executionID == "" {
-		if session, err := s.repo.GetTaskSession(failureCtx, sessionID); err == nil && session != nil {
-			executionID = session.AgentExecutionID
-		}
-	}
-	failureData := watcher.AgentEventData{
-		TaskID:           taskID,
-		SessionID:        sessionID,
-		AgentExecutionID: executionID,
-		ErrorMessage:     workflowResetFailureMessage,
-		FailureCode:      workflowResetFailureCode,
-		FailureDetails:   fmt.Sprintf("workflow step %q: %s", stepName, resetErr),
-	}
-	if persistErr := s.persistLastAgentError(failureCtx, failureData); persistErr != nil {
-		s.logger.Error("failed to persist workflow context reset failure",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName),
-			zap.Error(persistErr))
-	}
-	cancelFailure()
-	settlementCtx, cancelSettlement := context.WithTimeout(
-		context.WithoutCancel(ctx), workflowResetFailureCleanupTimeout,
-	)
-	defer cancelSettlement()
-	// Do not pass the pre-reset session snapshot to either operation. The
-	// metadata write above must be visible in the waiting-state projection.
-	s.setSessionWaitingForInput(settlementCtx, taskID, sessionID)
-	s.publishSessionWaitingEvent(settlementCtx, taskID, sessionID, stepID)
-}
-
-// quiesceActiveResetTurn stops an in-flight turn through the internal silent
-// cancellation coordinator before the provider conversation is replaced. It
-// deliberately does not call Service.CancelAgent: that path evaluates the
-// user's configured cancellation completion and creates a visible message.
-func (s *Service) quiesceActiveResetTurn(
-	ctx context.Context,
-	taskID, sessionID, stepName string,
-	resetGuard *lockedCancelInFlightGuard,
-) error {
-	turnID, err := s.activeResetTurnID(ctx, sessionID)
-	if err != nil {
-		return fmt.Errorf("inspect active turn for context reset: %w", err)
-	}
-	if turnID == "" {
-		if s.currentCancellation(sessionID) != nil {
-			return errContextResetCancellationConflict
-		}
-		return nil
-	}
-	if s.turnService == nil {
-		// The in-memory cache is the only available identity when no durable
-		// turn service is wired. The lifecycle capture then applies its own
-		// best-effort cancellation behavior without an expected durable ID.
-		turnID = ""
-	}
-	operation, _, err := s.cancelAgentSilentWithGuardActionKindExclusiveConflict(
-		ctx, taskID, sessionID, resetGuard.unlock, resetGuard.relockWithContext,
-		nil, cancellationKindInternal, turnID, errContextResetCancellationConflict,
-	)
-	if err != nil {
-		return fmt.Errorf("cancel active turn for context reset at %s: %w", stepName, err)
-	}
-	providerErr, outcomeReady := s.cancellationProviderOutcomeSnapshot(operation)
-	if !outcomeReady {
-		return fmt.Errorf("cancel active turn for context reset at %s: provider outcome unavailable", stepName)
-	}
-	if errors.Is(providerErr, agentruntime.ErrCancelEscalated) {
-		return fmt.Errorf("cancel active turn for context reset at %s: provider cancellation escalated: %w", stepName, providerErr)
-	}
-	return nil
-}
-
-// hasActiveResetTurn combines the in-memory admission records with the
-// durable turn service. Either record is enough to fail closed before a
-// provider context replacement; missing an active turn could let the old
-// provider stream race the new conversation.
-func (s *Service) hasActiveResetTurn(ctx context.Context, sessionID string) (bool, error) {
-	turnID, err := s.activeResetTurnID(ctx, sessionID)
-	return turnID != "", err
-}
-
-func (s *Service) activeResetTurnID(ctx context.Context, sessionID string) (string, error) {
-	if s.turnService != nil {
-		turnID, err := s.peekActiveTurnID(ctx, sessionID)
-		if err != nil {
-			return "", err
-		}
-		if turnID != "" {
-			return turnID, nil
-		}
-	}
-	if value, ok := s.activeTurns.Load(sessionID); ok {
-		turnID, _ := value.(string)
-		return turnID, nil
-	}
-	return s.reservedPromptTurnID(sessionID), nil
-}
-
-// reconcileFailedContextReset handles a reset that moved the live ACP session
-// before a later reset step failed. The old cursor and context metadata belong
-// to the previous ACP session and must not survive that partial transition.
-func (s *Service) reconcileFailedContextReset(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	executionID string,
-	previousACPSessionID string,
-	identity *resetNativeIdentity,
-) (bool, error) {
-	liveACPSessionID := s.currentACPSessionID(session.ID)
-	if liveACPSessionID == "" || liveACPSessionID == previousACPSessionID {
-		return false, nil
-	}
-
-	running, err := s.repo.GetExecutorRunningBySessionID(ctx, session.ID)
-	if err != nil {
-		return false, fmt.Errorf("inspect execution after partial context reset: %w", err)
-	}
-	if running == nil || running.AgentExecutionID != executionID {
-		return false, fmt.Errorf("execution changed during partial context reset")
-	}
-
-	if err := s.commitResetNativeIdentity(
-		ctx, taskID, session, executionID, liveACPSessionID, identity,
-	); err != nil {
-		return false, fmt.Errorf("rebind resume identity after partial context reset: %w", err)
-	}
-	s.clearPersistedResetState(ctx, session.ID, session)
-	return true, nil
-}
-
-// clearPersistedResetState clears the durable, DB-backed session state that a
-// later lazy resume would otherwise pick back up: the stored ACP session ID
-// in session metadata and the persisted context window. The resume token is
-// cleared explicitly by resetAgentContext so a reset failure can retain it.
-func (s *Service) clearPersistedResetState(ctx context.Context, sessionID string, session *models.TaskSession) {
-	// Clear the stored ACP session ID using json_set to avoid clobbering other keys.
-	if updateErr := s.repo.SetSessionMetadataKey(ctx, sessionID, "acp_session_id", ""); updateErr != nil {
-		s.logger.Warn("failed to clear ACP session ID from session metadata",
-			zap.String("session_id", sessionID),
-			zap.Error(updateErr))
-	}
-	if updateErr := s.clearContextWindowForReset(ctx, sessionID); updateErr != nil {
-		s.logger.Warn("failed to clear context window from session metadata",
-			zap.String("session_id", sessionID),
-			zap.Error(updateErr))
-	}
-	// Keep the in-memory event snapshot aligned with the new provider
-	// conversation even when persistence fails; the initiating client clears
-	// its cache after the provider reset succeeds and must not receive stale data
-	// back through the final processOnEnter state event.
-	clearInMemoryContextWindow(session)
-}
-
-// resolveSessionMCPSupport checks if the agent for a session supports MCP.
-// Returns true by default when the profile cannot be resolved (e.g. no profile ID set)
-// so that plan mode is not blocked unnecessarily.
-func (s *Service) resolveSessionMCPSupport(ctx context.Context, session *models.TaskSession) bool {
-	if session.AgentProfileID == "" {
-		return true
-	}
-	profileInfo, err := s.agentManager.ResolveAgentProfile(ctx, session.AgentProfileID)
-	if err != nil {
-		s.logger.Warn("failed to resolve agent profile for MCP check",
-			zap.String("session_id", session.ID),
-			zap.String("profile_id", session.AgentProfileID),
-			zap.Error(err))
-		return true
-	}
-	return profileInfo.SupportsMCP
-}
-
-// processOnExit processes the on_exit events for a step when leaving it.
-// This is called before transitioning to the next step. Only side-effect actions
-// are supported (no transitions â€” those are decided by on_turn_complete).
-func (s *Service) processOnExit(ctx context.Context, taskID string, session *models.TaskSession, step *wfmodels.WorkflowStep) {
-	if len(step.Events.OnExit) == 0 {
-		return
-	}
-
-	// Skip plan mode management for passthrough sessions â€” the CLI manages its own state.
-	isPassthrough := s.agentManager.IsPassthroughSession(ctx, session.ID)
-
-	for _, action := range step.Events.OnExit {
-		if action.Type == wfmodels.OnExitDisablePlanMode && !isPassthrough {
-			s.clearSessionPlanMode(ctx, session)
-			s.logger.Debug("on_exit: disabled plan mode",
-				zap.String("task_id", taskID),
-				zap.String("session_id", session.ID),
-				zap.String("step_name", step.Name))
-		}
-	}
-}
-
-// clearSessionPlanMode clears plan mode from session metadata.
-func (s *Service) clearSessionPlanMode(ctx context.Context, session *models.TaskSession) {
-	s.setSessionPlanMode(ctx, session, false)
-}
-
-// SetSessionPlanModeByID looks up the session and writes plan_mode in its metadata.
-// Skips passthrough sessions, which manage plan mode in the underlying CLI.
-// Public entry point for client-driven plan-mode toggles (e.g. the "Implement plan"
-// affordance) so the change is server-authoritative and survives page refresh.
-func (s *Service) SetSessionPlanModeByID(ctx context.Context, sessionID string, enabled bool) error {
-	if err := s.authorizeSession(ctx, sessionID); err != nil {
-		return err
-	}
-
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		return err
-	}
-	if s.agentManager.IsPassthroughSession(ctx, session.ID) {
-		return nil
-	}
-	s.setSessionPlanMode(ctx, session, enabled)
-	return nil
-}
-
-// setSessionPlanMode sets or clears plan mode in session metadata.
-// Uses targeted metadata update to avoid overwriting other session fields.
-func (s *Service) setSessionPlanMode(ctx context.Context, session *models.TaskSession, enabled bool) {
-	// Update in-memory struct for callers that read session.Metadata.
-	if session.Metadata == nil {
-		session.Metadata = make(map[string]interface{})
-	}
-	if enabled {
-		session.Metadata["plan_mode"] = true
-	} else {
-		delete(session.Metadata, "plan_mode")
-	}
-	// Persist using json_set to atomically set one key without clobbering others.
-	if err := s.repo.SetSessionMetadataKey(ctx, session.ID, "plan_mode", enabled); err != nil {
-		s.logger.Warn("failed to update session plan mode",
-			zap.String("session_id", session.ID),
-			zap.Bool("enabled", enabled),
-			zap.Error(err))
-	}
-}
-
-// applyStepSessionMode applies a workflow-declared session permission mode to a
-// session entering a step (set_session_mode action, issue #1183). It persists the
-// mode to metadata (durable + restored on reset) and best-effort applies it to a
-// running agent via ACP session/set_mode. Passthrough sessions manage their own
-// mode in the underlying CLI and are skipped, mirroring plan-mode handling.
-func (s *Service) applyStepSessionMode(ctx context.Context, session *models.TaskSession, mode string, isPassthrough bool) {
-	if mode == "" || isPassthrough {
-		return
-	}
-	// Persist for durability (SSR / backend restart) and so Part 1's reset
-	// re-apply has the right value. Mirror the in-memory struct for callers
-	// that read session.Metadata afterwards.
-	if session.Metadata == nil {
-		session.Metadata = make(map[string]interface{})
-	}
-	session.Metadata[models.SessionMetaKeySessionMode] = mode
-	s.persistSessionMode(ctx, session.ID, mode)
-
-	// Apply live when an agent is running. When none is (e.g. the step also
-	// auto-starts the agent fresh), this is a no-op and the profile default
-	// governs the new session â€” the declared mode stays persisted.
-	if err := s.agentManager.SetSessionModeBySessionID(ctx, session.ID, mode); err != nil {
-		// Warn, not Debug: a step that declared a mode and failed to apply it
-		// leaves the session running under a different one, and the default
-		// log level would hide that entirely.
-		s.logger.Warn("set_session_mode: could not apply mode to a live agent (persisted for next launch/reset)",
-			zap.String("session_id", session.ID),
-			zap.String("mode", mode),
-			zap.String("mode_source", "workflow_step"),
-			zap.Error(err))
-	}
-}
-
-// processTurnCompleteActions processes on_turn_complete actions for a step:
-// it executes side-effect actions and returns the first eligible transition action.
-func (s *Service) processTurnCompleteActions(ctx context.Context, session *models.TaskSession, step *wfmodels.WorkflowStep) *wfmodels.OnTurnCompleteAction {
-	var transitionAction *wfmodels.OnTurnCompleteAction
-	for i := range step.Events.OnTurnComplete {
-		action := &step.Events.OnTurnComplete[i]
-		switch action.Type {
-		case wfmodels.OnTurnCompleteDisablePlanMode:
-			s.clearSessionPlanMode(ctx, session)
-		case wfmodels.OnTurnCompleteMoveToNext, wfmodels.OnTurnCompleteMoveToPrevious, wfmodels.OnTurnCompleteMoveToStep:
-			if engine.ConfigRequiresApproval(action.Config) {
-				continue
-			}
-			if transitionAction == nil {
-				transitionAction = action
-			}
-		}
-	}
-	return transitionAction
-}
-
-// publishSessionWaitingEvent publishes a session state change event for WAITING_FOR_INPUT.
-// An optional preloaded session avoids re-reading from DB (which can miss recent writes
-// on the read-only WAL connection).
-func (s *Service) publishSessionWaitingEvent(ctx context.Context, taskID, sessionID, stepID string, preloadedSession ...*models.TaskSession) {
-	if s.eventBus == nil {
-		return
-	}
-	eventData := map[string]interface{}{
-		metaKeyTaskID:      taskID,
-		metaKeySessionID:   sessionID,
-		"workflow_step_id": stepID,
-		metaKeyNewState:    string(models.TaskSessionStateWaitingForInput),
-	}
-	// Include agent_profile_id and session metadata so the frontend can
-	// identify the agent (e.g. MCP support) without waiting for SSR hydration.
-	var session *models.TaskSession
-	if len(preloadedSession) > 0 && preloadedSession[0] != nil {
-		session = preloadedSession[0]
-	} else if s, err := s.repo.GetTaskSession(ctx, sessionID); err == nil {
-		session = s
-	}
-	if session != nil {
-		if !session.UpdatedAt.IsZero() {
-			eventData[metaKeyUpdatedAt] = session.UpdatedAt.UTC().Format(time.RFC3339Nano)
-		}
-		if session.AgentProfileID != "" {
-			eventData["agent_profile_id"] = session.AgentProfileID
-		}
-		if session.TaskEnvironmentID != "" {
-			eventData["task_environment_id"] = session.TaskEnvironmentID
-		}
-		if len(session.Metadata) > 0 {
-			eventData["session_metadata"] = session.Metadata
-		}
-	}
-	_ = s.eventBus.Publish(ctx, events.TaskSessionStateChanged, bus.NewEvent(
-		events.TaskSessionStateChanged,
-		"orchestrator",
-		eventData,
-	))
-}
-
-// publishSessionCreatedEvent publishes a session state change event for CREATED.
-// PrepareTaskSession only writes the row to the DB without going through
-// updateTaskSessionState, so without this the frontend's per-task session list
-// stays empty until a manual reload (e.g. the kanban preview "No agents yet"
-// staleness bug). Mirrors publishSessionWaitingEvent's payload shape so the
-// existing session.state_changed handler can upsert the new session into the
-// store.
-func (s *Service) publishSessionCreatedEvent(ctx context.Context, taskID, sessionID, stepID string) {
-	if s.eventBus == nil {
-		return
-	}
-	eventData := map[string]interface{}{
-		metaKeyTaskID:    taskID,
-		metaKeySessionID: sessionID,
-		metaKeyNewState:  string(models.TaskSessionStateCreated),
-	}
-	if stepID != "" {
-		eventData["workflow_step_id"] = stepID
-	}
-	if session, err := s.repo.GetTaskSession(ctx, sessionID); err == nil && session != nil {
-		if !session.UpdatedAt.IsZero() {
-			eventData[metaKeyUpdatedAt] = session.UpdatedAt.UTC().Format(time.RFC3339Nano)
-		}
-		if session.AgentProfileID != "" {
-			eventData["agent_profile_id"] = session.AgentProfileID
-		}
-		if len(session.AgentProfileSnapshot) > 0 {
-			eventData["agent_profile_snapshot"] = session.AgentProfileSnapshot
-		}
-		if session.TaskEnvironmentID != "" {
-			eventData["task_environment_id"] = session.TaskEnvironmentID
-		}
-		if len(session.Metadata) > 0 {
-			eventData["session_metadata"] = session.Metadata
-		}
-	}
-	_ = s.eventBus.Publish(ctx, events.TaskSessionStateChanged, bus.NewEvent(
-		events.TaskSessionStateChanged,
-		"orchestrator",
-		eventData,
-	))
-}
-
-// resolveTurnStartTargetStep resolves the target step ID for an on_turn_start transition action.
-// Returns the step ID and true if resolved; empty string and false if not resolvable.
-func (s *Service) resolveTurnStartTargetStep(
-	ctx context.Context,
-	currentStep *wfmodels.WorkflowStep,
-	action *wfmodels.OnTurnStartAction,
-) (string, bool, error) {
-	switch action.Type {
-	case wfmodels.OnTurnStartMoveToNext:
-		next, err := s.workflowStepGetter.GetNextStepByPosition(ctx, currentStep.WorkflowID, currentStep.Position)
-		if err != nil {
-			return "", false, fmt.Errorf("load next on_turn_start workflow step: %w", err)
-		}
-		if next == nil {
-			return "", false, nil
-		}
-		return next.ID, true, nil
-	case wfmodels.OnTurnStartMoveToPrevious:
-		prev, err := s.workflowStepGetter.GetPreviousStepByPosition(ctx, currentStep.WorkflowID, currentStep.Position)
-		if err != nil {
-			return "", false, fmt.Errorf("load previous on_turn_start workflow step: %w", err)
-		}
-		if prev == nil {
-			return "", false, nil
-		}
-		return prev.ID, true, nil
-	case wfmodels.OnTurnStartMoveToStep:
-		if action.Config != nil {
-			if sid, ok := action.Config["step_id"].(string); ok && sid != "" {
-				return sid, true, nil
-			}
-		}
-		return "", false, nil
-	}
-	return "", false, nil
-}
-
-// ============================================================================
-// Engine-driven workflow methods
-// ============================================================================
-
-// buildMachineState builds an engine.MachineState from pre-loaded session and task objects,
-// avoiding redundant DB reads in the workflow engine.
-func (s *Service) buildMachineState(ctx context.Context, task *models.Task, session *models.TaskSession) engine.MachineState {
-	isPassthrough := s.agentManager.IsPassthroughSession(ctx, session.ID)
-	return assembleMachineState(task, session, isPassthrough)
-}
-
-// assembleMachineState creates an engine.MachineState from pre-loaded models.
-// Shared by Service.buildMachineState and workflowStore.LoadState to avoid duplication.
-// assembleMachineState accepts a nil session for the AC-62/F38 case of a
-// task with zero task_sessions rows (sessionID == ""): CurrentStepID is
-// always derived from the task row, never the session, so SessionID and
-// SessionState are left at their zero values and no workflow_data is
-// available in that case.
-func assembleMachineState(task *models.Task, session *models.TaskSession, isPassthrough bool) engine.MachineState {
-	currentStepID := task.WorkflowStepID
-	state := engine.MachineState{
-		TaskID:          task.ID,
-		WorkflowID:      task.WorkflowID,
-		CurrentStepID:   currentStepID,
-		TaskDescription: task.Description,
-		IsPassthrough:   isPassthrough,
-	}
-	if session == nil {
-		return state
-	}
-	state.SessionID = session.ID
-	state.SessionState = string(session.State)
-	state.AgentProfileID = session.AgentProfileID
-	if session.Metadata != nil {
-		if wd, ok := session.Metadata["workflow_data"].(map[string]any); ok {
-			state.Data = wd
-		}
-	}
-	return state
-}
-
-// processOnTurnCompleteViaEngine uses the workflow engine to evaluate on_turn_complete
-// actions and drive step transitions. Falls back to the legacy method when the engine
-// is not initialized. Returns true if a step transition occurred.
-func (s *Service) processOnTurnCompleteViaEngine(ctx context.Context, taskID string, session *models.TaskSession) bool {
-	return s.processOnTurnCompleteViaEngineWithCause(ctx, taskID, session, turnCompletionCauseAgentTurn)
-}
-
-func (s *Service) processOnTurnCompleteViaEngineWithCause(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	cause turnCompletionCause,
-) bool {
-	if session == nil {
-		return false
-	}
-	effect := workflowEffectFromContext(ctx)
-	if effect != nil && agentDeliveryEffectCarriesDeliveryIdentity(effect) && !isBoundAgentDeliveryWorkflowEffect(effect) &&
-		nativeAsyncStepCompletionTurnID(ctx) == "" {
-		s.logger.Warn("deferring workflow completion with incomplete delivery identity",
-			zap.String("task_id", taskID), zap.String("effect_key", effect.EffectKey))
-		s.surfaceDeferredOfficeCompletion(ctx, taskID, session.ID)
-		return false
-	}
-	if models.IsCompletionFollowUpSession(session.Metadata) {
-		if err := s.recordNotRequiredDeliveryWorkflowOutcome(ctx, taskID, effect); err != nil {
-			s.logger.Warn("failed to record non-workflow completion outcome",
-				zap.String("task_id", taskID), zap.Error(err))
-		}
-		return false
-	}
-	if _, authorized := nativeAsyncStepCompletionAuthorizationFromContext(ctx); authorized &&
-		s.beforeNativeAsyncStepCompletionEvaluation != nil {
-		s.beforeNativeAsyncStepCompletionEvaluation()
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.logger.Warn("failed to load task for on_turn_complete",
-			zap.String("task_id", taskID), zap.Error(err))
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return false
-	}
-
-	unlock, task, proceed := s.acquireTurnCompletionCriticalSection(ctx, taskID, session, task)
-	defer unlock()
-	if !proceed {
-		return false
-	}
-	if authorization, authorized := nativeAsyncStepCompletionAuthorizationFromContext(ctx); authorized &&
-		!s.nativeAsyncAuthorizationMatchesSource(ctx, authorization, taskID, session, task) {
-		s.turnCompletionConsumedGeneration.CompareAndDelete(session.ID, session.UpdatedAt)
-		s.logger.Warn("rejecting asynchronous completion whose source step, entry, or gate changed",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.String("expected_step_id", authorization.stepID),
-			zap.String("current_step_id", task.WorkflowStepID))
-		return false
-	}
-	if s.workflowEffectAlreadyApplied(ctx, workflowEffectFromContext(ctx)) {
-		s.settleReplayedTurnWithoutSuccessor(ctx, taskID, session.ID)
-		return false
-	}
-	if task.WorkflowStepID == "" || task.IsEphemeral {
-		if !s.recordDeliveryWorkflowNoOp(ctx, task, effect, "not_required") {
-			return false
-		}
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return false
-	}
-
-	if task.IsFromOffice && task.State == v1.TaskStateBlocked {
-		if !s.recordDeliveryWorkflowNoOp(ctx, task, effect, "no_automatic_transition") {
-			return false
-		}
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return false
-	}
-
-	if s.workflowEngine == nil {
-		if isBoundAgentDeliveryWorkflowEffect(effect) {
-			s.logger.Warn("leaving delivery terminal pending because workflow engine is unavailable",
-				zap.String("task_id", taskID), zap.String("effect_key", effect.EffectKey))
-			return false
-		}
-		return s.processOnTurnCompleteWithCause(ctx, task, session, cause)
-	}
-
-	currentStep, eligible := s.prepareEngineTurnCompletion(ctx, taskID, task, session, cause)
-	if !eligible {
-		if cause == turnCompletionCauseUserCancellation && currentStep != nil && !currentStep.CancelTriggersTurnComplete {
-			if !s.recordDeliveryWorkflowNoOp(ctx, task, effect, "not_required") {
-				return false
-			}
-		}
-		return false
-	}
-	ctx = s.withStepCompletionEntryGuard(ctx, taskID, session, currentStep, cause)
-	evaluationCtx := withWorkflowPolicy(ctx, task, currentStep.UpdatedAt)
-
-	state := s.buildMachineState(evaluationCtx, task, session)
-	result, err := s.workflowEngine.HandleTrigger(evaluationCtx, engine.HandleInput{
-		TaskID:         taskID,
-		SessionID:      session.ID,
-		Trigger:        engine.TriggerOnTurnComplete,
-		EvaluateOnly:   true,
-		PreloadedState: &state,
-	})
-	if err != nil {
-		s.releaseTurnCompletionGenerationForCompletion(ctx, taskID, currentStep.ID, session)
-		s.logger.Error("workflow engine error on_turn_complete",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.Error(err))
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return false
-	}
-
-	if !result.Transitioned {
-		if !s.recordDeliveryWorkflowNoOp(evaluationCtx, task, workflowEffectFromContext(evaluationCtx), "no_automatic_transition") {
-			return false
-		}
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return false
-	}
-
-	s.logger.Info("engine: on_turn_complete transition",
-		zap.String("task_id", taskID),
-		zap.String("session_id", session.ID),
-		zap.String("from_step_id", result.FromStepID),
-		zap.String("to_step_id", result.ToStepID))
-
-	if authorization, authorized := nativeAsyncStepCompletionAuthorizationFromContext(ctx); authorized {
-		currentTask, loadErr := s.repo.GetTask(ctx, taskID)
-		if loadErr != nil || !s.nativeAsyncAuthorizationMatchesSource(ctx, authorization, taskID, session, currentTask) {
-			s.releaseTurnCompletionGenerationForCompletion(ctx, taskID, authorization.stepID, session)
-			s.logger.Warn("rejecting asynchronous completion whose source changed before apply",
-				zap.String("task_id", taskID),
-				zap.String("expected_step_id", authorization.stepID))
-			return false
-		}
-		if result.FromStepID != authorization.stepID {
-			s.releaseTurnCompletionGenerationForCompletion(ctx, taskID, authorization.stepID, session)
-			s.logger.Warn("rejecting asynchronous completion whose engine source changed",
-				zap.String("task_id", taskID),
-				zap.String("expected_step_id", authorization.stepID),
-				zap.String("engine_from_step_id", result.FromStepID))
-			return false
-		}
-	}
-
-	if cause == turnCompletionCauseUserCancellation {
-		evaluationCtx = cancellationTransitionAttribution(evaluationCtx)
-	}
-	transitionCtx := withWorkflowOutcome(evaluationCtx, "applied")
-	return s.applyEngineTransitionWithMode(transitionCtx, taskID, session, result, engine.TriggerOnTurnComplete, task.Description, transitionLifecycleWithOnEnter)
-}
-
-func (s *Service) settleReplayedTurnWithoutSuccessor(ctx context.Context, taskID, sessionID string) {
-	if s.turnService == nil {
-		return
-	}
-	activeTurn, err := s.turnService.GetActiveTurn(ctx, sessionID)
-	if err != nil {
-		s.logger.Warn("failed to check active turn after replayed workflow effect",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(err))
-		return
-	}
-	if activeTurn != nil {
-		return
-	}
-
-	currentSession, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		s.logger.Warn("failed to reload session after replayed workflow effect",
-			zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.Error(err))
-		return
-	}
-	if currentSession == nil || currentSession.TaskID != taskID ||
-		(currentSession.State != models.TaskSessionStateRunning && currentSession.State != models.TaskSessionStateStarting) {
-		return
-	}
-	s.setSessionWaitingForInput(ctx, taskID, sessionID, currentSession)
-}
-
-// acquireTurnCompletionCriticalSection serializes on_turn_complete
-// processing per session (see turnCompletionLocks' field comment for the
-// double-allocation/double-dispatch race this closes) and detects a
-// duplicate call that lost the race for the lock. proceed is false when
-// this call must stop and treat itself as a redundant duplicate; the
-// caller must still invoke unlock regardless of proceed. session == nil
-// callers (none exist today, but the type allows it) skip locking
-// entirely, matching pre-fix behavior.
-//
-// Two independent duplicate signals are checked, because neither alone
-// covers every case:
-//
-//  1. Lock contention (acquireTurnCompletionLock's contended return).
-//     Several independent event sources (normal agent turn completion,
-//     agent-exit, step_complete_kandev's out-of-band signal, user
-//     cancellation) can each call this for the same session; if this call
-//     had to wait for another one already in flight for the same session,
-//     that other call is processing (or has just finished processing) the
-//     same physical turn, so this one backs off unconditionally â€” no DB
-//     read is needed or even safe to reason from, since a call that lost
-//     the lock race has no reliable way to tell whether the winner's
-//     commit is what it would observe. This is the only signal that
-//     reliably catches a duplicate whose entire pre-lock read happens
-//     *after* the winner already committed: e.g. two concurrent normal
-//     agent-turn-completion signals for the same physical turn (one via
-//     the ready path, one via agent-exit), where the second caller's very
-//     first DB read can already reflect the first caller's full commit,
-//     making any comparison of "my early read" vs. "my read under the
-//     lock" pass trivially even though the two calls are genuine
-//     duplicates. Contention can only be true when two calls for the same
-//     session truly overlap in time, so it never misfires against a
-//     legitimate call that arrives well after a prior one has finished
-//     (cancellation reconciliation, onStepCompletionSignaled's retry,
-//     clarification-dismissal) â€” those find the lock free.
-//  2. The WorkflowStepID comparison (observedTask vs. a fresh read taken
-//     after acquiring the lock without contention). This catches a
-//     duplicate whose pre-lock snapshot predates the winner's commit: the
-//     step moved out from under it while it waited for the (uncontended,
-//     from this call's perspective) lock.
-//  3. The session-generation comparison (turnCompletionConsumedGeneration):
-//     closes the one gap the first two leave open. When two calls for the
-//     same session are fully sequential â€” no true overlap, so contention
-//     never fires â€” the second caller's own pre-lock GetTask already
-//     reflects the first caller's commit, so signal 2 also passes
-//     trivially: current and observedTask agree, just both already at the
-//     winner's destination. Nothing in either DB read distinguishes that
-//     from a legitimate, later call that happens to arrive once the
-//     session already sits at that step. What does distinguish them is
-//     the caller-supplied session snapshot's UpdatedAt: a genuinely new
-//     call only exists because something touched the session after the
-//     winner's transition committed (a new turn starting, cancellation
-//     reconciliation, ...), which bumps UpdatedAt past the generation the
-//     winner recorded. A duplicate redelivery carries the same (or an
-//     older) snapshot it was constructed from before that commit, so its
-//     UpdatedAt is not strictly newer, and it is rejected here instead of
-//     being evaluated against the step the winner already moved to.
-func (s *Service) acquireTurnCompletionCriticalSection(
-	ctx context.Context, taskID string, session *models.TaskSession, observedTask *models.Task,
-) (unlock func(), fresh *models.Task, proceed bool) {
-	if session == nil {
-		return func() {}, observedTask, true
-	}
-	unlock, contended := s.acquireTurnCompletionLock(session.ID)
-	if contended {
-		return unlock, observedTask, false
-	}
-	if lastConsumed, ok := s.turnCompletionConsumedGeneration.Load(session.ID); ok {
-		if !session.UpdatedAt.After(lastConsumed.(time.Time)) {
-			return unlock, observedTask, false
-		}
-	}
-	current, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		// Best-effort re-check: fall back to the already-validated snapshot
-		// rather than fail a call that succeeded its primary read.
-		s.turnCompletionConsumedGeneration.Store(session.ID, session.UpdatedAt)
-		return unlock, observedTask, true
-	}
-	if current.WorkflowStepID != observedTask.WorkflowStepID {
-		return unlock, current, false
-	}
-	s.turnCompletionConsumedGeneration.Store(session.ID, session.UpdatedAt)
-	return unlock, current, true
-}
-
-func (s *Service) releaseTurnCompletionGenerationForCompletion(ctx context.Context, taskID, stepID string, session *models.TaskSession) {
-	if session == nil {
-		return
-	}
-	if _, ok := models.WorkflowStepCompletionGuardFromContext(ctx, taskID, stepID); !ok {
-		return
-	}
-	// Only rewind the generation this exact completion attempt consumed. A newer
-	// session write keeps its own generation and remains deduplicated.
-	s.turnCompletionConsumedGeneration.CompareAndDelete(session.ID, session.UpdatedAt)
-}
-
-func (s *Service) prepareEngineTurnCompletion(
-	ctx context.Context,
-	taskID string,
-	task *models.Task,
-	session *models.TaskSession,
-	cause turnCompletionCause,
-) (*wfmodels.WorkflowStep, bool) {
-	if s.shouldSkipEngineTurnCompletion(ctx, taskID, task, session, cause) {
-		return nil, false
-	}
-
-	// ADR 0015 â€” explicit completion signal gating. Steps marked
-	// `auto_advance_requires_signal=true` only transition when the agent
-	// (or the manual fallback button) has written the pending bag entry.
-	// On gate-fail we set the session to WAITING_FOR_INPUT and bail â€”
-	// either the user replies (clearing the bag) or a later
-	// step_complete_kandev call triggers the out-of-band subscriber.
-	//
-	// Fail closed on step-load errors: a missing/broken step record must
-	// not silently bypass the gate (which would let a signal-required step
-	// auto-advance whenever the loader hiccups). Block the transition and
-	// let the next turn re-evaluate after the underlying error clears.
-	currentStep, stepErr := s.workflowStepGetter.GetStep(ctx, task.WorkflowStepID)
-	if stepErr != nil || currentStep == nil {
-		s.logger.Warn("on_turn_complete: failed to load current step for signal gating, blocking transition",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.String("step_id", task.WorkflowStepID),
-			zap.Error(stepErr))
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return nil, false
-	}
-	if s.turnCompleteBlockedByUserInput(ctx, taskID, session.ID, session) {
-		return currentStep, false
-	}
-	if cause == turnCompletionCauseUserCancellation && !currentStep.CancelTriggersTurnComplete {
-		s.logger.Debug("user cancellation completion is disabled for step",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.String("step_id", currentStep.ID))
-		return currentStep, false
-	}
-	return currentStep, s.allowEngineSignalCompletion(ctx, taskID, task, session, currentStep, cause)
-}
-
-func (s *Service) shouldSkipEngineTurnCompletion(
-	ctx context.Context,
-	taskID string,
-	task *models.Task,
-	session *models.TaskSession,
-	cause turnCompletionCause,
-) bool {
-	if session == nil || session.ID == "" || s.workflowStepGetter == nil {
-		return true
-	}
-	if task.WorkflowStepID == "" {
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return true
-	}
-	// Skip workflow step actions for ephemeral tasks (quick chat) - they have no workflow.
-	// Explicit user cancellation also excludes Office and archived tasks: their
-	// lifecycle is owned by their scheduler/archive path, not Kanban completion.
-	if task.IsEphemeral || (cause == turnCompletionCauseUserCancellation && (task.IsFromOffice || taskArchived(task))) {
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return true
-	}
-	return false
-}
-
-func (s *Service) allowEngineSignalCompletion(
-	ctx context.Context,
-	taskID string,
-	task *models.Task,
-	session *models.TaskSession,
-	currentStep *wfmodels.WorkflowStep,
-	cause turnCompletionCause,
-) bool {
-	if cause == turnCompletionCauseUserCancellation || !currentStep.AutoAdvanceRequiresSignal {
-		return true
-	}
-	signal, has := s.matchingStepCompletionSignal(ctx, taskID, currentStep.ID, session)
-	if !has {
-		s.logger.Debug("on_turn_complete gated on explicit signal (none received yet)",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.String("step_id", currentStep.ID))
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return false
-	}
-	if s.workflowEntryPromptPendingForStep(ctx, task, currentStep.ID) {
-		s.logger.Info("on_turn_complete gated on undelivered step-entry prompt",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.String("step_id", currentStep.ID))
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return false
-	}
-	s.logger.Info("on_turn_complete consuming explicit signal",
-		zap.String("task_id", taskID),
-		zap.String("session_id", session.ID),
-		zap.String("step_id", currentStep.ID),
-		zap.String("source", signal.Source))
-	// Bag is consumed once the transition executes (in
-	// applyEngineTransition's stamp + clear), so don't clear here â€”
-	// otherwise a failed transition would lose the signal.
-	return true
-}
-
-// workflowEntryPromptPendingForStep holds the signal gate while the current
-// entry's prompt is valid, unavailable, or unreadable. Absent, unbound, and
-// superseded prompts do not hold the gate.
-func (s *Service) workflowEntryPromptPendingForStep(
-	ctx context.Context,
-	task *models.Task,
-	stepID string,
-) bool {
-	if task == nil || stepID == "" || task.WorkflowStepID != stepID {
-		return false
-	}
-	deferral, ok, deferralErr := s.pendingStepEntryDeferral(ctx, task)
-	if deferralErr != nil {
-		s.logger.Warn("on_turn_complete gated on unreadable step-entry prompt",
-			zap.String("task_id", task.ID),
-			zap.String("step_id", stepID),
-			zap.Error(deferralErr))
-		return true
-	}
-	if !ok || !isStepEntryPromptKind(deferral.Kind) {
-		return false
-	}
-	targetsStep, bindingErr := stepEntryBindingTargetsStep(deferral, stepID)
-	if bindingErr != nil {
-		return true
-	}
-	if !targetsStep {
-		return false
-	}
-	disposition, _, validationErr := s.validateCeilingEntry(ctx, task, deferral)
-	if validationErr != nil {
-		return true
-	}
-	return disposition == ceilingEntryValid || disposition == ceilingEntryUnavailable
-}
-
-// pendingStepEntryDeferral distinguishes an absent ceiling record from a
-// failed read. The caller separately validates the launch kind and binding.
-func (s *Service) pendingStepEntryDeferral(
-	ctx context.Context,
-	task *models.Task,
-) (models.CeilingDeferral, bool, error) {
-	raw, _, err := s.repo.GetTaskDeferredLaunch(ctx, task.ID)
-	if err != nil {
-		return models.CeilingDeferral{}, false, err
-	}
-	if raw == nil {
-		return models.CeilingDeferral{}, false, nil
-	}
-	if ceilingFlag, hasCeilingFlag := raw[models.CeilingDeferredKey]; !hasCeilingFlag || ceilingFlag != true {
-		return models.CeilingDeferral{}, false, nil
-	}
-	deferral, _ := models.ReadCeilingDeferral(raw)
-	return deferral, true, nil
-}
-
-// isStepEntryPromptKind reports whether kind is one of the deferred launches
-// that carries a workflow step's own entry prompt.
-func isStepEntryPromptKind(kind models.CeilingLaunchKind) bool {
-	return kind == models.CeilingLaunchPromptEnsure ||
-		kind == models.CeilingLaunchWorkflowStepEnsure
-}
-
-// stepEntryBindingTargetsStep reports whether deferral carries a valid
-// workflow-entry binding addressed to stepID.
-func stepEntryBindingTargetsStep(deferral models.CeilingDeferral, stepID string) (bool, error) {
-	binding, present, err := models.ReadCeilingWorkflowEntryBinding(deferral.Payload)
-	if err != nil {
-		return false, err
-	}
-	return present && binding.DestinationStepID == stepID, nil
-}
-
-// transitionLifecycleMode identifies the caller-owned part of a transition.
-// Guarded decisions use a session-independent mode because the session passed
-// by the engine is the decider's session, not the assignee's destination
-// session. Keeping this distinction explicit prevents the on_turn_start
-// lifecycle from being reused for quorum transitions by accident.
-type transitionLifecycleMode uint8
-
-const (
-	transitionLifecycleWithOnEnter transitionLifecycleMode = iota
-	transitionLifecycleOnTurnStart
-	transitionLifecycleGuardedDecision
-)
-
-// applyGuardedTransitionLifecycle is the service-owned lifecycle bridge for
-// quorum re-evaluation. The engine still selects the target and owns the CAS,
-// but transition history and task-level terminal handling stay in the
-// orchestrator path. The decider session is not changed.
-//
-// Session-shaped on_enter work is deliberately NOT triggered here:
-// sessionID is the decider's session (reviewer/approver), not the task's
-// assignee, so dispatching on_enter would hand auto_start_agent's session
-// continuation that same decider session. Office's reactivity
-// (office/dashboard.runReactivityForDecision) is what wakes the assignee.
-// Engine-owned on_enter actions (clear_decisions, ensure_participant_seat,
-// queue_run_for_each_participant) are unaffected â€” they run unconditionally
-// via the CAS commit's dispatchStepEntry call below.
-func (s *Service) applyGuardedTransitionLifecycle(
-	ctx context.Context, taskID, sessionID, fromStepID, toStepID string, trigger engine.Trigger,
-) (bool, error) {
-	if s.workflowStore == nil {
-		return false, errors.New("workflow store is not initialized")
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		return false, fmt.Errorf("load task for guarded transition lifecycle: %w", err)
-	}
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
-	if err != nil {
-		return false, fmt.Errorf("load session for guarded transition lifecycle: %w", err)
-	}
-
-	casAttempted := false
-	casApplied := false
-	var commitErr error
-	lifecycleApplied := s.applyEngineTransitionWithCommitResultMode(
-		ctx,
-		taskID,
-		session,
-		engine.HandleResult{Transitioned: true, FromStepID: fromStepID, ToStepID: toStepID},
-		trigger,
-		task.Description,
-		transitionLifecycleGuardedDecision,
-		func(commitCtx context.Context) (workflowTransitionCommitResult, error) {
-			casAttempted = true
-			transitionCtx := commitCtx
-			if !steptelemetry.HasTrigger(transitionCtx) {
-				transitionCtx = engineTransitionAttribution(transitionCtx, sessionID, trigger)
-			}
-			committedTask, oldWorkflowID, oldState, applied, wipLimit, err := s.workflowStore.applyTransitionIfAtStepRaw(
-				transitionCtx, taskID, fromStepID, toStepID,
-			)
-			if err != nil {
-				commitErr = err
-				return workflowTransitionCommitResult{}, err
-			}
-			if !applied {
-				return workflowTransitionCommitResult{}, nil
-			}
-			casApplied = true
-			s.clearLowDiskResumeForTaskStep(ctx, taskID, fromStepID)
-			// The raw CAS commit intentionally has no side effects. The shared
-			// lifecycle helper performs the remaining task-level work below.
-			s.publishTaskUpdated(ctx, committedTask, oldWorkflowID)
-			s.workflowStore.publishCommittedCompletion(ctx, committedTask, oldState)
-			s.workflowStore.pullNextTaskOnVacate(ctx, fromStepID, taskID)
-			return workflowTransitionCommitResult{
-				Applied:        true,
-				AdmissionKnown: true,
-				WIPAdmitted:    committedTask.QueuedForStepID != toStepID || committedTask.WIPAdmitted,
-				WIPLimit:       wipLimit,
-			}, nil
-		},
-		nil,
-	)
-	if commitErr != nil {
-		return false, fmt.Errorf("commit guarded transition: %w", commitErr)
-	}
-	if lifecycleApplied || casApplied {
-		return true, nil
-	}
-	if casAttempted {
-		// A false CAS is an expected concurrent re-evaluation outcome.
-		return false, nil
-	}
-	return false, errors.New("guarded transition lifecycle did not apply")
-}
-
-// applyEngineTransition is the legacy wrapper for session-originated
-// transitions. Guarded decisions must use applyEngineTransitionWithMode so
-// they cannot be mistaken for an on_turn_start transition.
-func (s *Service) applyEngineTransition(
-	ctx context.Context, taskID string, session *models.TaskSession,
-	result engine.HandleResult, trigger engine.Trigger, taskDescription string,
-	triggerOnEnter bool,
-) bool {
-	mode := transitionLifecycleOnTurnStart
-	if triggerOnEnter {
-		mode = transitionLifecycleWithOnEnter
-	}
-	return s.applyEngineTransitionWithMode(ctx, taskID, session, result, trigger, taskDescription, mode)
-}
-
-// applyEngineTransitionWithCommit preserves the legacy helper contract for
-// session-originated transitions. Guarded decisions use the explicit mode
-// variant so they cannot be mistaken for on_turn_start.
-func (s *Service) applyEngineTransitionWithCommit(
-	ctx context.Context, taskID string, session *models.TaskSession,
-	result engine.HandleResult, trigger engine.Trigger, taskDescription string,
-	triggerOnEnter bool, commit func(context.Context) (bool, error),
-) bool {
-	mode := transitionLifecycleOnTurnStart
-	if triggerOnEnter {
-		mode = transitionLifecycleWithOnEnter
-	}
-	return s.applyEngineTransitionWithCommitMode(ctx, taskID, session, result, trigger, taskDescription, mode, commit)
-}
-
-// applyEngineTransitionWithMode applies an engine-evaluated transition with
-// an explicit lifecycle mode: on_exit, DB transition, data patches, and
-// optional on_enter processing. Returns true if the transition was applied.
-func (s *Service) applyEngineTransitionWithMode(
-	ctx context.Context, taskID string, session *models.TaskSession,
-	result engine.HandleResult, trigger engine.Trigger, taskDescription string,
-	mode transitionLifecycleMode,
-) bool {
-	return s.applyEngineTransitionWithModeAndOnEnterCompletion(
-		ctx, taskID, session, result, trigger, taskDescription, mode, nil,
-	)
-}
-
-func (s *Service) applyEngineTransitionWithModeAndOnEnterCompletion(
-	ctx context.Context, taskID string, session *models.TaskSession,
-	result engine.HandleResult, trigger engine.Trigger, taskDescription string,
-	mode transitionLifecycleMode, onEnterComplete func(bool),
-) bool {
-	return s.applyEngineTransitionWithCommitResultMode(ctx, taskID, session, result, trigger, taskDescription, mode,
-		func(commitCtx context.Context) (workflowTransitionCommitResult, error) {
-			return s.workflowStore.applyTransitionReportingApplied(commitCtx, taskID, session.ID, result.FromStepID, result.ToStepID, trigger)
-		}, onEnterComplete)
-}
-
-func (s *Service) recoverCompletedTurnAfterWorkflowPreflightFailure(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	result engine.HandleResult,
-) {
-	if session == nil || !result.Transitioned || s.turnService == nil ||
-		!workflowProfileSwitchGuardIsHeld(ctx, session.ID) {
-		return
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.logger.Warn("could not verify workflow source after completion preflight failure",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.Error(err))
-		return
-	}
-	if task == nil || task.WorkflowStepID != result.FromStepID {
-		return
-	}
-	currentSession, err := s.repo.GetTaskSession(ctx, session.ID)
-	if err != nil {
-		s.logger.Warn("could not reload session after completion preflight failure",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.Error(err))
-		return
-	}
-	if currentSession == nil || currentSession.TaskID != taskID ||
-		currentSession.State != models.TaskSessionStateRunning {
-		return
-	}
-	activeTurnID, err := s.peekActiveTurnID(ctx, currentSession.ID)
-	if err != nil {
-		s.logger.Warn("could not check active turn after completion preflight failure; skipping recovery",
-			zap.String("task_id", taskID),
-			zap.String("session_id", currentSession.ID),
-			zap.Error(err))
-		return
-	}
-	if activeTurnID != "" {
-		return
-	}
-	s.setSessionWaitingForInput(ctx, taskID, currentSession.ID, currentSession)
-	// Early settled-state convergence may already have moved the session to
-	// WAITING, which makes the helper above a no-op. Reconcile REVIEW here so
-	// the failed workflow preflight cannot leave an idle task IN_PROGRESS.
-	s.writeTaskReviewState(ctx, taskID, currentSession.ID)
-}
-
-// applyEngineTransitionWithCommitMode adapts bool-only commit callbacks to the
-// shared transition lifecycle.
-func (s *Service) applyEngineTransitionWithCommitMode(
-	ctx context.Context, taskID string, session *models.TaskSession,
-	result engine.HandleResult, trigger engine.Trigger, taskDescription string,
-	mode transitionLifecycleMode, commit func(context.Context) (bool, error),
-) bool {
-	return s.applyEngineTransitionWithCommitResultMode(ctx, taskID, session, result, trigger, taskDescription, mode,
-		func(commitCtx context.Context) (workflowTransitionCommitResult, error) {
-			applied, err := commit(commitCtx)
-			return workflowTransitionCommitResult{Applied: applied}, err
-		}, nil)
-}
-
-// applyEngineTransitionWithCommitResultMode gates destination lifecycle work
-// with the admission decision returned by the committed transition.
-//
-//nolint:cyclop,gocognit,funlen // this coordinates independent transition lifecycle stages.
-func (s *Service) applyEngineTransitionWithCommitResultMode(
-	ctx context.Context, taskID string, session *models.TaskSession,
-	result engine.HandleResult, trigger engine.Trigger, taskDescription string,
-	mode transitionLifecycleMode, commit func(context.Context) (workflowTransitionCommitResult, error),
-	onEnterComplete func(bool),
-) bool {
-	ctx = withWorkflowMetaCache(ctx)
-	sessionLifecycle := mode != transitionLifecycleGuardedDecision
-	settleFailedTransitionSession := func() {
-		if !sessionLifecycle {
-			return
-		}
-		if trigger == engine.TriggerOnTurnStart {
-			s.reportWorkflowTurnStartPreparationError(
-				ctx,
-				taskID,
-				session.ID,
-				s.prepareWorkflowTurnStartSessionState(ctx, taskID, session.ID),
-			)
-			return
-		}
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-	}
-	// Validate the target step exists BEFORE persisting the transition.
-	// This prevents the task from being moved to an invalid step_id
-	// (e.g., a template-level alias like "review" that doesn't resolve to a real UUID).
-	targetStep, err := s.workflowStepGetter.GetStep(ctx, result.ToStepID)
-	if err != nil {
-		s.markStepCompletionBlocked(ctx, taskID, result.FromStepID, session.ID, models.StepCompletionReasonDestinationUnavailable)
-		recordWorkflowTransitionError(ctx, err)
-		s.logger.Warn("target step not found, skipping transition",
-			zap.String("step_id", result.ToStepID),
-			zap.Error(err))
-		settleFailedTransitionSession()
-		return false
-	}
-	if sessionLifecycle {
-		if err := s.preflightWorkflowStepCredentials(ctx, taskID, session, targetStep); err != nil {
-			s.markStepCompletionBlocked(ctx, taskID, result.FromStepID, session.ID, models.StepCompletionReasonDestinationUnavailable)
-			recordWorkflowTransitionError(ctx, err)
-			s.logger.Warn("target profile credential preflight failed, skipping transition",
-				zap.String("task_id", taskID),
-				zap.String("step_id", result.ToStepID),
-				zap.Error(err))
-			if trigger == engine.TriggerOnTurnComplete {
-				s.recoverCompletedTurnAfterWorkflowPreflightFailure(ctx, taskID, session, result)
-			}
-			return false
-		}
-	}
-
-	terminalTarget := s.workflowStepIsTerminal(ctx, targetStep.ID)
-
-	fromStep, err := s.loadWorkflowStepForLifecycle(ctx, result.FromStepID, "transition source")
-	if err != nil {
-		recordWorkflowTransitionError(ctx, err)
-		s.logger.Warn("failed to load from-step for on_exit",
-			zap.String("step_id", result.FromStepID),
-			zap.Error(err))
-		settleFailedTransitionSession()
-		return false
-	}
-	if sessionLifecycle && !terminalTarget {
-		s.processOnExit(ctx, taskID, session, fromStep)
-	}
-
-	// A ResultHolder is only attached when this transition will actually
-	// trigger on_enter (triggerOnEnter) â€” an on_turn_start transition never
-	// reaches launchProcessOnEnter below, and a guarded decision is dispatched
-	// through the repository's session-independent step-entry path.
-	var stepEntry *stepentry.AllocationResult
-	applyCtx := ctx
-	if mode == transitionLifecycleWithOnEnter {
-		stepEntry = &stepentry.AllocationResult{}
-		applyCtx = stepentry.WithResultHolder(applyCtx, stepEntry)
-	}
-	var consumedSignal *models.PendingStepCompletionSignal
-	if sessionLifecycle && trigger == engine.TriggerOnTurnComplete {
-		if signal, has := s.matchingStepCompletionSignal(ctx, taskID, result.FromStepID, session); has {
-			consumedSignal = signal
-		}
-	}
-	commitResult, err := commit(applyCtx)
-	if err != nil {
-		s.releaseTurnCompletionGenerationForCompletion(ctx, taskID, result.FromStepID, session)
-		s.recordCompletionGateRefusal(ctx, taskID, result.FromStepID, session.ID, err)
-		recordWorkflowTransitionError(ctx, err)
-		s.logger.Error("failed to apply engine transition",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.Error(err))
-		settleFailedTransitionSession()
-		return false
-	}
-	if !commitResult.Applied {
-		s.releaseTurnCompletionGenerationForCompletion(ctx, taskID, result.FromStepID, session)
-		recordWorkflowTransitionError(ctx, errors.New("workflow transition commit was not applied"))
-		return false
-	}
-	if sessionLifecycle {
-		s.clearLowDiskResumeForTaskStep(ctx, taskID, result.FromStepID)
-	}
-	if mode == transitionLifecycleOnTurnStart {
-		markWorkflowTurnStartApplied(ctx, session.ID)
-	}
-
-	if sessionLifecycle && terminalTarget {
-		s.processOnExit(ctx, taskID, session, fromStep)
-	}
-
-	// ADR 0015 â€” record the audit row before the pending signal (if any) is
-	// cleared. Only an on_turn_complete transition can have consumed a signal;
-	// guarded decision transitions do not mutate the decider's signal bag.
-
-	historyTrigger := wfmodels.StepTransitionTriggerAutoComplete
-	switch trigger {
-	case engine.TriggerOnTurnStart:
-		historyTrigger = wfmodels.StepTransitionTriggerTurnStart
-	case engine.TriggerOnChildrenCompleted:
-		historyTrigger = wfmodels.StepTransitionTriggerChildrenCompleted
-	case engine.TriggerOnAgentError:
-		historyTrigger = wfmodels.StepTransitionTriggerAgentError
-	case engine.TriggerOnPRMerged:
-		historyTrigger = wfmodels.StepTransitionTriggerPRMerged
-	case engine.TriggerOnPRClosed:
-		historyTrigger = wfmodels.StepTransitionTriggerPRClosed
-	}
-	s.recordAutoStepTransition(ctx, session.ID, result.FromStepID, result.ToStepID, consumedSignal, historyTrigger)
-
-	// ADR 0015 â€” a successful on_turn_complete transition consumes any
-	// pending step-completion signal for the source step. The bag must be
-	// cleared so the next step's gating starts from a clean slate. A guarded
-	// decision must leave the decider session untouched.
-	if sessionLifecycle && trigger == engine.TriggerOnTurnComplete {
-		s.clearConsumedStepSignal(ctx, session)
-	}
-
-	if len(result.DataPatch) > 0 && sessionLifecycle {
-		if err := s.workflowStore.PersistData(ctx, session.ID, result.DataPatch); err != nil {
-			s.logger.Warn("failed to persist workflow data patch",
-				zap.String("session_id", session.ID),
-				zap.Error(err))
-		}
-	}
-
-	commitResult, admissionKnown := s.workflowTransitionAdmissionResult(
-		ctx, taskID, session.ID, result, targetStep, commitResult,
-	)
-	if !admissionKnown {
-		settleFailedTransitionSession()
-		return true
-	}
-	if !commitResult.WIPAdmitted {
-		return s.deferWorkflowTransitionEntry(ctx, taskID, session, result, mode, sessionLifecycle, commitResult.WIPLimit)
-	}
-
-	if terminalTarget {
-		s.markTaskCompletedForTerminalStep(ctx, taskID, targetStep.ID)
-	}
-
-	if mode == transitionLifecycleGuardedDecision {
-		return true
-	}
-	if mode == transitionLifecycleOnTurnStart {
-		// on_turn_start transitions: user is about to send a message, no
-		// on_enter needed. We still need to switch the agent profile if the
-		// target step requires a different one â€” the next prompt should go
-		// to the correct agent.
-		effectiveSession, _, prepareErr := s.prepareWorkflowStepSession(
-			ctx, taskID, session, targetStep, fromStep,
-		)
-		if prepareErr != nil {
-			s.reportWorkflowTurnStartPreparationError(ctx, taskID, session.ID, prepareErr)
-			return false
-		}
-		if effectiveSession == nil || effectiveSession.ID == "" {
-			err := errors.New("workflow on_turn_start session preparation returned no recipient")
-			s.reportWorkflowTurnStartPreparationError(ctx, taskID, session.ID, err)
-			return false
-		}
-		markWorkflowTurnStartRecipient(ctx, effectiveSession.ID)
-		if err := s.prepareWorkflowTurnStartSessionState(ctx, taskID, effectiveSession.ID); err != nil {
-			s.reportWorkflowTurnStartPreparationError(ctx, taskID, effectiveSession.ID, err)
-			return false
-		}
-		return true
-	}
-
-	// When triggered from on_turn_complete, the agent has finished its turn but
-	// handleAgentReady returns early without setting WAITING_FOR_INPUT (because the
-	// transition already occurred). The session is still RUNNING in the DB.
-	// Flip to WAITING_FOR_INPUT so that autoStartStepPrompt in processOnEnter sends
-	// the prompt directly instead of queueing it â€” the queue would never be drained
-	// because handleAgentReady already returned.
-	//
-	// Mirror setSessionWaitingForInput's task-state side effect: write
-	// tasks.state = REVIEW so the kanban card drops out of IN_PROGRESS. Without
-	// this, an engine-driven on_turn_complete transition would persist the
-	// new workflow step + flip the session but leave tasks.state stale at
-	// IN_PROGRESS, leaving the spinner spinning in the new column even though
-	// the agent has paused. If the target step's on_enter starts another agent,
-	// setSessionRunning will flip tasks.state back to IN_PROGRESS â€” the
-	// REVIEW write is a safe intermediate when no sibling session is already
-	// working; otherwise the task should remain IN_PROGRESS until all active
-	// agent work has paused.
-	if session.State == models.TaskSessionStateRunning || session.State == models.TaskSessionStateStarting {
-		s.updateTaskSessionState(ctx, taskID, session.ID, models.TaskSessionStateWaitingForInput, "", false, session)
-		session.State = models.TaskSessionStateWaitingForInput
-		if !terminalTarget {
-			s.writeTaskReviewState(ctx, taskID, session.ID)
-		}
-	}
-
-	// Launch processOnEnter asynchronously to avoid blocking the stream reader goroutine.
-	// When triggered from on_turn_complete, the entire call chain runs in the WebSocket
-	// stream reader goroutine (G_reader). processOnEnter may call resetAgentContext â†’
-	// ResetAgentContext â†’ sendStreamRequest, which blocks G_reader waiting for a response
-	// that can only be delivered by G_reader reading from the same WebSocket â€” a deadlock.
-	// The DB transition is already persisted above, so it's safe to process on_enter async.
-	var transitionID int64
-	if stepEntry != nil {
-		transitionID = stepEntry.TransitionID
-	}
-	// The caller may still hold the source session guard, but this work runs
-	// asynchronously after that guard is released. Clear the synchronous
-	// ownership marker so profile-switch parking acquires its own guard.
-	s.launchProcessOnEnter(
-		withoutWorkflowProfileSwitchGuard(context.WithoutCancel(ctx)), taskID, session, targetStep,
-		taskDescription, transitionID, fromStep, onEnterComplete,
-	)
-	return true
-}
-
-func (s *Service) workflowTransitionAdmissionResult(
-	ctx context.Context,
-	taskID, sessionID string,
-	result engine.HandleResult,
-	targetStep *wfmodels.WorkflowStep,
-	commitResult workflowTransitionCommitResult,
-) (workflowTransitionCommitResult, bool) {
-	if commitResult.AdmissionKnown {
-		return commitResult, true
-	}
-	queuedTask, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.logger.Warn("failed to reload task after committed workflow transition",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.String("from_step_id", result.FromStepID),
-			zap.String("to_step_id", result.ToStepID),
-			zap.Error(err))
-		return workflowTransitionCommitResult{}, false
-	}
-	if queuedTask == nil {
-		s.logger.Warn("task reload returned no task after committed workflow transition",
-			zap.String("task_id", taskID),
-			zap.String("session_id", sessionID),
-			zap.String("from_step_id", result.FromStepID),
-			zap.String("to_step_id", result.ToStepID))
-		return workflowTransitionCommitResult{}, false
-	}
-	commitResult.AdmissionKnown = true
-	commitResult.WIPAdmitted = queuedTask.QueuedForStepID != result.ToStepID || queuedTask.WIPAdmitted
-	if targetStep != nil {
-		commitResult.WIPLimit = targetStep.WIPLimit
-	}
-	return commitResult, true
-}
-
-func (s *Service) deferWorkflowTransitionEntry(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	result engine.HandleResult,
-	mode transitionLifecycleMode,
-	sessionLifecycle bool,
-	wipLimit int,
-) bool {
-	if !sessionLifecycle {
-		return true
-	}
-	s.logger.Info("workflow on_enter deferred until destination step admits the task",
-		zap.String("task_id", taskID),
-		zap.String("session_id", session.ID),
-		zap.String("from_step_id", result.FromStepID),
-		zap.String("to_step_id", result.ToStepID),
-		zap.Int("wip_limit", wipLimit),
-		zap.String("reason", "wip_limit_reached"))
-	if mode != transitionLifecycleOnTurnStart {
-		s.setSessionWaitingForInput(ctx, taskID, session.ID, session)
-		return true
-	}
-	if err := s.prepareWorkflowTurnStartSessionState(ctx, taskID, session.ID); err != nil {
-		s.reportWorkflowTurnStartPreparationError(ctx, taskID, session.ID, err)
-		return false
-	}
-	return true
-}
-
-func (s *Service) launchProcessOnEnter(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	targetStep *wfmodels.WorkflowStep,
-	taskDescription string,
-	transitionID int64,
-	sourceStep *wfmodels.WorkflowStep,
-	onComplete func(bool),
-) {
-	go func() {
-		defer func() {
-			if s.onProcessOnEnterComplete != nil {
-				s.onProcessOnEnterComplete()
-			}
-		}()
-		s.processOnEnterWithCompletion(ctx, taskID, session, targetStep, taskDescription, transitionID, sourceStep, onComplete)
-	}()
-}
-
-// processOnTurnStartViaEngine uses the workflow engine to evaluate on_turn_start
-// actions. Falls back to the legacy method when the engine is not initialized.
-// Returns true if a step transition occurred.
-func (s *Service) processOnTurnStartViaEngine(ctx context.Context, taskID string, session *models.TaskSession) bool {
-	transitioned, _ := s.processOnTurnStartViaEngineResult(ctx, taskID, session)
-	return transitioned
-}
-
-func (s *Service) processOnTurnStartViaEngineResult(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-) (bool, error) {
-	return s.processOnTurnStartViaEngineResultWithBeforeTransition(ctx, taskID, session, nil)
-}
-
-func (s *Service) processOnTurnStartViaEngineResultWithBeforeTransition(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	beforeTransition func() error,
-) (bool, error) {
-	if session == nil || models.IsCompletionFollowUpSession(session.Metadata) {
-		return false, nil
-	}
-	task, err := s.repo.GetTask(ctx, taskID)
-	if err != nil {
-		s.logger.Warn("failed to load task for on_turn_start",
-			zap.String("task_id", taskID), zap.Error(err))
-		return false, err
-	}
-
-	if s.workflowEngine == nil {
-		return s.processOnTurnStartViaLegacyResult(ctx, task, session, beforeTransition)
-	}
-
-	return s.processOnTurnStartViaWorkflowEngine(ctx, taskID, task, session, beforeTransition)
-}
-
-func (s *Service) processOnTurnStartViaLegacyResult(
-	ctx context.Context,
-	task *models.Task,
-	session *models.TaskSession,
-	beforeTransition func() error,
-) (bool, error) {
-	transitionCapture := &workflowTransitionErrorCapture{}
-	transitionCtx := withWorkflowTransitionErrorCapture(ctx, transitionCapture)
-	transitioned, err := s.processOnTurnStartWithBeforeTransition(
-		transitionCtx, task, session, beforeTransition, beforeTransition != nil,
-	)
-	if err != nil {
-		return false, err
-	}
-	if transitionCapture.err != nil {
-		return false, transitionCapture.err
-	}
-	return transitioned, nil
-}
-
-func (s *Service) processOnTurnStartViaWorkflowEngine(
-	ctx context.Context,
-	taskID string,
-	task *models.Task,
-	session *models.TaskSession,
-	beforeTransition func() error,
-) (bool, error) {
-	if session.ID == "" || s.workflowStepGetter == nil || task.WorkflowStepID == "" || task.IsEphemeral {
-		return false, nil
-	}
-
-	state := s.buildMachineState(ctx, task, session)
-	result, err := s.workflowEngine.HandleTrigger(ctx, engine.HandleInput{
-		TaskID:         taskID,
-		SessionID:      session.ID,
-		Trigger:        engine.TriggerOnTurnStart,
-		EvaluateOnly:   true,
-		PreloadedState: &state,
-	})
-	if err != nil {
-		s.logger.Error("workflow engine error on_turn_start",
-			zap.String("task_id", taskID),
-			zap.String("session_id", session.ID),
-			zap.Error(err))
-		return false, err
-	}
-
-	if !result.Transitioned {
-		return false, nil
-	}
-	if beforeTransition != nil {
-		if err := beforeTransition(); err != nil {
-			return false, err
-		}
-	}
-	return s.applyOnTurnStartWorkflowEngineTransition(ctx, taskID, session, result)
-}
-
-func (s *Service) applyOnTurnStartWorkflowEngineTransition(
-	ctx context.Context,
-	taskID string,
-	session *models.TaskSession,
-	result engine.HandleResult,
-) (bool, error) {
-	s.logger.Info("engine: on_turn_start transition",
-		zap.String("task_id", taskID),
-		zap.String("session_id", session.ID),
-		zap.String("from_step_id", result.FromStepID),
-		zap.String("to_step_id", result.ToStepID))
-
-	// on_turn_start does NOT trigger on_enter (user's message is the next prompt).
-	transitionCapture := &workflowTransitionErrorCapture{}
-	transitionCtx := withWorkflowTransitionErrorCapture(ctx, transitionCapture)
-	transitioned := s.applyEngineTransitionWithMode(transitionCtx, taskID, session, result, engine.TriggerOnTurnStart, "", transitionLifecycleOnTurnStart)
-	if transitionCapture.err != nil {
-		return false, transitionCapture.err
-	}
-	if !transitioned {
-		return false, errors.New("workflow on_turn_start transition was not applied")
-	}
-	return true, nil
-}
+YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éí×nûÛ´èµ©hºÚn¶X§zÍ\XÚØYÙHÜ˜Ú\Ý˜]Ü‚‚š[\Ü
+‚H˜ÛÛ^‚‚H˜Üž\ËÜÚLMˆ‚‚H™[˜ÛÙ[™ËÚœÛÛˆ‚‚H™\œ›ÜœÈ‚‚H™›]‚‚Hœ™Y›XÝ‚‚HœÝ˜ÛÛˆ‚‚HœÝš[™ÜÈ‚‚HœÞ[˜È‚‚HœÞ[˜ËØ]ÛZXÈ‚‚H[YH‚‚‚H™ÛËX™\‹›Ü™ËÞ˜\‚‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ØYÙ[ØYÙ[È‚‚XYÙ[[[YH™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ØYÙ[Ü[[YH‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[Ù[]\™YœÈ‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[Ù]™[È‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[Ù]™[ËØ\È‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÛÜ˜Ú\Ý˜]Ü‹Ù^XÝ]Üˆ‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÛÜ˜Ú\Ý˜]Ü‹ÛY\ÜØYÙ\]Y]YH‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÛÜ˜Ú\Ý˜]Ü‹ÝØ]Ú\ˆ‚‚\[œÜÙ\šXÙH™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[Ü[œËÜÙ\šXÙH‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÜÝ\[[Y]žH‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÜÞ\Ü›Û\‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[Ý\ÚËÛ[Ù[È‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[Ý\ÚËÜ™\ÜÚ]ÜžKÜ™\Ù\œ›ÜœÈ‚‚]ÛÜšÙ›ÝØY\\œÈ™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÝÛÜšÙ›ÝËØY\\œÈ‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÝÛÜšÙ›ÝËÙ[™Ú[™H‚‚]Ù›[Ù[È™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÝÛÜšÙ›ÝËÛ[Ù[È‚‚]ÛÜšÙ›ÝÛ[Ý™H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÝÛÜšÙ›ÝËÛ[Ý™H‚‚H™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹Ú[\›˜[ÝÛÜšÙ›ÝËÜÝ\[žH‚‚]ŒH™Ú]X‹˜ÛÛKÚØ[™]‹ÚØ[™]‹ÜÙËØ\KÝŒH‚ŠB‚‹ËÈÛÜšÙ›ÝÓ[Ý™SX\šÙ\“Ü[ÛœÒÙ^H\ÈHÝX‹ZÙ^H[™\ˆH˜[œÚY[‹ËÈÛÜšÙ›Ý×Û[Ý™WÜ[™[™È\ÚÈX\šÙ\ˆ]ÝÜ™\ÈH[˜ÛÙYÛ™K\ÚÝ[žB‹ËÈÜ[ÛœËˆ]]\ÝX]ÚHÜš]\ˆ[ˆ\ÚËÜÙ\šXÙH
+ÛÜšÙ›ÝÓ[Ý™SÜ[ÛœÒÙ^JK‚˜ÛÛœÝÛÜšÙ›ÝÓ[Ý™SX\šÙ\“Ü[ÛœÒÙ^HH›Ü[ÛœÈ‚‚\H\›ÛÛ\][ÛØ]\ÙHÝš[™Â‚˜\ˆ
+‚Y\œ‘Y™\œ™Y[Ý™P[™XYP\YYH\œ›ÜœË“™]Ê™Y™\œ™Y[Ý™H[™XYH\YYŠB‚Y\œ‘Y™\œ™Y[Ý™TÛÝ\˜ÙPÚ[™ÙYH\œ›ÜœË“™]Ê™Y™\œ™Y[Ý™HÛÝ\˜ÙHÚ[™ÙYŠB‚Y\œ”™]\ØX›TÙ\ÜÚ[Û“›ÓÛ™Ù\XÝ]™HH\œ›ÜœË“™]Êœ™]\ØX›HÙ\ÜÚ[Ûˆ\È›ÈÛ™Ù\ˆXÝ]™HŠB‚Y\œ•ÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™YH\œ›ÜœË“™]ÊÛÜšÙ›ÝÈ]]Ë\Ý\Ù\ÜÚ[Ûˆ\›Z[˜[^™YŠB‚Y\œÛÛ^™\Ù]Ø[˜Ù[][ÛÛÛ™›XÝH\œ›ÜœË“™]Ê˜ÛÛ^™\Ù]Ø[˜Ù[][Ûˆ\È[™XYH[ˆ›ÙÜ™\ÜÈŠB‚Y\œ”Ù\ÜÚ[Û]XÚY[˜[œÙ™\•[˜]˜Z[X›HH\œ›ÜœË“™]ÊœÙ\ÜÚ[Ûˆ]XÚY[˜[œÙ™\ˆÙ\šXÙH\È[˜]˜Z[X›HŠBŠB‚˜ÛÛœÝ
+‚]ÛÜšÙ›ÝÔ™\Ù]˜Z[\™PÛÙHHÛÜšÙ›Ý×ØÛÛ^Ü™\Ù]Ù˜Z[Y‚‚]ÛÜšÙ›ÝÔ™\Ù]˜Z[\™SY\ÜØYÙHHÛÛ^™\Ù]˜Z[YˆHÛÜšÙ›ÝÈÝ\›Û\Y›ÝÝ\ˆ‚ŠB‚‹ËÈÛÜšÙ›ÝÔ™\Ù]˜Z[\™PÛX[\[Y[Ý]›Ý[™ÈXXÚ˜Z[\™K\Ù][Y[ÝYÙKˆ]‹ËÈ™[XZ[œÈH˜\šXX›HÛÈ\ÝÈØ[ˆ›Ü˜ÙHH\œÚ\Ý[˜ÙH[Y[Ý]Ú]Ý]ØZ][™Â‹ËÈ›ÜˆH›ÙXÝ[ÛˆYÙ]‚˜\ˆÛÜšÙ›ÝÔ™\Ù]˜Z[\™PÛX[\[Y[Ý]HH
+ˆ[YK”ÙXÛÛ™‚™[˜ÈÙ\ÜÚ[Û]XÚY[˜[œÙ™\™\]˜Z[X›J˜[œÙ™\ˆÙ\ÜÚ[Û]XÚY[˜[œÙ™\™\ŠH›ÛÛÂ‚ZYˆ˜[œÙ™\ˆOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚]˜[YHH™Y›XÝ•˜[YSÙŠ˜[œÙ™\ŠB‚\ÝÚ]Ú˜[YK’Ú[™
+
+HÂ‚XØ\ÙH™Y›XÝÚ[‹™Y›XÝ‘[˜Ë™Y›XÝ’[\™˜XÙK™Y›XÝ“X\™Y›XÝ”Ú[\‹™Y›XÝ”ÛXÙN‚‚B\™]\›ˆ]˜[YK’\Óš[
+
+B‚YY˜][‚‚B\™]\›ˆYB‚_BŸB‚\HÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y\œ›ÜˆÝXÝÂ‚\Ý]H[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]BŸB‚™[˜È
+H
+ÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y\œ›ÜŠH\œ›ÜŠ
+HÝš[™ÈÂ‚\™]\›ˆ\œ•ÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y‘\œ›ÜŠ
+BŸB‚™[˜È
+H
+ÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y\œ›ÜŠH[Ü˜\
+
+H\œ›ÜˆÂ‚\™]\›ˆ\œ•ÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™YŸB‚™[˜È™]ÕÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y\œ›ÜŠÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠH\œ›ÜˆÂ‚]˜\ˆÝ]H[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]B‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\Ý]HHÙ\ÜÚ[Û‹”Ý]B‚_B‚\™]\›ˆ	ÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y\œ›ÜžÜÝ]NˆÝ]_BŸB‚™[˜ÈÛÜšÙ›ÝÐ]]ÔÝ\Ø\ÐØ[˜Ù[Y
+\œˆ\œ›ÜŠH›ÛÛÂ‚]˜\ˆ\›Z[˜[^™Y
+ÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y\œ›Ü‚‚\™]\›ˆ\œ›ÜœË\Ê\œ‹	\›Z[˜[^™Y
+H	‰ˆ\›Z[˜[^™YœÝ]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PØ[˜Ù[YŸB‚\H\ÚÓY]Y]RÙ^T™[[Ý™\ˆ[\™˜XÙHÂ‚T™[[Ý™U\ÚÓY]Y]RÙ^JÛÛ^ÛÛ^Ýš[™ËÝš[™ÊH
+›ÛÛ\œ›ÜŠBŸB‚\HX[X[[Ý™SY™XÞXÛSX\šÙ\ÛX[™\ˆ[\™˜XÙHÂ‚PÛX\“X[X[[Ý™SY™XÞXÛSX\šÙ\œÒYÛÛ\]Y
+ÛÛ^ÛÛ^Ýš[™Ë[YK•[YJH
+›ÛÛ\œ›ÜŠBŸB‚\H\ÚÓY]Y]RÙ^TÙ]\ˆ[\™˜XÙHÂ‚TÙ]\ÚÓY]Y]RÙ^JÛÛ^ÛÛ^Ýš[™ËÝš[™Ë[\™˜XÙ^ßJH\œ›Ü‚ŸB‚\H\ÚÓY]Y]RÙ^TÙ]\’Y“›ÐXÝ]™TÙ\ÜÚ[Ûˆ[\™˜XÙHÂ‚TÙ]\ÚÓY]Y]RÙ^RY“›ÐXÝ]™TÙ\ÜÚ[ÛŠÛÛ^ÛÛ^Ýš[™ËÝš[™Ë[\™˜XÙ^ßJH
+›ÛÛ\œ›ÜŠBŸB‚‹ËÈ\ÚÓY]Y]PØ\œžUZÙ\ˆ\ÈHÛÛ\\™KX[™\ÝØ\ÛZ[H™Z[™B‹ËÈÛÛ\][Û‹Z[™Ù™ˆØ\œžHÚÙ[‹ˆH™\ÜÚ]ÜžH]XÚÜÈ]YÜ˜Y\ÈÂ‹ËÈÙ^IÜÈ™Z]š[Üˆ
+›È[™Ù™ˆ[]™\™Y
+H˜]\ˆ[ˆ\œ›Üš[™Ë‚\H\ÚÓY]Y]PØ\œžUZÙ\ˆ[\™˜XÙHÂ‚UZÙU\ÚÓY]Y]RÙ^RY‘\Ý[˜][Û”Ý\
+‚BXÝÛÛ^ÛÛ^\ÚÒQÙ^K^XÝYÝ\Q^XÝYÝ[\Ýš[™Ë‚JH
+œÛÛ‹”˜]ÓY\ÜØYÙK›ÛÛ\œ›ÜŠBŸB‚\HY™XÞXÛU\ÚÓY]Y]S\Ý\ˆ[\™˜XÙHÂ‚S\Ý\ÚÜÕÚ]Y]Y]RÙ^JÛÛ^ÛÛ^Ýš[™ÊH
+×J›[Ù[Ë•\ÚË\œ›ÜŠBŸB‚\H\ÚÓ[Ý™YY™XÞXÛT™\™\]Z\Ú]\ÈÝXÝÂ‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‚‚Yœ›ÛTÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚]\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\ŸB‚˜ÛÛœÝ
+‚]\›ÛÛ\][ÛØ]\ÙPYÙ[\›ˆ\›ÛÛ\][ÛØ]\ÙHH˜YÙ[Ý\›ˆ‚‚]\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][Ûˆ\›ÛÛ\][ÛØ]\ÙHH\Ù\—ØØ[˜Ù[][Ûˆ‚ŠB‚‹ËÈ›ØÙ\ÜÓÛ•\›ÛÛ\]H›ØÙ\ÜÙ\ÈHÛ—Ý\›—ØÛÛ\]H]™[È›ÜˆHÝ\œ™[Ý\‚‹ËÈ™]\›œÈYHYˆH˜[œÚ][ÛˆØØÝ\œ™Y
+Ý\Ú[™ÙH\[™Y
+K‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›ÛÛ\]JÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠH›ÛÛÂ‚\™]\›ˆËœ›ØÙ\ÜÓÛ•\›ÛÛ\]UÚ]Ø]\ÙJÝ\ÚËÙ\ÜÚ[Û‹\›ÛÛ\][ÛØ]\ÙPYÙ[\›ŠBŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›ÛÛ\]UÚ]Ø]\ÙJ‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚XØ]\ÙH\›ÛÛ\][ÛØ]\ÙKŠH›ÛÛÂ‚ZYˆËœÚÝ[ÚÚ\YØXÞU\›ÛÛ\][ÛŠ\ÚËÙ\ÜÚ[Û‹Ø]\ÙJHÂ‚B\™]\›ˆ˜[ÙB‚_B‚‚]\ÚÒQH\ÚË’Q‚\Ù\ÜÚ[Û’QHÙ\ÜÚ[Û‹’Q‚XÝ\œ™[Ý\ÚÈHË›ØYYØXÞU\›ÛÛ\][Û”Ý\
+Ý\ÚËÙ\ÜÚ[ÛŠB‚ZYˆ[ÚÈ\ËœÚÝ[[“YØXÞU\›ÛÛ\][ÛŠÝ\ÚËÙ\ÜÚ[Û‹Ý\œ™[Ý\Ø]\ÙJHÂ‚B\™]\›ˆ˜[ÙB‚_B‚‚XÝHËÚ]Ý\ÛÛ\][Û‘[žQÝX\™
+Ý\ÚÒQÙ\ÜÚ[Û‹Ý\œ™[Ý\Ø]\ÙJB‚‚KËÈ›ØÙ\ÜÈÚYKYY™™XÝXÝ[ÛœÈš\œÝ[ˆš[™Hš\œÝ˜[œÚ][ÛˆXÝ[Û‚‚]˜[œÚ][ÛXÝ[ÛˆHËœ›ØÙ\ÜÕ\›ÛÛ\]PXÝ[ÛœÊÝÙ\ÜÚ[Û‹Ý\œ™[Ý\
+B‚‚KËÈYˆ›È˜[œÚ][ÛˆXÝ[Ûˆ›Ý[™\Ý\HÚYHY™™XÝÈ[™ØZ]‚ZYˆ˜[œÚ][ÛXÝ[ÛˆOHš[Â‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚]\™Ù]Ý\QÚÈHËœ™\ÛÛ™U˜[œÚ][Û•\™Ù]Ý\
+Ý\ÚÒQÙ\ÜÚ[Û’QÝ\œ™[Ý\˜[œÚ][ÛXÝ[ÛŠB‚ZYˆ[ÚÈÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆØ]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][ÛˆÂ‚BXÝHØ[˜Ù[][Û•˜[œÚ][Û]šX][ÛŠÝ
+B‚_B‚]˜[œÚ][ÛØ\\™HH	ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜØ\\™^ßB‚\Ë™^XÝ]TÝ\˜[œÚ][ÛŠÚ]ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜØ\\™JÝ˜[œÚ][ÛØ\\™JK\ÚÒQÙ\ÜÚ[Û’QÝ\œ™[Ý\\™Ù]Ý\QYJB‚\™]\›ˆ˜[œÚ][ÛØ\\™K™\œˆOHš[ŸB‚™[˜È
+È
+”Ù\šXÙJHÚÝ[ÚÚ\YØXÞU\›ÛÛ\][ÛŠ‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚XØ]\ÙH\›ÛÛ\][ÛØ]\ÙKŠH›ÛÛÂ‚ZYˆ\ÚÈOHš[Ù\ÜÚ[ÛˆOHš[Ù\ÜÚ[Û‹’QOHˆˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Â‚B\™]\›ˆYB‚_B‚ZYˆØ]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][ÛˆÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ\Õ\›Z[˜[Ù\ÜÚ[Û”Ý]JÙ\ÜÚ[Û‹”Ý]JHÂ‚B\™]\›ˆYB‚_B‚ZYˆ\ÚË’\Ñ\[Y\˜[\ÚË’\Ñœ›ÛSÙ™šXÙH\ÚÐ\˜Ú]™Y
+\ÚÊHÂ‚B\Ë›ÙÙÙ\‹‘XYÊœÚÚ\[™È\Ù\ˆØ[˜Ù[][ÛˆÛÛ\][Ûˆ›Üˆ[™[YÚX›H\ÚÈ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+JB‚B\™]\›ˆYB‚_B‚\™]\›ˆ˜[ÙBŸB‚™[˜È
+È
+”Ù\šXÙJHØYYØXÞU\›ÛÛ\][Û”Ý\
+‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹ŠH
+
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\›ÛÛ
+HÂ‚ZYˆ\ÚË•ÛÜšÙ›ÝÔÝ\QOHˆˆÂ‚B\Ë›ÙÙÙ\‹‘XYÊ\ÚÈ\È›ÈÛÜšÙ›ÝÈÝ\ÚÚ\[™È˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+JB‚B\™]\›ˆš[˜[ÙB‚_B‚XÝ\œ™[Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+Ý\ÚË•ÛÜšÙ›ÝÔÝ\Q
+B‚ZYˆ\œˆOHš[Ý\œ™[Ý\OHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÙ]ÛÜšÙ›ÝÈÝ\›Üˆ˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™ÊÛÜšÙ›Ý×ÜÝ\ÚY‹\ÚË•ÛÜšÙ›ÝÔÝ\Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[˜[ÙB‚_B‚\™]\›ˆÝ\œ™[Ý\YBŸB‚™[˜È
+È
+”Ù\šXÙJHÚÝ[[“YØXÞU\›ÛÛ\][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚XÝ\œ™[Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚XØ]\ÙH\›ÛÛ\][ÛØ]\ÙKŠH›ÛÛÂ‚ZYˆ[ŠÝ\œ™[Ý\‘]™[Ë“Û•\›ÛÛ\]JHOHÂ‚B\Ë›ÙÙÙ\‹‘XYÊœÝ\\È›ÈÛ—Ý\›—ØÛÛ\]HXÝ[ÛœËØZ][™È›Üˆ\Ù\ˆ‹‚BB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\œ™[Ý\’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\œ™[Ý\“˜[YJJB‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚË’QÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆØ]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][Ûˆ	‰ˆXÝ\œ™[Ý\Ø[˜Ù[šYÙÙ\œÕ\›ÛÛ\]HÂ‚B\Ë›ÙÙÙ\‹‘XYÊ\Ù\ˆØ[˜Ù[][ÛˆÛÛ\][Ûˆ\È\ØX›Y›ÜˆÝ\‹‚BB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\œ™[Ý\’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\œ™[Ý\“˜[YJJB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆË\›ÛÛ\]P›ØÚÙYžU\Ù\’[œ]
+Ý\ÚË’QÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠHÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆØ]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][Ûˆ	‰ˆÝ\œ™[Ý\]]ÐY˜[˜ÙT™\]Z\™\ÔÚYÛ˜[Â‚BWË\ÈHË›X]Ú[™ÔÝ\ÛÛ\][Û”ÚYÛ˜[
+Ý\ÚË’QÝ\œ™[Ý\’QÙ\ÜÚ[ÛŠB‚BZYˆZ\ÈÂ‚BB\Ë›ÙÙÙ\‹‘XYÊ›Û—Ý\›—ØÛÛ\]HØ]YÛˆ^XÚ]ÚYÛ˜[
+YØXÞH]
+H‹‚BBB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\œ™[Ý\’Q
+JB‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚË’QÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚BB\™]\›ˆ˜[ÙB‚B_B‚_B‚\™]\›ˆYBŸB‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™U˜[œÚ][Û•\™Ù]Ý\
+ÝÛÛ^ÛÛ^\ÚÒQÙ\ÜÚ[Û’QÝš[™ËÝ\œ™[Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\XÝ[Ûˆ
+Ù›[Ù[Ë“Û•\›ÛÛ\]PXÝ[ÛŠH
+Ýš[™Ë›ÛÛ
+HÂ‚\ÝÚ]ÚXÝ[Û‹•\HÂ‚XØ\ÙHÙ›[Ù[Ë“Û•\›ÛÛ\]S[Ý™UÓ™^‚‚B[™^Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]™^Ý\žTÜÚ][ÛŠÝÝ\œ™[Ý\•ÛÜšÙ›ÝÒQÝ\œ™[Ý\”ÜÚ][ÛŠB‚BZYˆ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÙ]™^Ý\žHÜÚ][Ûˆ‹‚BBB^˜\”Ýš[™ÊÛÜšÙ›Ý×ÚY‹Ý\œ™[Ý\•ÛÜšÙ›ÝÒQ
+K‚BBB^˜\’[
+˜Ý\œ™[ÜÜÚ][Ûˆ‹Ý\œ™[Ý\”ÜÚ][ÛŠK‚BBB^˜\‘\œ›ÜŠ\œŠJB‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚BB\™]\›ˆˆ‹˜[ÙB‚B_B‚BZYˆ™^Ý\OHš[Â‚BB\Ë›ÙÙÙ\‹‘XYÊ››È™^Ý\›Ý[™
+\ÝÝ\
+KÝ^Z[™È‹˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\œ™[Ý\“˜[YJJB‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚BB\™]\›ˆˆ‹˜[ÙB‚B_B‚B\™]\›ˆ™^Ý\’QYB‚XØ\ÙHÙ›[Ù[Ë“Û•\›ÛÛ\]S[Ý™UÔ™]š[Ý\Î‚‚B\™]”Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]™]š[Ý\ÔÝ\žTÜÚ][ÛŠÝÝ\œ™[Ý\•ÛÜšÙ›ÝÒQÝ\œ™[Ý\”ÜÚ][ÛŠB‚BZYˆ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÙ]™]š[Ý\ÈÝ\žHÜÚ][Ûˆ‹‚BBB^˜\”Ýš[™ÊÛÜšÙ›Ý×ÚY‹Ý\œ™[Ý\•ÛÜšÙ›ÝÒQ
+K‚BBB^˜\’[
+˜Ý\œ™[ÜÜÚ][Ûˆ‹Ý\œ™[Ý\”ÜÚ][ÛŠK‚BBB^˜\‘\œ›ÜŠ\œŠJB‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚BB\™]\›ˆˆ‹˜[ÙB‚B_B‚BZYˆ™]”Ý\OHš[Â‚BB\Ë›ÙÙÙ\‹‘XYÊ››È™]š[Ý\ÈÝ\›Ý[™
+š\œÝÝ\
+KÝ^Z[™È‹˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\œ™[Ý\“˜[YJJB‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚BB\™]\›ˆˆ‹˜[ÙB‚B_B‚B\™]\›ˆ™]”Ý\’QYB‚XØ\ÙHÙ›[Ù[Ë“Û•\›ÛÛ\]S[Ý™UÔÝ\‚‚B]˜\ˆ\™Ù]Ý\QÝš[™Â‚BZYˆXÝ[Û‹ÛÛ™šYÈOHš[Â‚BBZYˆÚYÚÈHXÝ[Û‹ÛÛ™šYÖÈœÝ\ÚY—KŠÝš[™ÊNÈÚÈÂ‚BBB]\™Ù]Ý\QHÚY‚BB_B‚B_B‚BZYˆ\™Ù]Ý\QOHˆˆÂ‚BB\Ë›ÙÙÙ\‹•Ø\›Š›[Ý™WÝ×ÜÝ\XÝ[ÛˆZ\ÜÚ[™ÈÝ\ÚYÛÛ™šYÈ‹˜\”Ýš[™ÊœÝ\ÚY‹Ý\œ™[Ý\’Q
+JB‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚BB\™]\›ˆˆ‹˜[ÙB‚B_B‚B\™]\›ˆ\™Ù]Ý\QYB‚_B‚\™]\›ˆˆ‹˜[ÙBŸB‚‹ËÈ›ØÙ\ÜÓÛ•\›”Ý\›ØÙ\ÜÙ\ÈHÛ—Ý\›—ÜÝ\]™[È›ÜˆHÝ\œ™[Ý\‚‹ËÈ\È\ÈØ[YÚ[ˆH\Ù\ˆÙ[™ÈHY\ÜØYÙKˆ™]\›œÈYHYˆH˜[œÚ][ÛˆØØÝ\œ™Y‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\
+ÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠH›ÛÛÂ‚]˜[œÚ][Û™YÈHËœ›ØÙ\ÜÓÛ•\›”Ý\Ú]™Y›Ü™U˜[œÚ][ÛŠÝ\ÚËÙ\ÜÚ[Û‹š[˜[ÙJB‚\™]\›ˆ˜[œÚ][Û™YŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\Ú]™Y›Ü™U˜[œÚ][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚X™Y›Ü™U˜[œÚ][Ûˆ[˜Ê
+H\œ›Ü‹‚\ÝšXÝ]˜[X][Ûˆ›ÛÛŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆÙ\ÜÚ[Û‹’QOHˆˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[\ÚË•ÛÜšÙ›ÝÔÝ\QOHˆˆÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚‚XÝ\œ™[Ý\˜[œÚ][ÛXÝ[Û‹›Ý[™\œˆHË™š[™Û•\›”Ý\˜[œÚ][ÛXÝ[ÛŠ‚BXÝ\ÚË•ÛÜšÙ›ÝÔÝ\QÝšXÝ]˜[X][Û‹‚JB‚ZYˆ\œˆOHš[Y›Ý[™Â‚B\™]\›ˆ˜[ÙK\œ‚‚_B‚]\™Ù]Ý\QÚË™\ÛÛ™Q\œˆHËœ™\ÛÛ™U\›”Ý\\™Ù]Ý\
+ÝÝ\œ™[Ý\˜[œÚ][ÛXÝ[ÛŠB‚ZYˆ™\ÛÛ™Q\œˆOHš[	‰ˆÝšXÝ]˜[X][ÛˆÂ‚B\™]\›ˆ˜[ÙK™\ÛÛ™Q\œ‚‚_B‚ZYˆ[ÚÈÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚ZYˆ™Y›Ü™U˜[œÚ][ÛˆOHš[Â‚BZYˆ\œˆH™Y›Ü™U˜[œÚ][ÛŠ
+NÈ\œˆOHš[Â‚BB\™]\›ˆ˜[ÙK\œ‚‚B_B‚_B‚‚\Ë›ÙÙÙ\‹’[™›Ê›Û—Ý\›—ÜÝ\šYÙÙ\™YÝ\˜[œÚ][Ûˆ‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚B^˜\”Ýš[™Ê™œ›ÛWÜÝ\‹Ý\œ™[Ý\“˜[YJK‚B^˜\”Ýš[™Ê˜XÝ[Ûˆ‹Ýš[™Ê˜[œÚ][ÛXÝ[Û‹•\JJJB‚‚KËÈ^XÝ]HHÝ\˜[œÚ][ÛˆÒUÕUšYÙÙ\š[™ÈÛ—Ù[\ˆ]]Ë\Ý\‚KËÈ
+\Ù\ˆ\ÈX›Ý]ÈÙ[™HY\ÜØYÙKH›Û\Ú[ÛÛYHœ›ÛH[JB‚\Ë™^XÝ]TÝ\˜[œÚ][ÛŠÝ\ÚË’QÙ\ÜÚ[Û‹’QÝ\œ™[Ý\\™Ù]Ý\Q˜[ÙJB‚\™]\›ˆYKš[ŸB‚™[˜È
+È
+”Ù\šXÙJHš[™Û•\›”Ý\˜[œÚ][ÛXÝ[ÛŠ‚XÝÛÛ^ÛÛ^‚]ÛÜšÙ›ÝÔÝ\QÝš[™Ë‚\ÝšXÝ]˜[X][Ûˆ›ÛÛŠH
+
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+Ù›[Ù[Ë“Û•\›”Ý\XÝ[Û‹›ÛÛ\œ›ÜŠHÂ‚XÝ\œ™[Ý\\œˆHË›ØYÛ•\›”Ý\Ý\
+ÝÛÜšÙ›ÝÔÝ\QÝšXÝ]˜[X][ÛŠB‚ZYˆ\œˆOHš[Ý\œ™[Ý\OHš[[ŠÝ\œ™[Ý\‘]™[Ë“Û•\›”Ý\
+HOHÂ‚B\™]\›ˆš[š[˜[ÙK\œ‚‚_B‚Y›ÜˆHH˜[™ÙHÝ\œ™[Ý\‘]™[Ë“Û•\›”Ý\Â‚BXXÝ[ÛˆH	˜Ý\œ™[Ý\‘]™[Ë“Û•\›”Ý\ÚWB‚BZYˆ\Õ\›”Ý\˜[œÚ][ÛXÝ[ÛŠXÝ[ÛŠHÂ‚BB\™]\›ˆÝ\œ™[Ý\XÝ[Û‹YKš[‚B_B‚_B‚\™]\›ˆš[š[˜[ÙKš[ŸB‚™[˜È
+È
+”Ù\šXÙJHØYÛ•\›”Ý\Ý\
+‚XÝÛÛ^ÛÛ^‚]ÛÜšÙ›ÝÔÝ\QÝš[™Ë‚\ÝšXÝ]˜[X][Ûˆ›ÛÛŠH
+
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\\œ›ÜŠHÂ‚XÝ\œ™[Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+ÝÛÜšÙ›ÝÔÝ\Q
+B‚ZYˆ\œˆOHš[	‰ˆÝ\œ™[Ý\OHš[Â‚B\™]\›ˆÝ\œ™[Ý\š[‚_B‚ZYˆÝšXÝ]˜[X][ÛˆÂ‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆš[›]‘\œ›Ü™Š›ØYÛ—Ý\›—ÜÝ\ÛÜšÙ›ÝÈÝ\	\Nˆ	]È‹ÛÜšÙ›ÝÔÝ\Q\œŠB‚B_B‚B\™]\›ˆš[›]‘\œ›Ü™Š›ØYÛ—Ý\›—ÜÝ\ÛÜšÙ›ÝÈÝ\	\NˆÝ\\Èš[‹ÛÜšÙ›ÝÔÝ\Q
+B‚_B‚\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÙ]ÛÜšÙ›ÝÈÝ\›ÜˆÛ—Ý\›—ÜÝ\‹‚B^˜\”Ýš[™ÊÛÜšÙ›Ý×ÜÝ\ÚY‹ÛÜšÙ›ÝÔÝ\Q
+K‚B^˜\‘\œ›ÜŠ\œŠJB‚\™]\›ˆš[š[ŸB‚™[˜È\Õ\›”Ý\˜[œÚ][ÛXÝ[ÛŠXÝ[Ûˆ
+Ù›[Ù[Ë“Û•\›”Ý\XÝ[ÛŠH›ÛÛÂ‚\ÝÚ]ÚXÝ[Û‹•\HÂ‚XØ\ÙHÙ›[Ù[Ë“Û•\›”Ý\[Ý™UÓ™^Ù›[Ù[Ë“Û•\›”Ý\[Ý™UÔ™]š[Ý\ËÙ›[Ù[Ë“Û•\›”Ý\[Ý™UÔÝ\‚‚B\™]\›ˆYB‚YY˜][‚‚B\™]\›ˆ˜[ÙB‚_BŸB‚‹ËÈ›ØÙ\ÜÓÛ•\›”Ý\™\Ý[™\ÜÈÚ]\ˆH[š]X][™È›Û\]\ÝØZ]›Ü‚‹ËÈÒTYZ\ÜÚ[Ûˆ™Y›Ü™H]Ø[ˆ™H[]™\™Y‚\H›ØÙ\ÜÓÛ•\›”Ý\™\Ý[ÝXÝÂ‚T]Y]YY›ÛÛŸB‚‹ËÈ›ØÙ\ÜÓÛ•\›”Ý\\ÈHX›XÈTH›ÜˆšYÙÙ\š[™ÈÛ—Ý\›—ÜÝ\]™[Ë‚‹ËÈØ[YžHY\ÜØYÙH[™\œÈ™Y›Ü™HÙ[™[™ÈH›Û\ÈHYÙ[‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\
+ÝÛÛ^ÛÛ^\ÚÒQÙ\ÜÚ[Û’QÝš[™ÊH
+›ØÙ\ÜÓÛ•\›”Ý\™\Ý[\œ›ÜŠHÂ‚\™]\›ˆËœ›ØÙ\ÜÓÛ•\›”Ý\YZ\ÜÚ[ÛŠÝ\ÚÒQÙ\ÜÚ[Û’Q˜[ÙJBŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\YZ\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚\ÝšXÝ›ÛÛŠH
+›ØÙ\ÜÓÛ•\›”Ý\™\Ý[\œ›ÜŠHÂ‚[ØÚË™[X\ÙHHË˜XÜ]Z\™PØ[˜Ù[[‘›YÚÝX\™
+Ù\ÜÚ[Û’Q
+B‚YY™\ˆ™[X\ÙJ
+B‚[ØÚË“ØÚÊ
+B‚YY™\ˆØÚË•[›ØÚÊ
+B‚\™]\›ˆËœ›ØÙ\ÜÓÛ•\›”Ý\YZ\ÜÚ[Û•Ú]ÝX\™
+Ý\ÚÒQÙ\ÜÚ[Û’QÝšXÝØÚËYJBŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\YZ\ÜÚ[Û•Ú]ÝX\™
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚\ÝšXÝ›ÛÛ‚[ØÚÈ
+˜Ø[˜Ù[[‘›YÚ]]^‚]ØZ]›ÜØ[˜Ù[][Ûˆ›ÛÛŠH
+›ØÙ\ÜÓÛ•\›”Ý\™\Ý[\œ›ÜŠHÂ‚XÝHÚ]ÛÜšÙ›ÝÔ›Ùš[TÝÚ]ÚÝX\™[
+ÝÙ\ÜÚ[Û’QˆŠB‚ZYˆØZ]›ÜØ[˜Ù[][ÛˆÂ‚BZYˆ\œˆHËØZ]›ÜØ[˜Ù[][Û•Ú]ÝX\™
+ÝÙ\ÜÚ[Û’QØÚË•[›ØÚËØÚË“ØÚÊNÈ\œˆOHš[Â‚BB\™]\›ˆ›ØÙ\ÜÓÛ•\›”Ý\™\Ý[ßK\œ‚‚B_B‚_H[ÙHYˆË˜Ý\œ™[Ø[˜Ù[][ÛŠÙ\ÜÚ[Û’Q
+HOHš[Â‚B\™]\›ˆ›ØÙ\ÜÓÛ•\›”Ý\™\Ý[ßK^XÝ]Ü‹‘\œ‘^XÝ][Û[™XYT[›š[™Â‚_B‚‚\Ù\ÜÚ[Û‹\œˆHËœ™\\™SÛ•\›”Ý\Ù\ÜÚ[ÛŠÝ\ÚÒQÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ›ØÙ\ÜÓÛ•\›”Ý\™\Ý[ßK\œ‚‚_B‚ZYˆ\œˆHË™]˜[X]SÛ•\›”Ý\ÛÜšÙ›ÝÊÝ\ÚÒQÙ\ÜÚ[Û‹ÝšXÝ
+NÈ\œˆOHš[Â‚B\™]\›ˆ›ØÙ\ÜÓÛ•\›”Ý\™\Ý[ßK\œ‚‚_B‚\™]\›ˆË›Û•\›”Ý\\ÚÐYZ\ÜÚ[ÛŠÝ\ÚÒQ
+BŸB‚™[˜È
+È
+”Ù\šXÙJH™\\™SÛ•\›”Ý\Ù\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™ËŠH
+
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹\œ›ÜŠHÂ‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š›ØYÙ\ÜÚ[Ûˆ›ÜˆÛ—Ý\›—ÜÝ\ˆ	]È‹\œŠB‚_B‚\Ë˜ÛX\’[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ›ÜXØÙ\Y\Ù\•\›ŠÝÙ\ÜÚ[ÛŠB‚ZYˆ\Õ\›Z[˜[Ù\ÜÚ[Û”Ý]JÙ\ÜÚ[Û‹”Ý]JHÂ‚B\™]\›ˆš[	™^XÝ]Ü‹”Ù\ÜÚ[Û”Ý]TÝ\\œÙYY\œ›ÜžÔÙ\ÜÚ[Û’QˆÙ\ÜÚ[Û‹’QÝ]NˆÙ\ÜÚ[Û‹”Ý]_B‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š›ØY\ÚÈ›ÜˆÛ—Ý\›—ÜÝ\ˆ	]È‹\œŠB‚_B‚ZYˆ\ÚÈOHš[	‰ˆ\ÚË”Ý]HOHŒK•\ÚÔÝ]PÛÛ\]Y	‰ˆ[[Ù[Ë’\ÐÛÛ\][Û‘›ÛÝÕ\Ù\ÜÚ[ÛŠÙ\ÜÚ[Û‹“Y]Y]JHÂ‚BZYˆ\œˆHËœ™\Ë”Ù]Ù\ÜÚ[Û“Y]Y]RÙ^JÝÙ\ÜÚ[Û‹’Q[Ù[Ë”Ù\ÜÚ[Û“Y]RÙ^PÛÛ\][Û‘›ÛÝÕ\YJNÈ\œˆOHš[Â‚BB\™]\›ˆš[›]‘\œ›Ü™Š›X\šÈÛÛ\]Y\ÚÈ›ÛÝË]\ˆ	]È‹\œŠB‚B_B‚BZYˆÙ\ÜÚ[Û‹“Y]Y]HOHš[Â‚BB\Ù\ÜÚ[Û‹“Y]Y]HHXZÙJX\ÜÝš[™×Z[\™˜XÙ^ßJB‚B_B‚B\Ù\ÜÚ[Û‹“Y]Y]VÛ[Ù[Ë”Ù\ÜÚ[Û“Y]RÙ^PÛÛ\][Û‘›ÛÝÕ\HHYB‚_B‚KËÈHœ™\Ú\Ù\ˆY\ÜØYÙH™K[Ü[œÈHÝ\Ú[ˆ]È[™[™ÈÚYÛ˜[\È›ÝY]‚KËÈšYÙÙ\™YH˜[œÚ][Û‹‚‚\Ë˜ÛX\”[™[™ÔÝ\ÚYÛ˜[
+ÝÙ\ÜÚ[ÛŠB‚\™]\›ˆÙ\ÜÚ[Û‹š[ŸB‚™[˜È
+È
+”Ù\šXÙJH]˜[X]SÛ•\›”Ý\ÛÜšÙ›ÝÊ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\ÝšXÝ›ÛÛŠH\œ›ÜˆÂ‚ZYˆÝšXÝÂ‚BZYˆË\œˆHËœ›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™T™\Ý[
+Ý\ÚÒQÙ\ÜÚ[ÛŠNÈ\œˆOHš[Â‚BB\™]\›ˆ›]‘\œ›Ü™Š™]˜[X]HÛ—Ý\›—ÜÝ\ˆ	]È‹\œŠB‚B_B‚B\™]\›ˆš[‚_B‚\Ëœ›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™JÝ\ÚÒQÙ\ÜÚ[ÛŠB‚\™]\›ˆš[ŸB‚™[˜È
+È
+”Ù\šXÙJHÛ•\›”Ý\\ÚÐYZ\ÜÚ[ÛŠÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊH
+›ØÙ\ÜÓÛ•\›”Ý\™\Ý[\œ›ÜŠHÂ‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚BKËÈÈ›Ý]H™XY˜XÙH\›ˆ[ˆ[šÛ›ÝÛˆYZ\ÜÚ[ÛˆÝ]H[È[‚‚BKËÈ[[YYX]H›Û\ˆHØ[\ˆØ[ˆ™]žHY\ˆ™XÛÛ˜Ú[X][Û‹‚‚B\™]\›ˆ›ØÙ\ÜÓÛ•\›”Ý\™\Ý[Ô]Y]YYˆY_K›]‘\œ›Ü™Š›ØY\ÚÈYZ\ÜÚ[ÛˆY\ˆÛ—Ý\›—ÜÝ\ˆ	]È‹\œŠB‚_B‚\™]\›ˆ›ØÙ\ÜÓÛ•\›”Ý\™\Ý[Â‚BT]Y]YYˆ\ÚÈOHš[	‰ˆ]\ÚË•ÒTYZ]Y	‰ˆ\ÚË”]Y]YY›Ü”Ý\QOHˆ‹‚_Kš[ŸB‚‹ËÈ^XÝ]TÝ\˜[œÚ][Ûˆ[Ý™\ÈH\ÚËÜÙ\ÜÚ[Ûˆœ›ÛHÛ™HÝ\È[›Ý\‹‚‹ËÈYˆšYÙÙ\“Û‘[\ˆ\ÈYKÛ—Ù[\ˆXÝ[ÛœÈ
+ZÙH]]×ÜÝ\ØYÙ[
+H\™H›ØÙ\ÜÙY‚‹ËÈYˆ˜[ÙKÛ›HHÝ\Ú[™ÙH\È\YY
+\ÙY›ÜˆÛ—Ý\›—ÜÝ\Ú\™HH\Ù\ˆ\ÈX›Ý]ÈÙ[™HY\ÜØYÙJK‚™[˜È
+È
+”Ù\šXÙJH^XÝ]TÝ\˜[œÚ][ÛŠÝÛÛ^ÛÛ^\ÚÒQÙ\ÜÚ[Û’QÝš[™Ëœ›ÛTÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\ÔÝ\QÝš[™ËšYÙÙ\“Û‘[\ˆ›ÛÛ
+HÂ‚\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛˆH[˜Ê˜[œÚ][Û‘\œˆ\œ›ÜŠHÂ‚B\™XÛÜ™ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜŠÝ˜[œÚ][Û‘\œŠB‚BZYˆšYÙÙ\“Û‘[\ˆÂ‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚BB\™]\›‚‚B_B‚B\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠ‚BBXÝ‚BB]\ÚÒQ‚BB\Ù\ÜÚ[Û’Q‚BB\Ëœ™\\™UÛÜšÙ›ÝÕ\›”Ý\Ù\ÜÚ[Û”Ý]JÝ\ÚÒQÙ\ÜÚ[Û’Q
+K‚BJB‚_B‚KËÈÙ]H\™Ù]Ý\‚]\™Ù]Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+ÝÔÝ\Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›X\šÔÝ\ÛÛ\][Û›ØÚÙY
+Ý\ÚÒQœ›ÛTÝ\’QÙ\ÜÚ[Û’Q[Ù[Ë”Ý\ÛÛ\][Û”™X\ÛÛ‘\Ý[˜][Û•[˜]˜Z[X›JB‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÙ]\™Ù]ÛÜšÙ›ÝÈÝ\‹‚BB^˜\”Ýš[™Ê\™Ù]ÜÝ\ÚY‹ÔÝ\Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛŠ\œŠB‚B\™]\›‚‚_B‚‚KËÈÙ]H\ÚÈÈ\]H]ÈÛÜšÙ›ÝÈÝ\‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÙ]\ÚÈ›ÜˆÛÜšÙ›ÝÈ˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛŠ\œŠB‚B\™]\›‚‚_B‚KËÈ]ÛZXØ[HYZ]H\™Ù]Ý\™Y›Ü™H^]ÚYHY™™XÝËˆH[\™Ù]‚KËÈ\È™\™\Ù[Y\ÈH\˜X›H\Ý[˜][Ûˆ]Y]YH[žH[œÝXYÙˆH˜Z[Y‚KËÈ˜[œÚ][Û‹‚‚[ÛÝ]HH\ÚË”Ý]B‚]\ÚË•ÛÜšÙ›ÝÔÝ\QHÔÝ\Q‚]\ÚË•\]Y]H[YK“›ÝÊ
+K•UÊ
+B‚KËÈØ\\™HHÛÛ\][ÛˆÚYÛ˜[™Y›Ü™HYZ\ÜÚ[Ûˆ[™Ø\œžH]È[™Ù™ˆÛ‚‚KËÈHØ[YH\ÚÈÛ˜\ÚÝˆH]Y]YY\Ý[˜][ÛˆØ[ˆ™H›Û[ÝY[[YYX][B‚KËÈY\ˆ\ÈÜš]KÛÈHÜÝXÛÛ[Z]Y]Y]HÜš]HÛÝ[X]™HH˜XÙHÚ\™B‚KËÈHš\œÝ›Û\Ý\ÈÚ]Ý]]È[™Ù™‹‚‚]˜\ˆÛÛœÝ[YYÚYÛ˜[
+›[Ù[Ë”[™[™ÔÝ\ÛÛ\][Û”ÚYÛ˜[‚\ÚYÛ˜[Ù\ÜÚ[Û‹ÚYÛ˜[\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆÚYÛ˜[\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈØYÙ\ÜÚ[Ûˆ›ÜˆÝ\[™Ù™ˆØ\œžH‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠÚYÛ˜[\œŠJB‚_H[ÙHYˆšYÙÙ\“Û‘[\ˆ	‰ˆÚYÛ˜[Ù\ÜÚ[ÛˆOHš[Â‚BZYˆÚYÛ˜[\ÈHË›X]Ú[™ÔÝ\ÛÛ\][Û”ÚYÛ˜[
+Ý\ÚÒQœ›ÛTÝ\’QÚYÛ˜[Ù\ÜÚ[ÛŠNÈ\ÈÂ‚BBXÛÛœÝ[YYÚYÛ˜[HÚYÛ˜[‚B_B‚B\Ù]Ý\[™Ù™Ø\œžSY]Y]J\ÚËÔÝ\QÛÛœÝ[YYÚYÛ˜[
+B‚_B‚KËÈ^XÝ]TÝ\˜[œÚ][Û‰ÜÈÛÈØ[\œÈ\™H[Ø^\ÈHÙ[Z[™HÙ\ÜÚ[Ûˆ\›Ž‚‚KËÈÛ—Ý\›—ØÛÛ\]H
+šYÙÙ\“Û‘[\]YJHÜˆÛ—Ý\›—ÜÝ\
+˜[ÙJK‚‚[YØXÞUšYÙÙ\ˆH[™Ú[™K•šYÙÙ\“Û•\›”Ý\‚ZYˆšYÙÙ\“Û‘[\ˆÂ‚B[YØXÞUšYÙÙ\ˆH[™Ú[™K•šYÙÙ\“Û•\›ÛÛ\]B‚_B‚]˜[œÚ][ÛÝH[™Ú[™U˜[œÚ][Û]šX][ÛŠÝÙ\ÜÚ[Û’QYØXÞUšYÙÙ\ŠB‚Yœ›ÛTÝ\QHˆ‚‚ZYˆœ›ÛTÝ\OHš[Â‚BYœ›ÛTÝ\QHœ›ÛTÝ\’Q‚_B‚X\YY\œˆHË\]U˜[œÚ][Û•\ÚÕÚ]Ø\XÚ]P[™Y™™XÝ
+˜[œÚ][ÛÝ\ÚËœ›ÛTÝ\Q\™Ù]Ý\
+B‚ZYˆ\œˆOHš[Â‚B\Ëœ™XÛÜ™ÛÛ\][Û‘Ø]T™Y\Ø[
+Ý\ÚÒQœ›ÛTÝ\QÙ\ÜÚ[Û’Q\œŠB‚B\Ë›ÙÙÙ\‹•Ø\›ŠÛÜšÙ›ÝÈ˜[œÚ][Ûˆ™Z™XÝYÜˆ˜Z[Y‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™Ê™œ›ÛWÜÝ\‹œ›ÛTÝ\“˜[YJK‚BB^˜\”Ýš[™Ê×ÜÝ\‹\™Ù]Ý\“˜[YJK‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛŠ\œŠB‚B\™]\›‚‚_B‚ZYˆX\YYÂ‚BZYˆ[Ù[Ë•ÛÜšÙ›ÝÔÝ\ÛÛ\][Û“ÝÛœÒ[™Ù™Š˜[œÚ][ÛÝ\ÚÒQœ›ÛTÝ\Q
+HÂ‚BBZYˆÚYÛ˜[Ù\ÜÚ[ÛˆOHš[	‰ˆÛÛœÝ[YYÚYÛ˜[OHš[Â‚BBB\Ë˜ÛX\ÛÛœÝ[YYÝ\ÚYÛ˜[
+ÝÚYÛ˜[Ù\ÜÚ[ÛŠB‚BB_B‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚B_B‚B\™]\›‚‚_B‚\Ë˜ÛX\“ÝÑ\ÚÔ™\Ý[YQ›Ü•\ÚÔÝ\
+Ý\ÚÒQœ›ÛTÝ\Q
+B‚ZYˆ]šYÙÙ\“Û‘[\ˆÂ‚B[X\šÕÛÜšÙ›ÝÕ\›”Ý\\YY
+ÝÙ\ÜÚ[Û’Q
+B‚_B‚\]Y]YYH\ÚË”]Y]YY›Ü”Ý\QOHˆ‚‚‚KËÈ›ØÙ\ÜÈÛ—Ù^]Û›HY\ˆH˜[œÚ][Ûˆ\È\˜X›HYZ]Yˆ™[ØYB‚KËÈÙ\ÜÚ[ÛˆÛÈÚYHY™™XÝÈ\ÙHHØ[YHœ™\ÚÛ˜\ÚÝ\ÈHÛ]ÈB‚KËÈX\›Y\ˆÚYÛ˜[Û˜\ÚÝØ\È™YYYÛ›HÈXZÙHØ\œžH\ÙˆYZ\ÜÚ[Û‹‚‚Y^]Ù\ÜÚ[Û‹^]\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ^]\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈØYÙ\ÜÚ[Ûˆ›ÜˆÛ—Ù^]‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ^]\œŠJB‚_H[ÙHYˆ^]Ù\ÜÚ[ÛˆOHš[Â‚B\Ëœ›ØÙ\ÜÓÛ‘^]
+Ý\ÚÒQ^]Ù\ÜÚ[Û‹œ›ÛTÝ\
+B‚_B‚‚KËÈX›\Ú\ÚÈ\]Y]™[šXHH\ÚÈÙ\šXÙHÛÈH^[ØYØ\œšY\Â‚KËÈH[ÛÛ^
+Ù\ÜÚ[ÛˆÛÝ[Ëš[X\žHÙ\ÜÚ[Û‹™\ÜÚ]ÜšY\ÊK‚‚\ËœX›\Ú\ÚÕ\]Y
+Ý\ÚÊB‚ZYˆ\ÚË”Ý]HOHŒK•\ÚÔÝ]PÛÛ\]Y	‰ˆ\ÚË”Ý]HOHÛÝ]HÂ‚B\ËœX›\Ú\ÚÔÝ]PÚ[™ÙY
+Ý\ÚËÛÝ]JB‚B\Ëœ›ØÙ\ÜÔ\™[Ú[™[ÛÛ\]Y›Ü•\ÚÔÝ]JÝ\ÚÒQ\ÚË”Ý]JB‚_B‚ZYˆ\]Y]YYÂ‚B\Ëœ›ØÙ\ÜÔ\™[Ú[™[ÛÛ\]Y›Ü•\›Z[˜[Ý\[Ý™JÝ\ÚÒQÔÝ\Q
+B‚_B‚‚\Ë›ÙÙÙ\‹’[™›ÊÛÜšÙ›ÝÈ˜[œÚ][ÛˆÛÛ\]Y‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚B^˜\”Ýš[™Ê™œ›ÛWÜÝ\‹œ›ÛTÝ\“˜[YJK‚B^˜\”Ýš[™Ê×ÜÝ\‹\™Ù]Ý\“˜[YJK‚B^˜\›ÛÛ
+šYÙÙ\—ÛÛ—Ù[\ˆ‹šYÙÙ\“Û‘[\ŠJB‚‚ZYˆËÛÜšÙ›ÝÔÝÜ™HOHš[Â‚B\ËÛÜšÙ›ÝÔÝÜ™Kœ[™^\ÚÓÛ•˜XØ]JÝœ›ÛTÝ\’Q\ÚÒQ
+B‚_B‚‚KËÈH]Y]YY˜[œÚ][ÛˆÝ[ÛÛ[Z]ÎˆH\ÚÉÜÈÝ\[™XYHÚ[™ÙY‚KËÈX›Ý™KÛ›H[žH[È]\ÈY™\œ™Y[[H]Y]YH›Û[Ý[ÛˆYZ]Â‚KËÈH\ÚËˆÛÈH]Y]›ÝÈ[™[žH[™Ù™ˆØ\œžHÚÙ[ˆ\™HØ\\™Y‚KËÈ\™K™Y›Ü™HH]Y]YYÚXÚÈ™[ÝÈ™]\›œÈ8 %H]\ˆ›Û[Ý[Û‚‚KËÈ\Ü]Ú\È›ÝYÚÝ\Ù\ÜÚ[Û‘›Ü•ÛÜšÙ›ÝÔÝ\ÚXÚÛZ[\ÈHÚÙ[‚‚KËÈ]Ù[ˆ[™\È›ÈÝ\ˆØ^HÈX\›ˆÛ™HØ\È]™\ˆÜš][‹ˆÛ›HB‚KËÈšYÙÙ\“Û‘[\]YH
+YØXÞHÛ—Ý\›—ØÛÛ\]JHœ˜[˜ÚÛÝ[]™B‚KËÈÛÛœÝ[YYHÚYÛ˜[ÈHÛ—Ý\›—ÜÝ\œ˜[˜Ú™XÛÜ™ÈÚ]›ÈÚYÛ˜[‚KËÈY]Y]H[™™]™\ˆÝXÚ\ÈHÚÙ[‹‚‚]šYÙÙ\ˆHÙ›[Ù[Ë”Ý\˜[œÚ][Û•šYÙÙ\•\›”Ý\‚ZYˆšYÙÙ\“Û‘[\ˆÂ‚B]šYÙÙ\ˆHÙ›[Ù[Ë”Ý\˜[œÚ][Û•šYÙÙ\]]ÐÛÛ\]B‚_B‚\Ëœ™XÛÜ™]]ÔÝ\˜[œÚ][ÛŠÝÙ\ÜÚ[Û’Qœ›ÛTÝ\’QÔÝ\QÛÛœÝ[YYÚYÛ˜[šYÙÙ\ŠB‚ZYˆ]Y]YYÂ‚BZYˆšYÙÙ\“Û‘[\ˆÂ‚BBZYˆÚYÛ˜[Ù\ÜÚ[ÛˆOHš[Â‚BBB\Ë˜ÛX\ÛÛœÝ[YYÝ\ÚYÛ˜[
+ÝÚYÛ˜[Ù\ÜÚ[ÛŠB‚BB_B‚BB\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚B_H[ÙHÂ‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠ‚BBBXÝ‚BBB]\ÚÒQ‚BBB\Ù\ÜÚ[Û’Q‚BBB\Ëœ™\\™UÛÜšÙ›ÝÕ\›”Ý\Ù\ÜÚ[Û”Ý]JÝ\ÚÒQÙ\ÜÚ[Û’Q
+K‚BBJB‚B_B‚B\™]\›‚‚_B‚‚ZYˆšYÙÙ\“Û‘[\ˆÂ‚BKËÈQˆMH8 %ÛX\ˆ[žH[™[™ÈÛÛ\][Û‹\ÚYÛ˜[˜YÈ›ÜˆB‚BKËÈÝ\ÙH\ÝYˆÛ›HÛ—Ý\›—ØÛÛ\]H˜[œÚ][ÛœÈšYÙÙ\‚‚BKËÈØ][™ËÛÈHšYÙÙ\“Û‘[\]YHœ˜[˜Ú\ÈHÛ›HÛ™B‚BKËÈ]ÛÝ[]™HÛÛœÝ[YYHÚYÛ˜[ÈÛ—Ý\›—ÜÝ\[Ý™\ÈX]™B‚BKËÈH˜YÈ[Û™H
+]	ÜÈÝ[YYÈ[ˆ[œÚYÛ˜[YÝ\ÙH]™B‚BKËÈ›ÝY
+KˆHÙ\ÜÚ[ÛˆÝXÝ\Û‰Ý\ÙYY\ˆ\ÈÚ[‚BKËÈÛÈÚÚ\H^˜HÙ]\ÚÔÙ\ÜÚ[Ûˆ›Ý[™]š\[™Üš]B‚BKËÈÝ˜ZYÚÈHˆžHÙ\ÜÚ[Û—ÚY‚‚BZYˆÚYÛ˜[Ù\ÜÚ[ÛˆOHš[Â‚BB\Ë˜ÛX\ÛÛœÝ[YYÝ\ÚYÛ˜[
+ÝÚYÛ˜[Ù\ÜÚ[ÛŠB‚B_B‚BKËÈ]]ÛX]Y˜[œÚ][ÛœÈ[Ø^\ÈÛX\ˆ™]šY]ÎˆHYÙ[\ÝÛÛ\]Y‚BKËÈH\›‹ÛÈ[žH[™[™È™]šY]Èœ›ÛHHš[ÜˆÝ\\ÈÝ[H™YØ\™\ÜÂ‚BKËÈÙˆÚ]\ˆH™]ÈÝ\\È]]×ÜÝ\ØYÙ[ˆX]ÚH[™Ú[™H]	ÜÂ‚BKËÈ\Þ[˜Ú›Û›Ý\ÈÛ—Ù[\ˆ\Ü]Úˆ\›Z[˜[Y]™[[™\œÈÝÛˆB‚BKËÈÙ\ÜÚ[ÛˆØ[˜Ù[ÝX\™›ÝYÚ\È˜[œÚ][Û‹[™[›[™H]]Ë\Ý\‚BKËÈÛÝ[™KY[\ˆ]›Û‹\™Y[˜[ÝX\™œ›ÛH›Û\\ÚË‚‚BYÛÈË™š[˜[^™TÝ\[\Š‚BBXÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+K‚BB]\ÚÒQ‚BB\Ù\ÜÚ[Û’Q‚BB]\™Ù]Ý\‚BB]\ÚË‘\ØÜš\[Û‹‚BB]YK‚BBYœ›ÛTÝ\‚BJB‚_H[ÙHÂ‚BKËÈÛ—Ý\›—ÜÝ\˜[œÚ][ÛœÎˆ\Ù\ˆ\ÈX›Ý]ÈÙ[™HY\ÜØYÙK›ÈÛ—Ù[\ˆ™YYY‚‚BKËÈÝÙ]™\‹ÙHÝ[™YYÈÝÚ]ÚHYÙ[›Ùš[HYˆH\™Ù]Ý\™\]Z\™\Â‚BKËÈHY™™\™[Û™H8 %H\Ù\‰ÜÈ›Û\ÚÝ[ÛÈÈHÛÜœ™XÝYÙ[‚‚BXÝ\œ™[Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚BZYˆ\œˆOHš[Â‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠ‚BBBXÝ‚BBB]\ÚÒQ‚BBB\Ù\ÜÚ[Û’Q‚BBBY›]‘\œ›Ü™Š›ØYÙ\ÜÚ[Ûˆ›ÜˆÛÜšÙ›ÝÈ›Ùš[HÝÚ]Úˆ	]È‹\œŠK‚BBJB‚BB\™]\›‚‚B_B‚BZYˆÝ\œ™[Ù\ÜÚ[ÛˆOHš[Â‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠ‚BBBXÝ‚BBB]\ÚÒQ‚BBB\Ù\ÜÚ[Û’Q‚BBBY›]‘\œ›Ü™Š›ØYÙ\ÜÚ[Ûˆ›ÜˆÛÜšÙ›ÝÈ›Ùš[HÝÚ]ÚˆÙ\ÜÚ[Ûˆ	\H\Èš[‹Ù\ÜÚ[Û’Q
+K‚BBJB‚BB\™]\›‚‚B_B‚BYY™™XÝ]™TÙ\ÜÚ[Û‹Ë™\\™Q\œˆHËœ™\\™UÛÜšÙ›ÝÔÝ\Ù\ÜÚ[ÛŠ‚BBXÝ\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹\™Ù]Ý\œ›ÛTÝ\‚BJB‚BZYˆ™\\™Q\œˆOHš[Â‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠÝ\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹’Q™\\™Q\œŠB‚BB\™]\›‚‚B_B‚BZYˆY™™XÝ]™TÙ\ÜÚ[ÛˆOHš[Y™™XÝ]™TÙ\ÜÚ[Û‹’QOHˆˆÂ‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠ‚BBBXÝ‚BBB]\ÚÒQ‚BBB\Ù\ÜÚ[Û’Q‚BBBY›]‘\œ›Ü™ŠÛÜšÙ›ÝÈ›Ùš[H™\\˜][Ûˆ™]\›™Y›È\›‹\Ý\™XÚ\Y[ŠK‚BBJB‚BB\™]\›‚‚B_B‚B[X\šÕÛÜšÙ›ÝÕ\›”Ý\™XÚ\Y[
+ÝY™™XÝ]™TÙ\ÜÚ[Û‹’Q
+B‚B\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠ‚BBXÝ‚BB]\ÚÒQ‚BBYY™™XÝ]™TÙ\ÜÚ[Û‹’Q‚BB\Ëœ™\\™UÛÜšÙ›ÝÕ\›”Ý\Ù\ÜÚ[Û”Ý]JÝ\ÚÒQY™™XÝ]™TÙ\ÜÚ[Û‹’Q
+K‚BJB‚_BŸB‚™[˜È
+È
+”Ù\šXÙJH\]U˜[œÚ][Û•\ÚÕÚ]Ø\XÚ]J‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚Yœ›ÛTÝ\QÝš[™Ë‚]\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\ŠH\œ›ÜˆÂ‚WË\œˆHË\]U˜[œÚ][Û•\ÚÕÚ]Ø\XÚ]P[™Y™™XÝ
+Ý\ÚËœ›ÛTÝ\Q\™Ù]Ý\
+B‚\™]\›ˆ\œ‚ŸB‚™[˜È
+È
+”Ù\šXÙJH\]U˜[œÚ][Û•\ÚÕÚ]Ø\XÚ]P[™Y™™XÝ
+‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚Yœ›ÛTÝ\QÝš[™Ë‚]\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\ŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆËÝX\™YH[Ù[Ë•ÛÜšÙ›ÝÔÝ\˜[œÚ][Û‘ÝX\™œ›ÛPÛÛ^
+Ý\ÚË’Qœ›ÛTÝ\Q
+NÈÝX\™YÂ‚B\™]\›ˆÝX\™YÝ\ÛÛ\][Û“[Ý™JÝËœ™\Ë\ÚËœ›ÛTÝ\Q\™Ù]Ý\
+B‚_B‚‚ZYˆ\™Ù]Ý\OHš[Â‚B\™]\›ˆYKËœ™\Ë•\]U\ÚÔ™\Ù\š[™ÑY™\œ™Y][˜Ú
+Ý\ÚÊB‚_B‚ZYˆY™™XÝHÛÜšÙ›ÝÑY™™XÝœ›ÛPÛÛ^
+Ý
+NÈY™™XÝOHš[Â‚BZYˆY™™XÝ™\ËÚÈHËœ™\ËŠÛÜšÙ›ÝÓ[Ý™PYZ\ÜÚ[Û‘Y™™XÝ™\ÜÚ]ÜžJNÈÚÈÂ‚BBWË\YY\œˆHY™™XÝ™\Ë•\]U\ÚÕÚ]ÛÜšÙ›ÝÔÝ\YZ\ÜÚ[Û[™Y™™XÝ
+‚BBBXÝ\ÚËœ›ÛTÝ\Q\™Ù]Ý\’Q\™Ù]Ý\•ÒT[Z]Y™™XÝ‚BBJB‚BB\™]\›ˆ\YY\œ‚‚B_B‚_B‚ZYˆ\YY™\ËÚÈHËœ™\ËŠÛÜšÙ›ÝÓ[Ý™PYZ\ÜÚ[Û\YY™\ÜÚ]ÜžJNÈÚÈÂ‚BWË\YY\œˆH\YY™\Ë•\]U\ÚÕÚ]ÛÜšÙ›ÝÔÝ\YZ\ÜÚ[Û”™\Ü[™Ð\YY
+Ý\ÚËœ›ÛTÝ\Q\™Ù]Ý\’Q\™Ù]Ý\•ÒT[Z]
+B‚B\™]\›ˆ\YY\œ‚‚_B‚XYZ\ÜÚ[Û”™\ËÚÈHËœ™\ËŠÛÜšÙ›ÝÓ[Ý™PYZ\ÜÚ[Û”™\ÜÚ]ÜžJB‚ZYˆ[ÚÈÂ‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™ŠÛÜšÙ›ÝÈÝ\YZ\ÜÚ[Ûˆ™\ÜÚ]ÜžH[˜]˜Z[X›H›ÜˆÝ\	\È‹\™Ù]Ý\’Q
+B‚_B‚WË\œˆHYZ\ÜÚ[Û”™\Ë•\]U\ÚÕÚ]ÛÜšÙ›ÝÔÝ\YZ\ÜÚ[ÛŠÝ\ÚËœ›ÛTÝ\Q\™Ù]Ý\’Q\™Ù]Ý\•ÒT[Z]
+B‚\™]\›ˆYK\œ‚ŸB‚‹ËÈ[™Ú[™UšYÙÙ\’\ÔÙ\ÜÚ[Û“ÜšYÚ[˜]Y™\ÜÈÚ]\ˆ[ˆ[™Ú[™K•šYÙÙ\ˆ\Â‹ËÈØ]\ÙYžHHÙ\ÜÚ[Û‰ÜÈÝÛˆ\›ˆ
+Üˆ[ˆÛ—Ù^]ÛÛ—Ù[\ˆ™XXÚY›ÝYÚ‹ËÈÛ™JKˆ]™\žHÝ\ˆšYÙÙ\ˆ8 %HÚ[™[‹XÛÛ\]Y›Û\HØÚY[Y‹ËÈ]˜[X][Û‹Üˆ[žH]\™H›Û‹\Ù\ÜÚ[ÛˆšYÙÙ\ˆ8 %\ÈÞ\Ý[KXØ]\ÙY]™[ˆÚ[‚‹ËÈHØ[Ú]HYÈ™\ÛÛ™H
+˜JˆÙ\ÜÚ[ÛˆÈØ]\ÙžHH[™Ú[™IÜÂ‹ËÈXXÚ[™TÝ]HTHÚ\K\È›ØÙ\ÜÓÛÚ[™[ÛÛ\]YÙ\Ë‚™[˜È[™Ú[™UšYÙÙ\’\ÔÙ\ÜÚ[Û“ÜšYÚ[˜]Y
+šYÙÙ\ˆ[™Ú[™K•šYÙÙ\ŠH›ÛÛÂ‚\ÝÚ]ÚšYÙÙ\ˆÂ‚XØ\ÙH[™Ú[™K•šYÙÙ\“Û•\›”Ý\[™Ú[™K•šYÙÙ\“Û•\›ÛÛ\]K[™Ú[™K•šYÙÙ\“Û‘[\‹[™Ú[™K•šYÙÙ\“Û‘^]‚‚B\™]\›ˆYB‚YY˜][‚‚B\™]\›ˆ˜[ÙB‚_BŸB‚‹ËÈ[™Ú[™U˜[œÚ][Û]šX][ÛˆÜ˜\ÈÝÚ]H[™Ú[™WÝ˜[œÚ][ÛˆšYÙÙ\‹‚‹ËÈ[ˆ[™Ú[™WÝ˜[œÚ][Ûˆ\ÈYÙ[Ú[ˆ]Ø[YHœ›ÛHHÙ\ÜÚ[Û‰ÜÈ\›‚‹ËÈ
+Û—Ý\›—ÜÝ\Û—Ý\›—ØÛÛ\]KÜˆ[ˆÛ—Ù^]ÛÛ—Ù[\ˆ™XXÚY›ÝYÚ‹ËÈÛ™H8 %HÙ\ÜÚ[Û’Q\È[˜Ý[Ûˆ™XÙZ]™\ÊH[™Þ\Ý[HÚ[ˆ]Ø[YHœ›ÛHB‹ËÈ›Û‹\Ù\ÜÚ[ÛˆšYÙÙ\ˆÝXÚ\ÈHÚ[™[‹XÛÛ\]Y›Û\ÜˆHØÚY[Y‹ËÈ]˜[X][Û‹ˆXÝÜˆÚ[™\ÈXÚYYžHH[™Ú[™HšYÙÙ\ˆ]Ù[‹›ÝžB‹ËÈÙ\ÜÚ[Û’Q™\Ù[˜ÙH[Û™NˆÛ—ØÚ[™[—ØÛÛ\]Y[Ø^\È™\ÛÛ™\ÈHÙ\ÜÚ[Û‚‹ËÈ
+H\™[	ÜÈXÝ]™HÛ™JH\™[HÈØ]\ÙžHH[™Ú[™IÜÈXXÚ[™TÝ]HTB‹ËÈÚ\K[™]Ù\ÜÚ[ÛˆY›ÝØ]\ÙHH˜[œÚ][Û‹‚‹ËÂ‹ËÈÙ\È›ÝÝ™\Üš]H[ˆ]šX][ÛˆHØ[\ˆ[™XYHÙ]^XÚ]H
+B‹ËÈØ[YHÝ]\›[ÜÝXØ[\‹]Ú[œÈ[H\U˜[œÚ][Ûˆ\Ù\ÊH8 %^XÝ]TÝ\˜[œÚ][Û‰ÜÂ‹ËÈYØXÞHÛ—Ý\›—ØÛÛ\]H]™K]Ü˜\ÈÝÚ]Ø[˜Ù[][Û•˜[œÚ][Û]šX][Û‚‹ËÈÚ[ˆHÛÛ\][ÛˆØ\È›Ü˜ÙYžHHØ[˜Ù[][Û‹[™]]\ÝÝ\š]™K‚™[˜È[™Ú[™U˜[œÚ][Û]šX][ÛŠÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ËšYÙÙ\ˆ[™Ú[™K•šYÙÙ\ŠHÛÛ^ÛÛ^Â‚ZYˆÝ\[[Y]žK’\ÕšYÙÙ\ŠÝ
+HÂ‚B\™]\›ˆÝ‚_B‚X]šX][ÛˆHÝ\[[Y]žK]šX][ÛžÕšYÙÙ\ŽˆÝ\[[Y]žK•šYÙÙ\‘[™Ú[™U˜[œÚ][Û‹XÝÜ’Ú[™ˆÝ\[[Y]žKXÝÜ”Þ\Ý[_B‚ZYˆÙ\ÜÚ[Û’QOHˆˆ	‰ˆ[™Ú[™UšYÙÙ\’\ÔÙ\ÜÚ[Û“ÜšYÚ[˜]Y
+šYÙÙ\ŠHÂ‚BX]šX][Û‹XÝÜ’Ú[™HÝ\[[Y]žKXÝÜYÙ[‚BX]šX][Û‹XÝÜ’QHÙ\ÜÚ[Û’Q‚BX]šX][Û‹”Ù\ÜÚ[Û’QHÙ\ÜÚ[Û’Q‚_B‚\™]\›ˆÝ\[[Y]žK•Ú]]šX][ÛŠÝ]šX][ÛŠBŸB‚‹ËÈØ[˜Ù[][Û•˜[œÚ][Û]šX][ÛˆÜ˜\ÈÝÚ]H\Ù\—ØØ[˜Ù[][Û‚‹ËÈšYÙÙ\ˆ›Üˆ[ˆÛ—Ý\›—ØÛÛ\]H]Û›H˜[ˆ™XØ]\ÙHHØ[\ˆ›Ü˜ÙKXÛÜÙY‹ËÈH\›ˆ
+\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][ÛŠK˜]\ˆ[ˆH\›‚‹ËÈÛÛ\][™ÈÛˆ]ÈÝÛˆ8 %™XXÚY›ÝYÚHØ[YHÛÙH][‚‹ËÈ[™Ú[™WÝ˜[œÚ][Ûˆ\Ë]›Ý]šX]X›HÈHÙ\ÜÚ[Û‰ÜÈYÙ[ˆXÝÜ‚‹ËÈÚ[™›ÛÝÜÈHØ[YHY[]K[Û‹XÛÛ^[H\ÈX[X[Û[Ý™Nˆ[X[ˆÚ]‹ËÈHØ[˜Ù[[™È™\]Y\Ý	ÜÈ\Ù\ˆQÚ[ˆ]][XØ]YÞ\Ý[HÚ]›ÈQ‹ËÈÝ\Ú\ÙKˆ[X™\˜][HÙ\È›ÝÙ]Ù\ÜÚ[Û’Q8 %HÙ\ÜÚ[Ûˆ\ÈÚ\™HB‹ËÈØ[˜Ù[][Ûˆ[™Y›ÝÚÈØ]\ÙY]‚™[˜ÈØ[˜Ù[][Û•˜[œÚ][Û]šX][ÛŠÝÛÛ^ÛÛ^
+HÛÛ^ÛÛ^Â‚XXÝÜ’Ú[™XÝÜ’QHÝ\[[Y]žK’[X[“Ü”Þ\Ý[PXÝÜŠÝ
+B‚\™]\›ˆÝ\[[Y]žK•Ú]]šX][ÛŠÝÝ\[[Y]žK]šX][ÛžÂ‚BUšYÙÙ\ŽˆÝ\[[Y]žK•šYÙÙ\•\Ù\Ø[˜Ù[][Û‹‚BPXÝÜ’Ú[™ˆXÝÜ’Ú[™‚BPXÝÜ’QˆXÝÜ’Q‚_JBŸB‚‹ËÈ[™U\ÚÓ[Ý™Y[™\ÈX[X[\ÚÈÝ\Ú[™Ù\È
+˜YËX[™Y›ÜÝ\\ˆ“[Ý™H\™HŠK‚‹ËÈ]›ØÙ\ÜÙ\ÈÛ—Ù^]›ÜˆHÛÝ\˜ÙHÝ\[™Û—Ù[\ˆ›ÜˆH\™Ù]Ý\‹ËÈ[˜ÛY[™È]]×ÜÝ\ØYÙ[[˜X›WÜ[—Û[ÙK[™™\Ù]ØYÙ[ØÛÛ^‚‹ËÈÚ[ˆ›ÈÙ\ÜÚ[Ûˆ^\ÝÈY]]ÚXÚÜÈYˆH\™Ù]Ý\\È]]×ÜÝ\ØYÙ[‹ËÈ[™Ü™X]\ÈH™]ÈÙ\ÜÚ[ÛˆšXHÝ\\ÚÈYˆ™YYY‚™[˜È
+È
+”Ù\šXÙJH[™U\ÚÓ[Ý™Y
+ÝÛÛ^ÛÛ^]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]JHÂ‚ZYˆ]K‘œ›ÛTÝ\QOHˆˆ]K•ÔÝ\QOHˆˆÂ‚B\Ë›ÙÙÙ\‹‘XYÊ\ÚË›[Ý™YˆÚÚ\[™È
+Z\ÜÚ[™ÈÝ\QÊH‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹]K•\ÚÒQ
+JB‚B\™]\›‚‚_B‚ZYˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Â‚B\™]\›‚‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ]K•\ÚÒQ
+B‚ZYˆ\œˆOHš[\ÚÈOHš[Â‚B\™]\›‚‚_B‚\]Y]YYH]K”]Y]YY›Ü”Ý\QOHˆˆ	‰ˆY]K•ÒTYZ]Y‚[X[X[˜\œšY\ˆH\]Y]YY	‰ˆX[X[[Ý™SY™XÞXÛT[™[™Ê\ÚÊB‚\™\™\]Z\Ú]\ËÚÈHË›ØY\ÚÓ[Ý™YY™XÞXÛT™\™\]Z\Ú]\ÊÝ]K]Y]YYX[X[˜\œšY\ŠB‚ZYˆ[ÚÈÂ‚B\™]\›‚‚_B‚ZYˆ]Y]YYÂ‚BZYˆ\ÚË•ÛÜšÙ›ÝÔÝ\QOH]K•ÔÝ\Q\ÚË”]Y]YY›Ü”Ý\QOH]K”]Y]YY›Ü”Ý\Q\ÚË•ÒTYZ]YÂ‚BB\™]\›‚‚B_B‚BZYˆ\Ë™[œÝ\™T]Y]YY[Ý™Q^]\ØÜš\ÜŠÝ\ÚË]K‘œ›ÛTÝ\Q
+HÂ‚BB\™]\›‚‚B_B‚_H[ÙHYˆ\ÚË•ÛÜšÙ›ÝÔÝ\QOH]K•ÔÝ\QÂ‚BKËÈH[Ý™H]™[\ÈX›\ÚYY\ˆH\ÚÈÜš]KˆH™\^H›ÜˆB‚BKËÈ]\ˆ[Ý™H]\Ý›Ý™K\[ˆHÛ\ˆ\Ý[˜][ÛˆY™XÞXÛK‚‚B\™]\›‚‚_B‚ZYˆ]K‘œ›ÛTÝ\QOH]K•ÔÝ\QÂ‚B\Ë˜ÛX\“ÝÑ\ÚÔ™\Ý[YQ›Ü•\ÚÔÝ\
+Ý]K•\ÚÒQ]K‘œ›ÛTÝ\Q
+B‚_B‚\™\\™Y]ØZ][™ÔÝ\H™\™\]Z\Ú]\ÈOHš[	‰ˆ™\™\]Z\Ú]\ËœÙ\ÜÚ[ÛˆOHš[	‰‚‚B\Ëš\ÕÛÜšÜÜXÙSÛ›T™\\™Yš[X\žJÝ™\™\]Z\Ú]\ËœÙ\ÜÚ[ÛŠB‚ZYˆËœ]Y]YT›Û[Ý[Û›ØÚÙYžQ\[™[˜ÚY\Ê‚BXÝ\ÚË]K]Y]YYX[X[˜\œšY\‹™\™\]Z\Ú]\Ë™\\™Y]ØZ][™ÔÝ\‚JHÂ‚B\™]\›‚‚_B‚\]Y]YT›Û[Ý[Û•ÚÙ[ˆH]Y]YT›Û[Ý[Û“Y™XÞXÛUÚÙ[Š\ÚÊB‚ZYˆ]K”]Y]YT›Û[Ý[Ûˆ	‰ˆ\Ë˜ÛZ[S[Ý™Y›Û[Ý[ÛŠÝ\ÚË]K”Ý\˜[œÚ][Û’Q
+HÂ‚B\™]\›‚‚_B‚‚ZYˆ\]Y]YYÂ‚B\Ëœ›ØÙ\ÜÔ\™[Ú[™[ÛÛ\]Y›Ü•\›Z[˜[Ý\[Ý™JÝ]K•\ÚÒQ]K•ÔÝ\Q
+B‚_B‚‚\Ù\ÜÚ[Û›\ÜÑ[žHH]K”Ù\ÜÚ[Û’QOHˆˆ‚BJ™\\™Y]ØZ][™ÔÝ\	‰ˆ[Ù[Ë’\ÔÝ\Ú[•[˜›ØÚÙY[[
+\ÚÊJB‚KËÈ›ÈÙ\ÜÚ[ÛˆY]8 %ÚXÚÈYˆÙH™YYÈÜ™X]HÛ™HšXH]]Ë\Ý\ˆB‚KËÈÛÜšÜÜXÙK[Û›H™\\™Yš[X\žHÛˆH[™[™ÈY™\œ™YÝ\Ý[]ØZ]Â‚KËÈ]Èš\œÝÝ\[™›ÛÝÜÈHØ[YHY™\œ™Y[][˜Ú›Ý]K‚‚ZYˆÙ\ÜÚ[Û›\ÜÑ[žHÂ‚B\Ëš[™U\ÚÓ[Ý™YÚ]Ý]ØYYÙ\ÜÚ[ÛŠÝ]K\ÚË™\™\]Z\Ú]\Ë]Y]YYX[X[˜\œšY\ŠB‚B\™]\›‚‚_B‚‚ZYˆ™\™\]Z\Ú]\ÈOHš[	‰ˆ™\™\]Z\Ú]\ËœÙ\ÜÚ[ÛˆOHš[Â‚BKËÈH\™XÝ[Ý™HØ[ˆØ\œžHÛ™K\ÚÝ[žHÜ[ÛœÈÛˆH˜[œÚY[‚BKËÈX\šÙ\‹ˆÝ™\›^H[HÛÈH
+™K[ØYY
+H\™Ù]Ý\ÛÈHÜ™[˜\žB‚BKËÈÛ—Ù[\ˆ]\Y\ÈH™\Ù]›Ùš[K[™\[™Y[œÝXÝ[ÛœÈÂ‚BKËÈHÛÜNÈH\˜X›HÝ\\È™]™\ˆ]]]Yˆ]Y]YY
+›ÝY]YZ]Y
+B‚BKËÈ[šY\ÈY™\ˆÛÛœÝ[\[Ûˆ[[›Û[Ý[Û‹ÛÈÚÚ\[H\™K‚‚B]\™Ù]Ý\H™\™\]Z\Ú]\Ë\™Ù]Ý\‚BZYˆ\]Y]YYÂ‚BBZYˆ[Ý™SÜ[ÛœÈHËÛÜšÙ›ÝÓ[Ý™T[™[™ÓÜ[ÛœÊ\ÚÊNÈ[Ý™SÜ[ÛœÈOHš[	‰ˆ\™Ù]Ý\OHš[Â‚BBB]\™Ù]Ý\HÛÜšÙ›ÝÛ[Ý™K“Ý™\›^TÝ\
+\™Ù]Ý\[Ý™SÜ[ÛœÊB‚BBB\Ë˜ÛX\•ÛÜšÙ›ÝÓ[Ý™T[™[™ÊÝ\ÚË’Q
+B‚BB_B‚B_B‚B\Ëš[™U\ÚÓ[Ý™YÚ]ØYYÙ\ÜÚ[ÛŠÝ]K™\™\]Z\Ú]\ËœÙ\ÜÚ[Û‹™\™\]Z\Ú]\Ë™œ›ÛTÝ\\™Ù]Ý\X[X[˜\œšY\‹]Y]YT›Û[Ý[Û•ÚÙ[ŠB‚B\™]\›‚‚_B‚\Ëš[™U\ÚÓ[Ý™YÚ]˜\œšY\ŠÝ]KX[X[˜\œšY\‹]Y]YT›Û[Ý[Û•ÚÙ[ŠBŸB‚™[˜È
+È
+”Ù\šXÙJH[™U\ÚÓ[Ý™YÚ]Ý]ØYYÙ\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚Y]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]K‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\™\™\]Z\Ú]\È
+\ÚÓ[Ý™YY™XÞXÛT™\™\]Z\Ú]\Ë‚\]Y]YYX[X[˜\œšY\ˆ›ÛÛŠHÂ‚ZYˆ]Y]YYÂ‚BKËÈH\ÚÈÚ]Ý]HÙ\ÜÚ[Ûˆ\È›ÈÛÝ\˜ÙK\Ù\ÜÚ[ÛˆÚYHY™™XÝÂ‚BKËÈ[‹ˆ\œÚ\ÝHÛÛ\]Y›Ë[ÜÛÈ›Û[Ý[Ûˆ\È›Ý›ØÚÙYžB‚BKËÈH]Y]YY[[Ý™H˜\œšY\‹‚‚BZYˆËœ\œÚ\Ý]Y]YY[Ý™Q^]ÛÛ\][ÛŠÝ\ÚË’Q
+HÂ‚BB\Ë˜ÛX\“X[X[[Ý™SY™XÞXÛT[™[™ÊÝ\ÚË’Q
+B‚BB\Ë˜ÛÛ[YT]Y]YY[Ý™SY™XÞXÛJÝ\ÚË’Q]K‘œ›ÛTÝ\Q
+B‚B_B‚B\™]\›‚‚_B‚ZYˆX[X[˜\œšY\ˆÂ‚BZYˆËœ\œÚ\ÝX[X[[Ý™SY™XÞXÛPÛÛ\][ÛŠÝ\ÚË’Q
+HÂ‚BBZYˆ\œˆHË˜ÛÛ[YSX[X[[Ý™SY™XÞXÛJÝ\ÚË’Q
+NÈ\œˆOHš[Â‚BBB\Ë›ÙÙÙ\‹•Ø\›Š›X[X[[Ý™HY™XÞXÛHÛÛ[X][Ûˆ˜Z[Y‹‚BBBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚BB_B‚B_B‚B\™]\›‚‚_B‚ZYˆ™\™\]Z\Ú]\ÈOHš[	‰ˆ™\™\]Z\Ú]\Ë\™Ù]Ý\OHš[Â‚B\Ë˜]]ÔÝ\\ÚÑ›Ü“ØYYÝ\
+Ý\ÚË™\™\]Z\Ú]\Ë\™Ù]Ý\\ÚË›[Ý™Y‹]K”]Y]YT›Û[Ý[Û‹]K”Ý\˜[œÚ][Û’Q˜[ÙJB‚B\™]\›‚‚_B‚\Ëš[™U\ÚÓ[Ý™Y›ÔÙ\ÜÚ[ÛŠÝ]JBŸB‚‹ËÈ]Y]YT›Û[Ý[Û›ØÚÙYžQ\[™[˜ÚY\È™\ÜÈÚ]\ˆH[Ý™HÜˆ™YY\‚‹ËÈ›Û[Ý[Ûˆ[È[ˆYÙ[\Ý\Ý\]\ÝØZ]›Üˆ\ÚÈ\[™[˜ÚY\ËˆB‹ËÈØ]H[œÈ™Y›Ü™HH›Û[Ý[ÛˆX\šÙ\ˆ\ÈÛZ[YYÛÈH›ØÚÙYÜˆ[œ™XYX›B‹ËÈ\[™[˜ÞH™XY™\Ù\™\ÈYZ\ÜÚ[Û‹H›Û[Ý[Ûˆ\ØÜš\Ü‹[™B‹ËÈY™\œ™Y][˜Ú™\]Y\Ý›Üˆ™\^HÛ˜ÙH™\ÛÛ][ÛˆØ[ˆ›ØÙYYˆHÙ[Z[™B‹ËÈ›ØÚÈÚ]›ÈØ]™Y][˜Ú™\]Y\ÝÙ]\ÈHÝ\œ™[[žHÚ]Ý]‹ËÈ][˜Ú[™ÈÛÈH]\ˆY™XÞXÛHÝÙY\Ø[››Ý™\^H][ÈHÝ\ˆÜ™[˜\žB‹ËÈXÝ]™HÙ\ÜÚ[ÛœÈÙY\Z\ˆ^\Ý[™È›Ý][™ÎÈHÛÜšÜÜXÙK[Û›H™\\™Y‹ËÈš[X\žHÝ[\ÜÙ\È\ÈØ]H™Y›Ü™H]Èš\œÝÝ\‚™[˜È
+È
+”Ù\šXÙJH]Y]YT›Û[Ý[Û›ØÚÙYžQ\[™[˜ÚY\Ê‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚Y]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]K‚\]Y]YYX[X[˜\œšY\ˆ›ÛÛ‚\™\™\]Z\Ú]\È
+\ÚÓ[Ý™YY™XÞXÛT™\™\]Z\Ú]\Ë‚\™\\™Y]ØZ][™ÔÝ\›ÛÛŠH›ÛÛÂ‚ZYˆ\ÚÈOHš[]Y]YYX[X[˜\œšY\ˆÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ]K”]Y]YT›Û[Ý[ÛˆÂ‚BZYˆ]K”Ù\ÜÚ[Û’QOHˆˆ	‰ˆ\™\\™Y]ØZ][™ÔÝ\Â‚BB\™]\›ˆ˜[ÙB‚B_B‚_H[ÙHYˆ\™\\™Y]ØZ][™ÔÝ\Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ™\™\]Z\Ú]\ÈOHš[™\™\]Z\Ú]\Ë\™Ù]Ý\OHš[‚BH]ÛÜšÙ›ÝÛ[Ý™K”ÚÝ[]]ÔÝ\YÙ[
+™\™\]Z\Ú]\Ë\™Ù]Ý\š[
+HÂ‚B\™]\›ˆ˜[ÙB‚_B‚X›ØÚÙYØ]Q\œ›Ü™YHË™\[™[˜ÞP›ØÚÜÐ]]ÔÝ\
+Ý\ÚË’Q]™[Ë•\ÚÓ[Ý™Y
+B‚ZYˆX›ØÚÙYÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆYØ]Q\œ›Ü™YÂ‚B\ËœÙ]P›ØÚÙY]Y]YT›Û[Ý[Û•Ú]Ý]Y™\œ™YÝ\
+Ý\ÚË]K”Ý\˜[œÚ][Û’Q
+B‚_B‚\™]\›ˆYBŸB‚™[˜È\ÑY™\œ™Y][˜Ú™\]Y\Ý
+\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ[Ù[Ë’\ÔÝ\Ú[•[˜›ØÚÙY[[
+\ÚÊHÂ‚B\™]\›ˆYB‚_B‚\™XÛÜ™ÚÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^QY™\œ™Y][˜ÚKŠX\ÜÝš[™×Z[\™˜XÙ^ßJB‚ZYˆ[ÚÈÂ‚B\™]\›ˆ˜[ÙB‚_B‚\›Ùš[RQÈH™XÛÜ™È˜YÙ[Ü›Ùš[WÚY—KŠÝš[™ÊB‚\™]\›ˆ›Ùš[RQOHˆ‚ŸB‚‹ËÈ]Y]YT›Û[Ý[Û’\Ñ™YY\ˆ™\ÜÈÚ]\ˆH[™[™È›Û[Ý[ÛˆX\šÙ\ˆ\ØÜšX™\Â‹ËÈHÜ›ÜÜË\Ý\™YY\ˆ›Û[Ý[Û‹ˆØ[YK\Ý\›Û[Ý[ÛœÈÙY\HX\šÙ\ˆÛÝ\˜ÙB‹ËÈ\]X[ÈH\ÚÉÜÈÝ\œ™[Ý\‚™[˜È]Y]YT›Û[Ý[Û’\Ñ™YY\Š\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚\ÛÝ\˜ÙTÝ\QH]Y]YT›Û[Ý[Û”ÛÝ\˜ÙTÝ\
+\ÚÊB‚\™]\›ˆÛÝ\˜ÙTÝ\QOHˆˆ	‰ˆÛÝ\˜ÙTÝ\QOH\ÚË•ÛÜšÙ›ÝÔÝ\QŸB‚‹ËÈÛZ[T]Y]YT›Û[Ý[Û“X\šÙ\ˆÛZ[\ÈHÛ™K\ÚÝ›Û[Ý[ÛˆX\šÙ\ˆ›ÜˆH[žB‹ËÈ\È[]™\žHÝÛœËˆ™YY\ˆ›Û[Ý[ÛœÈ\ÙHH[›™Y˜[œÚ][ÛˆY[]HÛÂ‹ËÈ[ˆÛ\ˆ™\^HØ[››ÝÛÛœÝ[YHHX\šÙ\ˆ™\XÙYžHH™]Ù\ˆ[Ý™NÈØ[YK\Ý\‹ËÈ[™YØXÞHX\šÙ\œÈ™]Z[ˆZ\ˆ^\Ý[™ÈÙ^K[Û›HÛZ[HÙ[X[XÜË‚™[˜È
+È
+”Ù\šXÙJHÛZ[T]Y]YT›Û[Ý[Û“X\šÙ\ŠÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚË[]™\™Y[žRQ[
+H›ÛÛÂ‚ZYˆZ\Ô]Y]YT›Û[Ý[Û”[™[™Ê\ÚÊHÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ]Y]YT›Û[Ý[Û’\Ñ™YY\Š\ÚÊHÂ‚BY[žRQH]Y]YT›Û[Ý[Û”Ý[\Y[žRQ
+]Y]YT›Û[Ý[Û“Y™XÞXÛUÚÙ[Š\ÚÊJB‚BZYˆ[žRQOHÂ‚BBY[žRQH[]™\™Y[žRQ‚B_B‚B\™]\›ˆË˜ÛZ[S[Ý™Y›Û[Ý[ÛŠÝ\ÚË[žRQ
+B‚_B‚\™]\›ˆË˜ÛZ[U\ÚÑ]™[Y]Y]JÝ\ÚË[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™ÊBŸB‚‹ËÈ›ØÚÔ]Y]YT›Û[Ý[Û‘›Ü‘\[™[˜ÚY\ÈØ]\ÈHÙ\ÜÚ[Û›\ÜÈ›Û[Ý[Û‹ÜˆÛ™B‹ËÈÚÜÙHÛ›HXÝ]™HÙ\ÜÚ[Ûˆ\ÈHÛÜšÜÜXÙK[Û›H™\\™Yš[X\žK™Y›Ü™H]Â‹ËÈX\šÙ\ˆ\ÈÛZ[YYˆ]™]\›œÈHY™™XÝ]™HÙ\ÜÚ[Ûˆ[™™\ÜÈÚ]\ˆB‹ËÈ›Û[Ý[Ûˆ]\ÝÝÜ\™K‚™[˜È
+È
+”Ù\šXÙJH›ØÚÔ]Y]YT›Û[Ý[Û‘›Ü‘\[™[˜ÚY\Ê‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Y[]™\™Y[žRQ[‚X]]ÔÝ\ÛÜ™X]PÛZ[YY›ÛÛŠH
+
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹›ÛÛ
+HÂ‚\™\\™Y]ØZ][™ÔÝ\HËš\ÕÛÜšÜÜXÙSÛ›T™\\™Yš[X\žJÝÙ\ÜÚ[ÛŠB‚ZYˆ™\\™Y]ØZ][™ÔÝ\	‰ˆ[Ù[Ë’\ÔÝ\Ú[•[˜›ØÚÙY[[
+\ÚÊHÂ‚BKËÈHÛÜšÜÜXÙK[Û›H™\\™Yš[X\žH\È›ÝÝ\Y]Èš\œÝYÙ[\›‚‚BKËÈY]ˆ™X]]\ÈÙ\ÜÚ[Û›\ÜÈÛÈH[™[™ÈY™\œ™YÝ\Ø]\È™Y›Ü™B‚BKËÈÛZ[Z[™ÈH›Û[Ý[Ûˆ[™™]\Ù\ÈH™\\™Yš[X\žHÚ[ˆ[YÚX›K‚‚B\Ù\ÜÚ[ÛˆHš[‚_B‚ZYˆÙ\ÜÚ[ÛˆOHš[	‰ˆ\™\\™Y]ØZ][™ÔÝ\Â‚B\™]\›ˆÙ\ÜÚ[Û‹˜[ÙB‚_B‚X›ØÚÙYØ]Q\œ›Ü™YHË™\[™[˜ÞP›ØÚÜÐ]]ÔÝ\
+Ý\ÚË’Q\ÚËœ]Y]YWÜ›Û[ÝYŠB‚ZYˆX›ØÚÙYÂ‚B\™]\›ˆÙ\ÜÚ[Û‹˜[ÙB‚_B‚KËÈ›Û[Ý[ÛˆÛÛ›ÛÈÒTYZ\ÜÚ[Û‹›Ý\[™[˜ÞH™XY[™\ÜËˆÙY\B‚KËÈ›Û[Ý[ÛˆY™XÞXÛHÚÙ[ˆ[™Y™\œ™Y][˜Ú[[[XÝ›ÜˆHÙ[Z[™B‚KËÈY™\œ™YÝ\Üˆ[ˆ[œ™XYX›HØ]H™]žNÈH™X[›ØÚÈÚ]›ÈØ]™Y‚KËÈ™\]Y\ÝÙ]\ÈH[žHÚ]Ý]][˜Ú[™Ë‚‚ZYˆYØ]Q\œ›Ü™YÂ‚B\ËœÙ]P›ØÚÙY]Y]YT›Û[Ý[Û•Ú]Ý]Y™\œ™YÝ\
+Ý\ÚË[]™\™Y[žRQ
+B‚_B‚ZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚B\Ë™\ØØ\™]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q\ÚËœ]Y]YWÜ›Û[ÝYŠB‚_B‚\™]\›ˆÙ\ÜÚ[Û‹YBŸB‚™[˜È
+È
+”Ù\šXÙJHÙ]P›ØÚÙY]Y]YT›Û[Ý[Û•Ú]Ý]Y™\œ™YÝ\
+‚XÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚË[]™\™Y[žRQ[ŠHÂ‚ZYˆ\ÚÈOHš[Z\Ô]Y]YT›Û[Ý[Û”[™[™Ê\ÚÊH\ÑY™\œ™Y][˜Ú™\]Y\Ý
+\ÚÊHÂ‚B\™]\›‚‚_B‚ZYˆË˜ÛZ[T]Y]YT›Û[Ý[Û“X\šÙ\ŠÝ\ÚË[]™\™Y[žRQ
+HÂ‚BKËÈÛ™K\ÚÝ[Ý™HÜ[ÛœÈ™[Û™ÈÈHÙ]Y[žNÈX]š[™ÈHX\šÙ\‚‚BKËÈ™Z[™ÛÝ[™Z™XÝH™^Ü[Û™Y[Ý™HY\ˆ™XÛÝ™\žH\È›Ý[™Â‚BKËÈYÈ\Ü]Ú‚‚B\Ë˜ÛX\•ÛÜšÙ›ÝÓ[Ý™T[™[™ÊÝ\ÚË’Q
+B‚B\Ë›ÙÙÙ\‹‘XYÊ˜›ØÚÙY]Y]YH›Û[Ý[ÛˆÙ]YÚ]Ý]][˜Ú‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+JB‚_BŸB‚™[˜È
+È
+”Ù\šXÙJHÛZ[S[Ý™Y›Û[Ý[ÛŠÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚË[žRQ[
+H›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ[žRQÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆËÚÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™×NÈ[ÚÈÂ‚B\™]\›ˆ˜[ÙB‚_B‚XÛZ[Y\‹ÚÈHËœ™\ËŠ[\™˜XÙHÂ‚BPÛZ[T]Y]YT›Û[Ý[Û‘[žJÛÛ^ÛÛ^Ýš[™Ë[
+H
+›ÛÛ\œ›ÜŠB‚_JB‚ZYˆ[ÚÈÂ‚BZYˆ[žRQOHÂ‚BB\™]\›ˆË˜ÛZ[U\ÚÑ]™[Y]Y]JÝ\ÚË[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™ÊB‚B_B‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚË›[Ý™Yˆ™\ÜÚ]ÜžHØ[››ÝÛZ[HHÜXÚYšXÈ›Û[Ý[Ûˆ[žH‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+JB‚B\™]\›ˆ˜[ÙB‚_B‚XÛZ[YY\œˆHÛZ[Y\‹ÛZ[T]Y]YT›Û[Ý[Û‘[žJÝ\ÚË’Q[žRQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚË›[Ý™Yˆ˜Z[YÈÛZ[H›Û[Ý[Ûˆ[žH‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚_B‚\™]\›ˆ\œˆOHš[	‰ˆÛZ[YYŸB‚‹ËÈÛÜšÙ›ÝÓ[Ý™T[™[™ÓÜ[ÛœÈXÛÙ\ÈHÛ™K\ÚÝ[žHÜ[ÛœÈØ\œšYYÛˆB‹ËÈ\ÚÉÜÈ˜[œÚY[ÛÜšÙ›Ý×Û[Ý™WÜ[™[™ÈX\šÙ\‹ˆ]™]\›œÈš[Ú[ˆ›ÈX\šÙ\‚‹ËÈ\È™\Ù[ÜˆH^[ØY\È[\HÜˆ[™XÛÙX›H
+[ˆÜ™[˜\žH[Ý™JK‚™[˜È
+È
+”Ù\šXÙJHÛÜšÙ›ÝÓ[Ý™T[™[™ÓÜ[ÛœÊ\ÚÈ
+›[Ù[Ë•\ÚÊH
+ÛÜšÙ›ÝÛ[Ý™K‘[žSÜ[ÛœÈÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆš[‚_B‚\˜]ËÚÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^UÛÜšÙ›ÝÓ[Ý™T[™[™×B‚ZYˆ[ÚÈÂ‚B\™]\›ˆš[‚_B‚[X\šÙ\‹ÚÈH˜]ËŠX\ÜÝš[™×Z[\™˜XÙ^ßJB‚ZYˆ[ÚÈÂ‚B\™]\›ˆš[‚_B‚Y[˜ÛÙYÈHX\šÙ\–ÝÛÜšÙ›ÝÓ[Ý™SX\šÙ\“Ü[ÛœÒÙ^WKŠÝš[™ÊB‚ZYˆ[˜ÛÙYOHˆˆÂ‚B\™]\›ˆš[‚_B‚[Ü[ÛœË\œˆHÛÜšÙ›ÝÛ[Ý™K‘XÛÙQ[žSÜ[ÛœÒ”ÓÓŠ×Xž]J[˜ÛÙY
+JB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈXÛÙHÛÜšÙ›ÝÈ[Ý™HÜ[ÛœÈX\šÙ\ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[‚_B‚\™]\›ˆÜ[ÛœÂŸB‚‹ËÈÛÛœÝ[YRYUÛÜšÙ›ÝÓ[Ý™H™XYÈ[™ÛX\œÈH[™[™È[Ý™HX\šÙ\ˆ]\ÚÜÈÂ‹ËÈ[™YNˆÚÚ\ÜÝ\Ü›Û\Ú]›È[œÝXÝ[ÛœËˆ]\ÈHÝ\Z[™\[™[‹ËÈ›Ü›HÙˆHÝ\™\ÜÚ[ÛˆÚXÚË\ÙYÚ[ˆH\Ý[˜][ÛˆÝ\Ø[››Ý™H™XY‚™[˜È
+È
+”Ù\šXÙJHÛÛœÝ[YRYUÛÜšÙ›ÝÓ[Ý™JÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚[Ü[ÛœÈHËÛÜšÙ›ÝÓ[Ý™T[™[™ÓÜ[ÛœÊ\ÚÊB‚ZYˆÜ[ÛœÈOHš[[Ü[ÛœË”ÚÚ\Ý\›Û\Ýš[™ÜË•š[TÜXÙJÜ[ÛœË’[œÝXÝ[ÛœÊHOHˆˆÂ‚B\™]\›ˆ˜[ÙB‚_B‚\Ë˜ÛX\•ÛÜšÙ›ÝÓ[Ý™T[™[™ÊÝ\ÚË’Q
+B‚\™]\›ˆYBŸB‚‹ËÈÛX\•ÛÜšÙ›ÝÓ[Ý™T[™[™È™[[Ý™\ÈH˜[œÚY[X\šÙ\ˆÛ˜ÙHH\™Ù][žB‹ËÈ\È™Y[ˆ\Ü]ÚYˆHZ\ÜÚ[™ÈX\šÙ\ˆ\ÈH›Ë[ÜˆHÜ[ÛœÈ\™H[™XYB‹ËÈØ\\™YžHHØ[\ˆ
+Ý™\›ZYÝ\Üˆ™XYY˜[YJH™Y›Ü™H\È[œË‚™[˜È
+È
+”Ù\šXÙJHÛX\•ÛÜšÙ›ÝÓ[Ý™T[™[™ÊÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊHÂ‚ZYˆË\œˆHËœ™\Ë”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^UÛÜšÙ›ÝÓ[Ý™T[™[™ÊNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆÛÜšÙ›ÝÈ[Ý™H[™[™ÈX\šÙ\ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚™[˜È
+È
+”Ù\šXÙJHØY\ÚÓ[Ý™YY™XÞXÛT™\™\]Z\Ú]\Ê‚XÝÛÛ^ÛÛ^‚Y]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]K‚\]Y]YY›ÛÛ‚[X[X[˜\œšY\ˆ›ÛÛŠH
+
+\ÚÓ[Ý™YY™XÞXÛT™\™\]Z\Ú]\Ë›ÛÛ
+HÂ‚ZYˆ\]Y]YY	‰ˆY]K”]Y]YT›Û[Ý[Ûˆ	‰ˆ[X[X[˜\œšY\ˆÂ‚B\™]\›ˆš[YB‚_B‚\™\™\]Z\Ú]\ÈH	\ÚÓ[Ý™YY™XÞXÛT™\™\]Z\Ú]\ÞßB‚ZYˆ]K”]Y]YT›Û[Ý[ÛˆX[X[˜\œšY\ˆÂ‚B]\™Ù]Ý\ÚÈHË›ØY\ÚÓ[Ý™Y›Û[Ý[Û•\™Ù]
+Ý]JB‚BZYˆ[ÚÈÂ‚BB\™]\›ˆš[˜[ÙB‚B_B‚B\™\™\]Z\Ú]\Ë\™Ù]Ý\H\™Ù]Ý\‚_B‚ZYˆ]K”Ù\ÜÚ[Û’QOHˆˆÂ‚B\™]\›ˆ™\™\]Z\Ú]\ËYB‚_B‚\Ù\ÜÚ[Û‹œ›ÛTÝ\ÚÈHË›ØY\ÚÓ[Ý™YÙ\ÜÚ[Û”™\™\]Z\Ú]\ÊÝ]JB‚ZYˆ[ÚÈÂ‚B\™]\›ˆš[˜[ÙB‚_B‚\™\™\]Z\Ú]\ËœÙ\ÜÚ[ÛˆHÙ\ÜÚ[Û‚‚\™\™\]Z\Ú]\Ë™œ›ÛTÝ\Hœ›ÛTÝ\‚\™]\›ˆ™\™\]Z\Ú]\ËYBŸB‚™[˜È
+È
+”Ù\šXÙJHØY\ÚÓ[Ý™Y›Û[Ý[Û•\™Ù]
+ÝÛÛ^ÛÛ^]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]JH
+
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\›ÛÛ
+HÂ‚]\™Ù]Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+Ý]K•ÔÝ\Q
+B‚ZYˆ\œˆOHš[\™Ù]Ý\OHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚË›[Ý™Yˆ˜Z[YÈØY›Û[Ý[Ûˆ\™Ù]Ý\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹]K•\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹]K•ÔÝ\Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[˜[ÙB‚_B‚\™]\›ˆ\™Ù]Ý\YBŸB‚™[˜È
+È
+”Ù\šXÙJHØY\ÚÓ[Ý™YÙ\ÜÚ[Û”™\™\]Z\Ú]\Ê‚XÝÛÛ^ÛÛ^‚Y]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]KŠH
+
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\›ÛÛ
+HÂ‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝ]K”Ù\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Ù\ÜÚ[ÛˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚË›[Ý™Yˆ˜Z[YÈØYY™XÞXÛHÙ\ÜÚ[Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹]K•\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹]K”Ù\ÜÚ[Û’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[š[˜[ÙB‚_B‚Yœ›ÛTÝ\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+Ý]K‘œ›ÛTÝ\Q
+B‚ZYˆ\œˆOHš[œ›ÛTÝ\OHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚË›[Ý™Yˆ˜Z[YÈØYY™XÞXÛHÛÝ\˜ÙHÝ\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹]K•\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹]K‘œ›ÛTÝ\Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[š[˜[ÙB‚_B‚\™]\›ˆÙ\ÜÚ[Û‹œ›ÛTÝ\YBŸB‚‹ËÈ[™U\ÚÓ[Ý™Y›ÔÙ\ÜÚ[Ûˆ[™\ÈHØ\ÙHÚ\™HH\ÚÈ\È[Ý™Y]\È›ÈÙ\ÜÚ[Û‹‚‹ËÈYˆH\™Ù]Ý\\È]]×ÜÝ\ØYÙ[]Ü™X]\ÈHÙ\ÜÚ[Ûˆ[™Ý\ÈHYÙ[‹ËÈ\Ú[™ÈYÙ[Ù^XÝ]Üˆ›Ùš[HQÈœ›ÛHH\ÚÉÜÈY]Y]K‚™[˜È
+È
+”Ù\šXÙJH[™U\ÚÓ[Ý™Y›ÔÙ\ÜÚ[ÛŠÝÛÛ^ÛÛ^]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]JHÂ‚\Ë˜]]ÔÝ\\ÚÑ›Ü”Ý\
+Ý]K•\ÚÒQ]K•ÔÝ\Q\ÚË›[Ý™Y‹]K”Ý\˜[œÚ][Û’Q˜[ÙJBŸB‚™[˜È
+È
+”Ù\šXÙJH[™U\ÚÔ]Y]YT›Û[ÝY
+ÝÛÛ^ÛÛ^]HØ]Ú\‹•\ÚÑ]™[]JHÂ‚\Ëš[™U\ÚÔ]Y]YT›Û[ÝYÚ]]]ÔÝ\ÛÜ™X]PÛZ[YY
+Ý]K˜[ÙJBŸB‚‹ËÈØY]Y]YT›Û[ÝY\ÚÐ[™\™Ù]Ý\ØYÈ[™˜[Y]\ÈH\ÚÈ[™]Â‹ËÈÝ\œ™[ÛÜšÙ›ÝÈÝ\›ÜˆH\ÚËœ]Y]YWÜ›Û[ÝY[]™\žK™]\›š[™Â‹ËÈÚÏY˜[ÙH›Üˆ]™\žHÛÛ™][Ûˆ[™\ˆÚXÚH]™[ÚÝ[™H›ÜY‹ËÈ
+ØY˜Z[\™K›ÈÛ™Ù\ˆ]Y]YYØYZ]YÜˆHX[X[[Ý™HÝ[ZYY›YÚ
+K‚™[˜È
+È
+”Ù\šXÙJHØY]Y]YT›Û[ÝY\ÚÐ[™\™Ù]Ý\
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊH
+
+›[Ù[Ë•\ÚË
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\›ÛÛ
+HÂ‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚËœ]Y]YWÜ›Û[ÝYˆ˜Z[YÈØY\ÚÈ‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[š[˜[ÙB‚_B‚ZYˆ\ÚË”]Y]YY›Ü”Ý\QOHˆˆ]\ÚË•ÒTYZ]YÂ‚B\™]\›ˆš[š[˜[ÙB‚_B‚ZYˆ]Y]YY[Ý™Q^][™[™Ê\ÚÊHX[X[[Ý™SY™XÞXÛT[™[™Ê\ÚÊHÂ‚BKËÈHX[X[[Ý™H\È›Ýš[š\ÚY]ÈY™XÞXÛHY]‚‚BKËÈÙY\H›Û[Ý[ÛˆÚÙ[ˆ\˜X›NÈÛÝ\˜ÙKY^]ÛÛ\][ÛˆÚ[šYÙÙ\‚‚BKËÈ]Y]YH™XÛÛ˜Ú[X][Ûˆ[™™]žH\Ý[˜][Ûˆ[žK‚‚B\™]\›ˆš[š[˜[ÙB‚_B‚ZYˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚËœ]Y]YWÜ›Û[ÝYˆÛÜšÙ›ÝÈÝ\ÛÚÝ\[˜]˜Z[X›H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\”Ýš[™ÊœÝ\ÚY‹\ÚË•ÛÜšÙ›ÝÔÝ\Q
+JB‚B\™]\›ˆš[š[˜[ÙB‚_B‚]\™Ù]Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+Ý\ÚË•ÛÜšÙ›ÝÔÝ\Q
+B‚ZYˆ\œˆOHš[\™Ù]Ý\OHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚËœ]Y]YWÜ›Û[ÝYˆ˜Z[YÈØY\™Ù]Ý\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\”Ýš[™ÊœÝ\ÚY‹\ÚË•ÛÜšÙ›ÝÔÝ\Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[š[˜[ÙB‚_B‚\™]\›ˆ\ÚË\™Ù]Ý\YBŸB‚‹ËÈ[™U\ÚÔ]Y]YT›Û[ÝYÚ]]]ÔÝ\ÛÜ™X]PÛZ[YY\È[™U\ÚÔ]Y]YT›Û[ÝY	ÜÂ‹ËÈ[\[Y[][Û‹\˜[Y]\š^™YžHÚ]\ˆHØ[\ˆ[™XYHÛZ[YY‹ËÈY]RÙ^P]]ÔÝ\ÛÜ™X]H›Üˆ\È][˜Ú][\
+ÙYB‹ËÈÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú
+Kˆ]]ÔÝ\\ÚÑ›Ü”Ý\	ÜÈ]Y]YK\›Û[Ý[Û‚‹ËÈ™Y\™XÝØ[È\È\™XÝHÛÈHÜ™X]K][YHÜZ[ˆ][™U\ÚÐÜ™X]Y‹ËÈ[™XYHÛZ[YYØ\œšY\È›ÝYÚ›Û[Ý[Ûˆ[œÝXYÙˆ™Z[™ÈÚ[[B‹ËÈ›ÜYÈ]™\žHÝ\ˆØ[\ˆÛÙ\È›ÝYÚ[™U\ÚÔ]Y]YT›Û[ÝY[™\ÜÙ\Â‹ËÈ˜[ÙK‚‹ËÂ‹ËÛ›Û[˜ÞXÛÜËÈ]Y]YH›Û[Ý[Ûˆ\È[™\[™[\ÚË\[™[˜ÞKÙ\ÜÚ[Û‹[™ÚÙ[ˆ™XÛÝ™\žHÝ]\Â™[˜È
+È
+”Ù\šXÙJH[™U\ÚÔ]Y]YT›Û[ÝYÚ]]]ÔÝ\ÛÜ™X]PÛZ[YY
+ÝÛÛ^ÛÛ^]HØ]Ú\‹•\ÚÑ]™[]K]]ÔÝ\ÛÜ™X]PÛZ[YY›ÛÛ
+HÂ‚\™\ÝÜ™PÜ™X]R[[H[˜Ê
+HÂ‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ]K•\ÚÒQ\ÚËœ]Y]YWÜ›Û[ÝYŠB‚B_B‚_B‚]\ÚË\™Ù]Ý\ÚÈHË›ØY]Y]YT›Û[ÝY\ÚÐ[™\™Ù]Ý\
+Ý]K•\ÚÒQ
+B‚ZYˆ[ÚÈÂ‚B\™\ÝÜ™PÜ™X]R[[
+
+B‚B\™]\›‚‚_B‚ZYˆ\œˆHËœÞ[˜Õ\ÚÔÝ]Q›Ü”]Y]YT›Û[Ý[ÛŠÝ\ÚË\™Ù]Ý\
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚËœ]Y]YWÜ›Û[ÝYˆ˜Z[YÈÞ[˜Ú›Ûš^™H\ÚÈÝ]H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™\ÝÜ™PÜ™X]R[[
+
+B‚B\™]\›‚‚_B‚\Ù\ÜÚ[Û‹Ù\ÜÚ[Û‘\œˆHËœ™\Ë‘Ù]XÝ]™U\ÚÔÙ\ÜÚ[ÛžU\ÚÒQ
+Ý\ÚË’Q
+B‚ZYˆ\œ›ÜœË’\ÊÙ\ÜÚ[Û‘\œ‹[Ù[Ë‘\œ•\ÚÔÙ\ÜÚ[Û“›Ý›Ý[™
+HÂ‚BKËÈ]Y]YY\ÚÜÈ[X™\˜][H]™H›ÈÙ\ÜÚ[Ûˆ[[›Û[Ý[Û‹ˆÛÛ[YB‚BKËÈ[ÈH›Ë\Ù\ÜÚ[Ûˆ\Ý[˜][Û‹Y[žH]ÛÈY™\œ™Y]]Ë\Ý\Ø[ˆ[‹‚‚B\Ù\ÜÚ[ÛˆHš[‚B\Ù\ÜÚ[Û‘\œˆHš[‚_B‚ZYˆÙ\ÜÚ[Û‘\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚËœ]Y]YWÜ›Û[ÝYˆ˜Z[YÈØYXÝ]™HÙ\ÜÚ[Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠÙ\ÜÚ[Û‘\œŠJB‚B\™\ÝÜ™PÜ™X]R[[
+
+B‚B\™]\›‚‚_B‚\Ù\ÜÚ[Û‹›ØÚÙYHË˜›ØÚÔ]Y]YT›Û[Ý[Û‘›Ü‘\[™[˜ÚY\Ê‚BXÝ\ÚËÙ\ÜÚ[Û‹]K”Ý\˜[œÚ][Û’Q]]ÔÝ\ÛÜ™X]PÛZ[YY
+B‚ZYˆ›ØÚÙYÂ‚B\™]\›‚‚_B‚KËÈ™XYHÛÝ\˜ÙH\ØÜš\Üˆ™Y›Ü™HÛZ[Z[™ÈHÛ™K\ÚÝ›Û[Ý[ÛˆÚÙ[‹‚‚KËÈHÛZ[H™[[Ý™\ÈHX\šÙ\ˆ\˜X›H[™H™\ÜÚ]ÜžH[\[Y[][ÛˆX^B‚KËÈ™]\›ˆHœ™\ÚHX]\šX[^™Y\ÚÈÛˆH]\ˆ™XYÈÛÝ\˜ÙHÝÛ™\œÚ\]\Ý‚KËÈ™HØ\\™YÚ[H\È[]™\žHÝ[ÝÛœÈH\ØÜš\Ü‹‚‚\ÛÝ\˜ÙTÝ\ÛÝ\˜ÙQ\œˆHË›ØY]Y]YT›Û[Ý[Û”ÛÝ\˜ÙTÝ\
+Ý\ÚÊB‚ZYˆÛÝ\˜ÙQ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚËœ]Y]YWÜ›Û[ÝYˆ˜Z[YÈØYÛÝ\˜ÙHÝ\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠÛÝ\˜ÙQ\œŠJB‚B\™\ÝÜ™PÜ™X]R[[
+
+B‚B\™]\›‚‚_B‚\]Y]YT›Û[Ý[Û•ÚÙ[ˆH]Y]YT›Û[Ý[Û“Y™XÞXÛUÚÙ[Š\ÚÊB‚ZYˆ\Ë˜ÛZ[T]Y]YT›Û[Ý[Û“X\šÙ\ŠÝ\ÚË]K”Ý\˜[œÚ][Û’Q
+HÂ‚B\™\ÝÜ™PÜ™X]R[[
+
+B‚B\™]\›‚‚_B‚ZYˆ™[[Ý™\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠNÈÚÈÂ‚BWËÈH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚË’Q[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^]ÛÛ\]Y
+B‚_B‚\Ëœ›ØÙ\ÜÔ\™[Ú[™[ÛÛ\]Y›Ü•\›Z[˜[Ý\[Ý™JÝ\ÚË’Q\™Ù]Ý\’Q
+B‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚BKËÈHÒT\]Y]YYÜ[Û™Y[Ý™H\œÚ\ÝÈ]ÈÛ™K\ÚÝÜ[ÛœÈÛˆB‚BKËÈ˜[œÚY[X\šÙ\ˆ\š[™ÈY™\œ™YYZ\ÜÚ[Ûˆ›ÜˆÛÛœÝ[\[Ûˆ\™KÛ˜ÙB‚BKËÈYZ\ÜÚ[ÛˆÛX\œËˆÝ™\›^H[HÛÈHÛÜHÙˆH\˜X›HÝ\ÛÂ‚BKËÈHÛ—Ù[\ˆ]\Y\ÈH™\Ù]›Ùš[K[™\[™Y‚BKËÈ[œÝXÝ[ÛœÎÈH\˜X›HÝ\\È™]™\ˆ]]]YˆÛX\ˆHX\šÙ\ˆÛÂ‚BKËÈHÜ[ÛœÈ\™H\YY^XÝHÛ˜ÙH[™Ø[››ÝÝ˜[™[™›ØÚÈB‚BKËÈ]\ˆÜ[Û™Y[Ý™H
+\ÚËÜÙ\šXÙH™Z™XÝÈH™]ÈÜ[Û™Y[Ý™HÚ[HB‚BKËÈX\šÙ\ˆ\È™\Ù[
+K‚‚BY[žTÝ\H\™Ù]Ý\‚BZYˆ[Ý™SÜ[ÛœÈHËÛÜšÙ›ÝÓ[Ý™T[™[™ÓÜ[ÛœÊ\ÚÊNÈ[Ý™SÜ[ÛœÈOHš[Â‚BBY[žTÝ\HÛÜšÙ›ÝÛ[Ý™K“Ý™\›^TÝ\
+\™Ù]Ý\[Ý™SÜ[ÛœÊB‚BB\Ë˜ÛX\•ÛÜšÙ›ÝÓ[Ý™T[™[™ÊÝ\ÚË’Q
+B‚B_B‚BY[žRQHËœ]Y]YT›Û[Ý[Û‘[žRQ
+Ý\ÚË’Q]K”Ý\˜[œÚ][Û’Q]Y]YT›Û[Ý[Û•ÚÙ[ŠB‚BYÛÈ[˜Ê
+HÂ‚BBZYˆ\œˆHË™š[˜[^™TÝ\[\ŠÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+K\ÚË’QÙ\ÜÚ[Û‹’Q[žTÝ\\ÚË‘\ØÜš\[Û‹[žTÝ\’\ÓÛ‘[\XÝ[ÛŠÙ›[Ù[Ë“Û‘[\]]ÔÝ\YÙ[
+KÛÝ\˜ÙTÝ\[žRQ
+NÈ\œˆOHš[Â‚BBB\Ëœ™\ÝÜ™U\ÚÓY™XÞXÛUÚÙ[ŠÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+K\ÚË’Q[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™Ë]Y]YT›Û[Ý[Û•ÚÙ[‹\ÚËœ]Y]YWÜ›Û[ÝYŠB‚BBBZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BBBB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+K\ÚË’Q\ÚËœ]Y]YWÜ›Û[ÝYŠB‚BBB_B‚BBB\™]\›‚‚BB_B‚BBZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BBB\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]JÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+K\ÚË’Q\ÚËœ]Y]YWÜ›Û[ÝYŠB‚BB_B‚BBZYˆË›Û•\ÚÔ]Y]YT›Û[Ý[Û‘[žPÛÛ\]HOHš[Â‚BBB\Ë›Û•\ÚÔ]Y]YT›Û[Ý[Û‘[žPÛÛ\]J
+B‚BB_B‚B_J
+B‚B\™]\›‚‚_B‚\Ë˜]]ÔÝ\\ÚÑ›Ü“ØYYÝ\
+Ý\ÚË\™Ù]Ý\\ÚËœ]Y]YWÜ›Û[ÝY‹YK]K”Ý\˜[œÚ][Û’Q]]ÔÝ\ÛÜ™X]PÛZ[YY
+BŸB‚‹ËÈ[™U\ÚÐÜ™X]Y]ÈH\ÚÈ]\ÈÜ™X]Y\™XÝHÛÈHÝ\ÚÜÙB‹ËÈÛ—Ù[\ˆØ\œšY\È]]×ÜÝ\ØYÙ[XÝX[H][˜Úˆ]™\žHÝ\ˆšYÙÙ\‚‹ËÈ]™XXÚ\È]]ÔÝ\\ÚÑ›Ü”Ý\™\™\Ù[ÈH\ÚÈS•T’S‘ÈHÝ\šXHB‹ËÈ˜[œÚ][Ûˆ
+\ÚË›[Ý™Y\ÚËœ]Y]YWÜ›Û[ÝY\[™[˜ÞH™\ÛÛ][ÛŠNÈB‹ËÈœ™\ÚHÜ™X]Y\ÚÈ[\œÈ]ÈÝ\Ý\ÛË]›Ý[™È]˜[X]Y‹ËÈÛ—Ù[\ˆ›Üˆ]™Y›Ü™H\È[™\ˆ^\ÝY‚‹ËÂ‹ËÈHÝX\™\ÈHÔÒUU‘HÜZ[ˆ
+[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[[
+K›Ý[‚‹ËÈXœÙ[˜ÙHÚXÚËˆ[ˆX\›Y\ˆ™\œÚ[Ûˆ][˜ÚY[›\ÜÈH\ÚÈØ\œšYY‹ËÈY]RÙ^QY™\œ™Y][˜Ú™X][™È]™\žHÝ\ˆXœÙ[˜ÙH\È››È][˜ÚÜ[š[Û‹‹ËÈX\ÙH]]Ë\Ý\ˆ8 %]‘TÕÓPÔÕÔÈÜ™X]\ÈÚ]Ý]Ý\ØYÙ[Ü‚‹ËÈ™\\™WÜÙ\ÜÚ[Ûˆ™]™\ˆÙ]]Ù^HZ]\‹ÛÈH\ÚÈ^XÚ]HÜ™X]Y‹ËÈÚ]Ý]H][˜Ú™\]Y\ÝÛÝ]]Ë\Ý\Y[ž]Ø^Kˆ™\]Z\š[™È[ˆ^XÚ]‹ËÈY]RÙ^P]]ÔÝ\ÛÜ™X]HX\šÙ\ˆYX[œÈÛ›HH›ÙXÙ\ˆ]XÝX[HØ[Â‹ËÈÜ™X]K][YHÛ—Ù[\ˆ]˜[X][ÛˆÙ]È]
+Ù^NˆÜ™X]SÙ™šXÙU\ÚÒ[•ÛÜšÙ›ÝË‹ËÈ›ÜˆX]\šX[^™YX]žK\›Ý][™H[œÊNÈ]™\žHÝ\ˆ›ÙXÙ\‰ÜÈÚ[[˜ÙH\Â‹ËÈY^XÝH\È™Y›Ü™K‚‹ËÂ‹ËÈÙ™šXÙH\ÚÜÈ
+\ÚË’\Ñœ›ÛSÙ™šXÙJH\™H^ÛYY]™[ˆÚ[ˆÜY[ŽˆB‹ËÈÙ™šXÙHÝXœØÜšX™\‰ÜÈÝÛˆ\ÚË˜Ü™X]Y[™\ˆ[™XYH]Y]Y\ÈH[ˆ›Ü‚‹ËÈ]™\žHÙ™šXÙH\ÚÈ\Ú[™ÈHY™™\™[Y[\Ý[˜ÞHÙ^H[‚‹ËÈ]]ÔÝ\Ù™šXÙU\ÚÑ›Ü“ØYYÝ\	ÜËÛÈ›Ýš\š[™ÈÛÝ[ÝX›K\]Y]YHB‹ËÈØ[YH\ÚËˆ›ÈÝ\œ™[ÜZ[ˆ›ÙXÙ\ˆÜ™X]\ÈÙ™šXÙH\ÚÜÈ8 %X]žB‹ËÈ›Ý][™\È\™H™]™\ˆ\Ñœ›ÛSÙ™šXÙH8 %]H^Û\Ú[Ûˆ\È^XÚ]˜]\‚‹ËÈ[ˆ[˜ÚY[[Ûˆ]›Û‹[Ý™\›\‚‹ËÂ‹ËÈ›ÈY]RÙ^QY™\œ™Y][˜ÚÚXÚÈ\È™YYY\™Nˆ™\ÜÚ]ÜžKÜ™X]U\ÚÂ‹ËÈ[˜ÛÛ™][Û˜[HÛX\œÈ]Ù^H
+[Ù[Ë‘›ÜÒTY™\œ™Y][˜Ú
+H›Üˆ[žB‹ËÈ\ÚÈYZ]Y\™XÝHÛÈHÝ\ÚXÚ\È]™\žH\ÚÈ\È[™\‚‹ËÈš\™\È›Üˆ8 %Hœ™\Ú\ÚÈ[™È\™H™XÚ\Ù[H™XØ]\ÙH]Ø\Û‰Ý]Y]YY‚‹ËÈH\ÚÈ]TÈ]Y]YY
+]Y]YY›Ü”Ý\QOHˆŠHÙY\ÈHÙ^K]‹ËÈ]]ÔÝ\\ÚÑ›Ü”Ý\	ÜÈÝÛˆXY[™ÈÚXÚÈ[™XYH™]\›œÈ™Y›Ü™HÚ[™Â‹ËÈ[ž][™ÈÚ]]ˆZ]\ˆØ^HHÙ^HØ[ˆ™]™\ˆÚ[™ÙH\È[™\‰ÜÂ‹ËÈÝ]ÛÛYKÛÈÚXÚÚ[™È]\™HÛÝ[™HXYÛÙK‚‹ËÂ‹ËÈHÜZ[ˆ]Ù[ˆ\ÈÛZ[YY™Y›Ü™H][˜Ú[™ËHØ[YHÛ™K\ÚÝ]ÚÙ[‚‹ËÈ]\›ˆ\ÙY›ÜˆY]RÙ^T]Y]YT›Û[Ý[Û”[™[™ËˆHÛZ[H[ÛÈÜš]\ÈB‹ËÈ\˜X›H[‹Y›YÚX\šÙ\ˆ™Y›Ü™H™[[Ýš[™ÈH[[ÛÈH›ØÙ\ÜÈ^]‹ËÈØ[››Ý\˜\ÙHH\Ý™XÛÝ™\žHÚYÛ˜[ˆÛ›HH[]™\žH]Ú[œÈB‹ËÈØØ[[™]X˜\ÙHÝÛ™\œÚ\[™[Ù™ˆ›ØÙYYË‚™[˜È
+È
+”Ù\šXÙJH[™U\ÚÐÜ™X]Y
+ÝÛÛ^ÛÛ^]HØ]Ú\‹•\ÚÑ]™[]JHÂ‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ]K•\ÚÒQ
+B‚ZYˆ\œˆOHš[\ÚÈOHš[Â‚BZYˆ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š\ÚË˜Ü™X]Yˆ˜Z[YÈØY\ÚÈ‹˜\”Ýš[™Ê\Ú×ÚY‹]K•\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B_B‚B\™]\›‚‚_B‚ZYˆX]]ÔÝ\ÛÜ™X]PXÝ[Û˜X›J\ÚÊHÂ‚B\™]\›‚‚_B‚\Ù\ÜÚ[ÛœË\œˆHËœ™\Ë“\Ý\ÚÔÙ\ÜÚ[ÛœÊÝ\ÚË’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚË˜Ü™X]Yˆ˜Z[YÈÚXÚÈ^\Ý[™ÈÙ\ÜÚ[ÛœÈ‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ[ŠÙ\ÜÚ[ÛœÊHˆÂ‚B\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[Ë•\ÚÐÜ™X]Y
+B‚B\™]\›‚‚_B‚ZYˆ™\Ý[HË˜ÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú
+Ý\ÚË˜[ÙJNÈ™\Ý[OH]]ÔÝ\ÛÜ™X]PÛZ[SÝÛ™YÂ‚B\™]\›‚‚_B‚KËÈØ\œžHÝÛ™\œÚ\[ÈH][˜Ú][\ÛÈHÝ\\ÚÈ˜Z[\™H™Y›Ü™HB‚KËÈ\˜X›HÙ\ÜÚ[Ûˆ^\ÝÈØ[ˆ™\ÝÜ™HH[[
+ÙYB‚KËÈ[™P]]ÔÝ\˜Z[\™JK‚‚\Ë˜]]ÔÝ\\ÚÑ›Ü”Ý\
+Ý\ÚË’Q\ÚË•ÛÜšÙ›ÝÔÝ\Q]™[Ë•\ÚÐÜ™X]Y]K”Ý\˜[œÚ][Û’QYJBŸB‚™[˜È
+È
+”Ù\šXÙJHÛZ[U\ÚÑ]™[Y]Y]JÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÙ^HÝš[™ÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆËX\šÙYH\ÚË“Y]Y]VÚÙ^WNÈ[X\šÙYÂ‚BKËÈÛ™K\ÚÝY™XÞXÛH]™[È\ÙHY]Y]H™[[Ý˜[\ÈZ\ˆÛZ[Kˆ]Â‚BKËÈXœÙ[˜ÙHYX[œÈ[›Ý\ˆ[]™\žH[™XYHÛZ[YYH]™[‚‚B\™]\›ˆ˜[ÙB‚_B‚\™[[Ý™\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠB‚ZYˆ[ÚÈÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚÈY™XÞXÛH]™[Ø[››Ý™HÛZ[YYˆ™\ÜÚ]ÜžHXÚÜÈY]Y]KZÙ^H™[[Ý˜[‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\”Ýš[™Ê›Y]Y]WÚÙ^H‹Ù^JJB‚B\™]\›ˆ˜[ÙB‚_B‚XÛZ[YY\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚË’QÙ^JB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛZ[H\ÚÈY™XÞXÛH]™[‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\”Ýš[™Ê›Y]Y]WÚÙ^H‹Ù^JK˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙB‚_B‚\™]\›ˆÛZ[YYŸB‚™[˜È
+È
+”Ù\šXÙJH™\ÝÜ™U\ÚÓY™XÞXÛUÚÙ[ŠÝÛÛ^ÛÛ^\ÚÒQÙ^HÝš[™Ë˜[YH[\™˜XÙ^ßK]™[˜[YHÝš[™ÊHÂ‚\Ù]\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^TÙ]\ŠB‚ZYˆ[ÚÈÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ™\ÜÚ]ÜžHØ[››Ý™\ÝÜ™HY™XÞXÛHÚÙ[ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™Ê›Y]Y]WÚÙ^H‹Ù^JJB‚B\™]\›‚‚_B‚ZYˆ˜[YHOHš[Â‚B]˜[YHHYB‚_B‚ZYˆ\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^JÝ\ÚÒQÙ^K˜[YJNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈ™\ÝÜ™HY™XÞXÛHÚÙ[ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™Ê›Y]Y]WÚÙ^H‹Ù^JK˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚™[˜È]Y]YT›Û[Ý[Û“Y™XÞXÛUÚÙ[Š\ÚÈ
+›[Ù[Ë•\ÚÊH[\™˜XÙ^ßHÂ‚ZYˆ\ÚÈOHš[	‰ˆ\ÚË“Y]Y]HOHš[Â‚BZYˆ˜[YKÚÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™×NÈÚÈÂ‚BB\™]\›ˆ˜[YB‚B_B‚_B‚\™]\›ˆYBŸB‚‹ËÈY™XÞXÛTÝÙY\ÝXÚÕØ\›š[™Ò[\˜[ÛÛ›ÛÈÝÈÙ[‚‹ËÈ™XÛÛ˜Ú[U\ÚÓY™XÞXÛUÚÙ[œÈÙÜÈHœÝ[™XÛÝ™\š[™ÈˆØ\›š[™ÈÚ[HB‹ËÈÝÙY\\ÈÝ[[ˆ›YÚˆ]\ÈH˜\ˆÛÈ\ÝÈØ[ˆÚÜ[ˆ]ˆ\È\ÈB‹ËÈÙË[Û›HÚYÛ˜[ˆ]™]™\ˆØ[˜Ù[È[ˆ[™]šYX[™XÛÝ™\žK™XØ]\ÙHB‹ËÈ™\Ý[YHØ[È]š]™\È[ˆ[™\ˆÛÛ^•Ú]Ý]Ø[˜Ù[‹ËÈ
+\Ú×ÛÜ\˜][ÛœË™ÛÊKÛÈØ[˜Ù[][ÛˆÛÝ[›ÝÛÜšÈ[ž]Ø^K‚˜\ˆY™XÞXÛTÝÙY\ÝXÚÕØ\›š[™Ò[\˜[HŒ
+ˆ[YK”ÙXÛÛ™‚‹ËÈY™XÞXÛTÝÙY\Ý™\˜[XY[™H›Ý[™ÈÝÈÛ™È™XÛÛ˜Ú[U\ÚÓY™XÞXÛUÚÙ[œÂ‹ËÈØZ]È›Üˆ]ÈÛÜšÙ\ˆÛÛ™Y›Ü™HÚ]š[™È\[™™]\›š[™Ëˆ]\ÈH˜\ˆÛÂ‹ËÈ\ÝÈØ[ˆÚÜ[ˆ]‚‹ËÂ‹ËÈ\ÈXY[™H›Ý[™ÈYZ\ÜÚ[Ûˆ[™™\Ü[™Ë›Ý[ˆ[‹Y›YÚ™\Ý[YNˆB‹ËÈ™\Ý[YH]HÛÜšÙ\ˆ\ÈØZ][™ÈÛˆ[œÈ[™\ˆÛÛ^•Ú]Ý]Ø[˜Ù[‹ËÈ
+\Ú×ÛÜ\˜][ÛœË™ÛÊKÛÈÛ˜ÙHHÛÜšÙ\ˆ\È[œÚYHØZ]›Ü”Ù\ÜÚ[Û”™XYH\Â‹ËÈXY[™HØ[››ÝX›Ü]ˆÚ]]Ù\È›Ý[™\ÈHÝÙY\[˜Ý[Ûˆ]Ù[‚‹ËÈ™]\›š[™ËÛÈHØ[\ˆ
+Ù\šXÙK”ÝÜšXHÝÜY™XÞXÛTÝÙY\\Þ[˜ÊH\È™]™\‚‹ËÈY›Ú[š[™ÈHÛÜ›Ý][™H›Üˆ\ÈÛ™È\ÈH[\˜XÝ]™B‹ËÈÛÛœÝ[ËYÙ[][˜Ú[Y[Ý]YÙ][ÝÜËˆÛÜšÙ\œÈÝ[[ˆ›YÚÚ[‚‹ËÈHXY[™Hš\™\ÈÙY\[›š[™È]XÚY[ˆH˜XÚÙÜ›Ý[™ÈZ\ˆ]™[X[‹ËÈÛÛ\][Ûˆ\È[œ™\ÜY‚˜\ˆY™XÞXÛTÝÙY\Ý™\˜[XY[™HHH
+ˆ[YK“Z[]B‚‹ËÈY™XÞXÛTÝÙY\[‘›YÚ˜XÚÜÈÚXÚ\ÚÈQÈHÛÜšÙ\ˆ\ÈÝ\œ™[B‹ËÈ™XÛÝ™\š[™ËÛÈHÝXÚË\ÝÙY\Ø\›š[™È
+ÜˆHXY[™KY^ÙYYYÙÊHØ[ˆ˜[YB‹ËÈ[H[œÝXYÙˆ™\Ü[™ÈÛ›HHÛÝ[‚\HY™XÞXÛTÝÙY\[‘›YÚÝXÝÂ‚[]HÞ[˜Ë“]]^‚ZYÈX\ÜÝš[™×\ÝXÝßBŸB‚™[˜È™]ÓY™XÞXÛTÝÙY\[‘›YÚ
+
+H
+›Y™XÞXÛTÝÙY\[‘›YÚÂ‚\™]\›ˆ	›Y™XÞXÛTÝÙY\[‘›YÚÚYÎˆXZÙJX\ÜÝš[™×\ÝXÝßJ_BŸB‚™[˜È
+ˆ
+›Y™XÞXÛTÝÙY\[‘›YÚ
+HÝ\
+\ÚÒQÝš[™ÊHÂ‚Y‹›]K“ØÚÊ
+B‚Y‹šYÖÝ\ÚÒQHHÝXÝß^ßB‚Y‹›]K•[›ØÚÊ
+BŸB‚™[˜È
+ˆ
+›Y™XÞXÛTÝÙY\[‘›YÚ
+Hš[š\Ú
+\ÚÒQÝš[™ÊHÂ‚Y‹›]K“ØÚÊ
+B‚Y[]J‹šYË\ÚÒQ
+B‚Y‹›]K•[›ØÚÊ
+BŸB‚™[˜È
+ˆ
+›Y™XÞXÛTÝÙY\[‘›YÚ
+HÛ˜\ÚÝ
+
+H×\Ýš[™ÈÂ‚Y‹›]K“ØÚÊ
+B‚YY™\ˆ‹›]K•[›ØÚÊ
+B‚ZYÈHXZÙJ×\Ýš[™Ë[Š‹šYÊJB‚Y›ÜˆYH˜[™ÙH‹šYÈÂ‚BZYÈH\[™
+YËY
+B‚_B‚\™]\›ˆYÂŸB‚‹ËÈ™XÛÛ˜Ú[U\ÚÓY™XÞXÛUÚÙ[œÈØØ[œÈ\˜X›HY™XÞXÛHX\šÙ\œÈ]Ý\\‚‹ËÈHÛX[š^YÛÜšÙ\ˆÛÛ[™›Ý[™Y\‹]\ÚÈ][\È™]™[HÛÜœ\Y‹ËÈÜˆ™\X]YH˜Z[[™È›ÝÈœ›ÛHÜ™X][™È[ˆ[˜›Ý[™YÛÜ›Ý][™HÝÜ›Kˆ›Ø‚‹ËÈ\Ü]Ú[™HÛÜšÙ\ˆÛÛ[ˆ[ˆZ\ˆÝÛˆÛÜ›Ý][™\ÈÛÈ]]™[ˆY‚‹ËÈ]™\žHÛÜšÙ\ˆ\È\šÙYÛˆHÚ[™ÛH\ÚÉÜÈ[\˜XÝ]™H™\Ý[YHYÙ]\Â‹ËÈ[˜Ý[Û‰ÜÈÝÛˆØZ]\ÈÝ[›Ý[™YžHY™XÞXÛTÝÙY\Ý™\˜[XY[™B‹ËÈ
+ÜˆÝØ[˜Ù[][ÛŠH˜]\ˆ[ˆžHÝÙ]™\ˆÛ™ÈHÛÜšÙ\ˆÛÛZÙ\ÈÂ‹ËÈ˜Z[ˆ]™\žH›Ø‹‚™[˜È
+È
+”Ù\šXÙJH™XÛÛ˜Ú[U\ÚÓY™XÞXÛUÚÙ[œÊÝÛÛ^ÛÛ^
+HÂ‚[\Ý\‹ÚÈHËœ™\ËŠY™XÞXÛU\ÚÓY]Y]S\Ý\ŠB‚ZYˆ[ÚÈÂ‚B\™]\›‚‚_B‚\[™[™Ë\œˆH\Ý\‹“\Ý\ÚÜÕÚ]Y]Y]RÙ^JÝ[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^][™[™ÊB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\Ý]Y]YY[Ý™H^]ÚÙ[œÈ›Üˆ™XÛÝ™\žH‹˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚\›Û[Ý[ÛœË\œˆH\Ý\‹“\Ý\ÚÜÕÚ]Y]Y]RÙ^JÝ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™ÊB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\Ý]Y]YH›Û[Ý[ÛˆÚÙ[œÈ›Üˆ™XÛÝ™\žH‹˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚[X[X[[™[™Ë\œˆH\Ý\‹“\Ý\ÚÜÕÚ]Y]Y]RÙ^JÝ[Ù[Ë“Y]RÙ^SX[X[[Ý™SY™XÞXÛT[™[™ÊB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\ÝX[X[[Ý™HY™XÞXÛHÚÙ[œÈ›Üˆ™XÛÝ™\žH‹˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚[X[X[ÛÛ\]Y\œˆH\Ý\‹“\Ý\ÚÜÕÚ]Y]Y]RÙ^JÝ[Ù[Ë“Y]RÙ^SX[X[[Ý™SY™XÞXÛPÛÛ\]Y
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\ÝÛÛ\]YX[X[[Ý™HY™XÞXÛHÚÙ[œÈ›Üˆ™XÛÝ™\žH‹˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚X]]ÔÝ\Ë\œˆH\Ý\‹“\Ý\ÚÜÕÚ]Y]Y]RÙ^JÝ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]JB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\Ý]]Ë\Ý\[Û‹XÜ™X]HÚÙ[œÈ›Üˆ™XÛÝ™\žH‹˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚X]]ÔÝ\Ò[‘›YÚ\œˆH\Ý\‹“\Ý\ÚÜÕÚ]Y]Y]RÙ^JÝ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]R[‘›YÚ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\Ý[‹Y›YÚ]]Ë\Ý\[Û‹XÜ™X]HÚÙ[œÈ›Üˆ™XÛÝ™\žH‹˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚KËÈH]]Ë\Ý\\ÝÈ\™H˜]Ë™KYš[\ˆ\ÝÎÈÛ›H[šY\È]\ÜÂ‚KËÈ]]ÔÝ\ÛÜ™X]PXÝ[Û˜X›H™[ÝÈ\™HYYÈ›ØœËÛÈ^H\™HYÝ]‚KËÈÙˆ\ÈØ\XÚ]H[˜]\ˆ[ˆØ]\Ú[™È›Ý][™HÝ™\‹X[ØØ][Û‹‚‚Z›ØœÈHXZÙJX\ÜÝš[™×\ÝXÝßK[Š[™[™ÊJÛ[Š›Û[Ý[ÛœÊJÛ[ŠX[X[[™[™ÊJÛ[ŠX[X[ÛÛ\]Y
+JB‚Y›ÜˆË\ÚÈH˜[™ÙH[™[™ÈÂ‚BZYˆ\ÚÈOHš[Â‚BBZ›ØœÖÝ\ÚË’QHHÝXÝß^ßB‚B_B‚_B‚Y›ÜˆË\ÚÈH˜[™ÙH›Û[Ý[ÛœÈÂ‚BZYˆ\ÚÈOHš[Â‚BBZ›ØœÖÝ\ÚË’QHHÝXÝß^ßB‚B_B‚_B‚Y›ÜˆË\ÚÈH˜[™ÙHX[X[[™[™ÈÂ‚BZYˆ\ÚÈOHš[Â‚BBZ›ØœÖÝ\ÚË’QHHÝXÝß^ßB‚B_B‚_B‚Y›ÜˆË\ÚÈH˜[™ÙHX[X[ÛÛ\]YÂ‚BZYˆ\ÚÈOHš[Â‚BBZ›ØœÖÝ\ÚË’QHHÝXÝß^ßB‚B_B‚_B‚Y›ÜˆË\ÚÈH˜[™ÙH\[™
+]]ÔÝ\Ë]]ÔÝ\Ò[‘›YÚ‹‹ŠHÂ‚BKËÈ\Ý\ÚÜÕÚ]Y]Y]RÙ^HX]Ú\ÈÙ^HVTÕSÑKÚXÚ\Èœ›ØY\‚‚BKËÈ[ˆÚ][™U\ÚÐÜ™X]YÚ[XÝÛ‹ˆ›ÝÜÈ]™Y\Ù\ÈÙY\Z\‚‚BKËÈÙ^H›Ü™]™\‹ÛÈYZ][™È[HÛÝ[ØÚY[HÛÜšÈ]Ø[ˆ™]™\‚‚BKËÈÛÛ™\™ÙKÛˆ]™\žHÚ[™ÛHÝ\\‚‚BZYˆ]]ÔÝ\ÛÜ™X]PXÝ[Û˜X›J\ÚÊHÂ‚BBZ›ØœÖÝ\ÚË’QHHÝXÝß^ßB‚B_B‚_B‚ZYˆ[Š›ØœÊHOHÂ‚B\™]\›‚‚_B‚‚\Ý\H[YK“›ÝÊ
+B‚]\ÚÐÛÝ[H[Š›ØœÊB‚\Ë›ÙÙÙ\‹’[™›ÊœÝ\\Y™XÞXÛHÝÙY\Ý\[™È‹˜\’[
+\Ú×ØÛÝ[‹\ÚÐÛÝ[
+JB‚‚]˜\ˆ›ØÙ\ÜÙY]ÛZXË’[‚Z[‘›YÚH™]ÓY™XÞXÛTÝÙY\[‘›YÚ
+
+B‚\ÝÙY\Û™HHXZÙJÚ[ˆÝXÝßJB‚]Ø\›‘Û™HHXZÙJÚ[ˆÝXÝßJB‚YÛÈ[˜Ê
+HÂ‚BYY™\ˆÛÜÙJØ\›‘Û™JB‚B\ËØ\›’Y“Y™XÞXÛTÝÙY\ÝXÚÊ\ÚÐÛÝ[	œ›ØÙ\ÜÙYÝ\[‘›YÚÝÙY\Û™JB‚_J
+B‚‚KËÈ\Ü]ÚÝ\ÈHØØ[HØ[˜Ù[X›HÚ[ÙˆÝÛÈHXY[™Hœ˜[˜Ú‚KËÈ™[ÝÈØ[ˆÝÜH\Ü]Ú\ˆÚ]Ý]ØZ][™ÈÛˆÝ]Ù[ˆ
+ÝÛ™YžHB‚KËÈØ[\‹›Ý\È[˜Ý[ÛŠHÈ™HØ[˜Ù[YˆXØÙ\YÛÜšÙ\œÈÙY\\Ú[™Â‚KËÈÝˆHXY[™H\È[ˆYZ\ÜÚ[Û‹Ü™\Ü[™È›Ý[™›ÝHØ[˜Ù[][ÛˆÙ‚‚KËÈÛÜšÈ][™XYHÝ\Y‚‚Y\Ü]ÚÝ\Ü]ÚØ[˜Ù[HÛÛ^•Ú]Ø[˜Ù[
+Ý
+B‚YY™\ˆ\Ü]ÚØ[˜Ù[
+
+B‚‚Z›Ø’QÈHXZÙJÚ[ˆÝš[™ÊB‚]ÛÜšÙ\ÛÝ[H‚ZYˆ[Š›ØœÊHÛÜšÙ\ÛÝ[Â‚B]ÛÜšÙ\ÛÝ[H[Š›ØœÊB‚_B‚]˜\ˆÙÈÞ[˜Ë•ØZ]Ü›Ý\‚Y›ÜˆHHÈHÛÜšÙ\ÛÝ[ÈJÊÈÂ‚B]ÙËY
+JB‚BYÛÈ[˜Ê
+HÂ‚BBYY™\ˆÙË‘Û™J
+B‚BBY›Üˆ\ÚÒQH˜[™ÙH›Ø’QÈÂ‚BBBZ[‘›YÚœÝ\
+\ÚÒQ
+B‚BBB\Ëœ™XÛÝ™\•\ÚÓY™XÞXÛUÚÙ[ŠÝ\ÚÒQ
+B‚BBBZ[‘›YÚ™š[š\Ú
+\ÚÒQ
+B‚BBB\›ØÙ\ÜÙYY
+JB‚BB_B‚B_J
+B‚_B‚KËÈ\Ü]Ú[ˆ]ÈÝÛˆÛÜ›Ý][™NˆYˆ]™\žHÛÜšÙ\ˆ\È\šÙYÛˆÛ™H\ÚÉÜÂ‚KËÈ[\˜XÝ]™H™\Ý[YHYÙ]Ù[™[™ÈH™[XZ[š[™È›ØˆQÈÛÝ[›ØÚÂ‚KËÈ\È[˜Ý[ÛˆÛˆHØ[YHØZ]ÛÜšÙ\œÑÛ™H™[ÝÈ\ÈžZ[™ÈÈ›Ý[™‚‚KËÈH\Ü]ÚÝ‘Û™Hœ˜[˜ÚX]\œÈ[™\[™[HÙˆ]ˆÚ]Ý]]‚KËÈÛ˜ÙHHXY[™KØØ[˜Ù[Ù[XÝØ\ÙH™[ÝÈš\™\È[™\È[˜Ý[Û‚‚KËÈ™]\›œË[ˆ[™\Ü]ÚYÙ[™›ØÚÜÈ›Ü™]™\ˆÛˆH[˜Y™™\™YÚ[›™[‚KËÈ8 %H\Ü]Ú\ˆ
+[™˜[œÚ]]™[KHÛÜšÙ\œÈ[™HÙË•ØZ]‚KËÈÛÜ›Ý][™JHÝ]]™\È›ÝHÝÙY\	ÜÈÝÛˆXY[™H[™ÝÜ
+
+K‚‚YÛÈ[˜Ê
+HÂ‚BYY™\ˆÛÜÙJ›Ø’QÊB‚BY›Üˆ\ÚÒQH˜[™ÙH›ØœÈÂ‚BB\Ù[XÝÂ‚BBXØ\ÙH›Ø’QÈH\ÚÒQ‚‚BBXØ\ÙHY\Ü]ÚÝ‘Û™J
+N‚‚BBB\™]\›‚‚BB_B‚B_B‚_J
+B‚‚]ÛÜšÙ\œÑÛ™HHXZÙJÚ[ˆÝXÝßJB‚YÛÈ[˜Ê
+HÂ‚B]ÙË•ØZ]
+
+B‚BXÛÜÙJÛÜšÙ\œÑÛ™JB‚_J
+B‚‚\Ù[XÝÂ‚XØ\ÙH]ÛÜšÙ\œÑÛ™N‚‚BXÛÜÙJÝÙY\Û™JB‚BO]Ø\›‘Û™B‚B\Ë›ÙÙÙ\‹’[™›ÊœÝ\\Y™XÞXÛHÝÙY\š[š\ÚY‹‚BB^˜\’[
+\Ú×ØÛÝ[‹\ÚÐÛÝ[
+K‚BB^˜\’[
+œ›ØÙ\ÜÙY‹›ØÙ\ÜÙY“ØY
+
+JK‚BB^˜\‘\˜][ÛŠ™[\ÙY‹[YK”Ú[˜ÙJÝ\
+JJB‚XØ\ÙHXÝ‘Û™J
+N‚‚BY\Ü]ÚØ[˜Ù[
+
+B‚BXÛÜÙJÝÙY\Û™JB‚BO]Ø\›‘Û™B‚B\Ë›ÙÙÙ\‹•Ø\›ŠœÝ\\Y™XÞXÛHÝÙY\Ø[˜Ù[YÈX˜[™Ûš[™ÈØZ][‹Y›YÚ\ÚÜÈÛÛ[YH™XÛÝ™\š[™È[ˆH˜XÚÙÜ›Ý[™‹‚BB^˜\’[
+\Ú×ØÛÝ[‹\ÚÐÛÝ[
+K‚BB^˜\’[
+œ›ØÙ\ÜÙY‹›ØÙ\ÜÙY“ØY
+
+JK‚BB^˜\”Ýš[™ÜÊš[—Ù›YÚÝ\Ú×ÚYÈ‹[‘›YÚœÛ˜\ÚÝ
+
+JK‚BB^˜\‘\˜][ÛŠ™[\ÙY‹[YK”Ú[˜ÙJÝ\
+JJB‚XØ\ÙH][YKY\ŠY™XÞXÛTÝÙY\Ý™\˜[XY[™JN‚‚BY\Ü]ÚØ[˜Ù[
+
+B‚BXÛÜÙJÝÙY\Û™JB‚BO]Ø\›‘Û™B‚B\Ë›ÙÙÙ\‹•Ø\›ŠœÝ\\Y™XÞXÛHÝÙY\^ÙYYY]ÈXY[™NÈX˜[™Ûš[™ÈØZ][‹Y›YÚ\ÚÜÈÛÛ[YH™XÛÝ™\š[™È[ˆH˜XÚÙÜ›Ý[™‹‚BB^˜\’[
+\Ú×ØÛÝ[‹\ÚÐÛÝ[
+K‚BB^˜\’[
+œ›ØÙ\ÜÙY‹›ØÙ\ÜÙY“ØY
+
+JK‚BB^˜\”Ýš[™ÜÊš[—Ù›YÚÝ\Ú×ÚYÈ‹[‘›YÚœÛ˜\ÚÝ
+
+JK‚BB^˜\‘\˜][ÛŠ™[\ÙY‹[YK”Ú[˜ÙJÝ\
+JJB‚_BŸB‚‹ËÈØ\›’Y“Y™XÞXÛTÝÙY\ÝXÚÈÙÜÈHØ\›š[™È]™\žHY™XÞXÛTÝÙY\ÝXÚÕØ\›š[™Ò[\˜[‹ËÈÚ[HHÝ\\Y™XÞXÛHÝÙY\\ÈÝ[[›š[™ËÛÈHÛÝÈÝÙY\\Â‹ËÈXYÛ›ÜØX›Hœ›ÛHÙÜÈ[œÝXYÙˆ™\]Z\š[™ÈHÛÜ›Ý][™H[\ˆ]\Â‹ËÈÙË[Û›Nˆ]™]™\ˆØ[˜Ù[ÈHÝÙY\[™][Ø^\È^]ÈÛ˜ÙHÛ™HÛÜÙ\Ë‚™[˜È
+È
+”Ù\šXÙJHØ\›’Y“Y™XÞXÛTÝÙY\ÝXÚÊ\ÚÐÛÝ[[›ØÙ\ÜÙY
+˜]ÛZXË’[Ý\[YK•[YK[‘›YÚ
+›Y™XÞXÛTÝÙY\[‘›YÚÛ™HXÚ[ˆÝXÝßJHÂ‚]XÚÙ\ˆH[YK“™]ÕXÚÙ\ŠY™XÞXÛTÝÙY\ÝXÚÕØ\›š[™Ò[\˜[
+B‚YY™\ˆXÚÙ\‹”ÝÜ
+
+B‚Y›ÜˆÂ‚B\Ù[XÝÂ‚BXØ\ÙHYÛ™N‚‚BB\™]\›‚‚BXØ\ÙH]XÚÙ\‹Î‚‚BB\Ë›ÙÙÙ\‹•Ø\›ŠœÝ\\Y™XÞXÛHÝÙY\Ý[[›š[™È‹‚BBB^˜\’[
+\Ú×ØÛÝ[‹\ÚÐÛÝ[
+K‚BBB^˜\’[
+œ›ØÙ\ÜÙY‹›ØÙ\ÜÙY“ØY
+
+JK‚BBB^˜\”Ýš[™ÜÊš[—Ù›YÚÝ\Ú×ÚYÈ‹[‘›YÚœÛ˜\ÚÝ
+
+JK‚BBB^˜\‘\˜][ÛŠ™[\ÙY‹[YK”Ú[˜ÙJÝ\
+JJB‚B_B‚_BŸB‚™[˜È
+È
+”Ù\šXÙJH™XÛÝ™\•\ÚÓY™XÞXÛUÚÙ[ŠÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊHÂ‚XÛÛœÝX^][\ÈHÂ‚Y›Üˆ][\HÈ][\X^][\ÎÈ][\
+ÊÈÂ‚BZYˆ\Ëœ™XÛÝ™\•\ÚÓY™XÞXÛP][\
+Ý\ÚÒQ
+HÂ‚BB\™]\›‚‚B_B‚BZYˆ][\
+ÌHOHX^][\ÈÂ‚BB\™]\›‚‚B_B‚BZYˆ]ØZ]›Ü“Y™XÞXÛT™XÛÝ™\žJÝ
+HÂ‚BB\™]\›‚‚B_B‚_BŸB‚™[˜È
+È
+”Ù\šXÙJH™XÛÝ™\•\ÚÓY™XÞXÛP][\
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊH›ÛÛÂ‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[\ÚÈOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ]Y]YY[Ý™Q^][™[™Ê\ÚÊHÂ‚BZYˆ\Ëœ™XÛÝ™\”]Y]YY[Ý™Q^]
+Ý\ÚÊHÂ‚BB\™]\›ˆ˜[ÙB‚B_B‚B]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚BZYˆ\œˆOHš[\ÚÈOHš[Â‚BB\™]\›ˆ˜[ÙB‚B_B‚_B‚ZYˆX[X[[Ý™SY™XÞXÛT[™[™Ê\ÚÊHÂ‚BZYˆ\Ëœ™XÛÝ™\“X[X[[Ý™SY™XÞXÛJÝ\ÚÊHÂ‚BB\™]\›ˆ˜[ÙB‚B_B‚B]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚BZYˆ\œˆOHš[\ÚÈOHš[Â‚BB\™]\›ˆ˜[ÙB‚B_B‚_B‚ZYˆX[X[[Ý™SY™XÞXÛPÛÛ\]Y
+\ÚÊHÂ‚BXÛÛ\]Y]H\ÚË•\]Y]‚BZYˆ\œˆHË˜ÛÛ[YSX[X[[Ý™SY™XÞXÛJÝ\ÚÒQ
+NÈ\œˆOHš[Â‚BB\™]\›ˆYB‚B_B‚BKËÈÛX\ˆ›ÝX\šÙ\œÈ[ˆÛ™HÛÛ\\™KX[™XÛX\ˆÜ\˜][Û‹ˆH™]ÈX[X[‚BKËÈ[Ý™H™[[Ý™\ÈHÛÛÛ\]YX\šÙ\ˆ[™Üš]\È]ÈÝÛˆ[™[™Â‚BKËÈX\šÙ\ˆ[ˆÛ™H\ÚÈ\]KÛÈ[ˆ[˜ÛÛ™][Û˜[[™[™ËZÙ^H™[[Ý™H\™B‚BKËÈÛÝ[\˜\ÙH]™H™XÛÝ™\žHÛÜšËˆH\]KYÙ[™\˜][Ûˆ™YXØ]H[ÛÂ‚BKËÈ™]™[È[ˆ[™XYKXÛÛ\]Y™]Ù\ˆ[Ý™Hœ›ÛH™Z[™ÈÛX\™Y™Y›Ü™H]Â‚BKËÈ™YY\ˆÛÛ[X][Ûˆ[œË‚‚BZYˆË\œˆHË˜ÛX\“X[X[[Ý™SY™XÞXÛSX\šÙ\œÒYÛÛ\]Y
+Ý\ÚÒQÛÛ\]Y]
+NÈ\œˆOHš[Â‚BB\™]\›ˆYB‚B_B‚B]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚BZYˆ\œˆOHš[\ÚÈOHš[Â‚BBKËÈH˜[œÚY[˜Z[\™H\™HÛ›H[™È\È][\È]X]™\È[žB‚BBKËÈÝ\š]š[™ÈY™XÞXÛHX\šÙ\ˆ[ÝXÚYÛÈH™^Ý\\ÝÙY\‚BBKËÈ™K[\ÝÈ[™™]šY\ÈH\ÚË‚‚BB\™]\›ˆ˜[ÙB‚B_B‚_B‚ZYˆË[™[™ÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™×NÈ[™[™ÈÂ‚B\Ëš[™U\ÚÔ]Y]YT›Û[ÝY
+ÝØ]Ú\‹•\ÚÑ]™[]^Õ\ÚÒQˆ\ÚÒQJB‚BKËÈ[™U\ÚÔ]Y]YT›Û[ÝY	ÜÈ›Ë\Ù\ÜÚ[Ûˆœ˜[˜ÚØÚY[\ÈH][˜ÚšXB‚BKËÈ]]ÔÝ\\ÚÑ›Ü“ØYYÝ\ÚXÚÞ[˜Ú›Û›Ý\ÛHÛZ[\Â‚BKËÈY]RÙ^P]]ÔÝ\ÛÜ™X]HÚ[ˆH\ÚÈÝ[Ø\œšY\È]
+ÙYB‚BKËÈÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú
+H™Y›Ü™H\ÈØ[™]\›œËˆ™KY™]Ú‚BKËÈÛÈHXÝ[Û˜Xš[]HÚXÚÈ™[ÝÈØœÙ\™\È]ÛZ[H[œÝXYÙˆB‚BKËÈÝ[H[‹[Y[[ÜžH\ÚËÚXÚÛÝ[Ý\Ú\ÙH™\ÜHÚÙ[ˆ\Â‚BKËÈÝ[[™[™È[™ØÚY[HHÙXÛÛ™™Y[™[][˜Ú][\‚‚B]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚BZYˆ\œˆOHš[\ÚÈOHš[Â‚BBKËÈH˜[œÚY[˜Z[\™H\™HÛ›H[™È\È][\È]X]™\È[žB‚BBKËÈÝ\š]š[™ÈY™XÞXÛHX\šÙ\ˆ[ÝXÚYÛÈH™^Ý\\ÝÙY\‚BBKËÈ™K[\ÝÈ[™™]šY\ÈH\ÚË‚‚BB\™]\›ˆ˜[ÙB‚B_B‚_B‚ZYˆ]]ÔÝ\ÛÜ™X]PXÝ[Û˜X›J\ÚÊHÂ‚B\Ëœ™XÛÝ™\]]ÔÝ\ÛÜ™X]JÝ\ÚÊB‚_B‚[]\Ý\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[]\ÝOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚\™]\›ˆ]Y]YY[Ý™Q^][™[™Ê]\Ý
+HX[X[[Ý™SY™XÞXÛT[™[™Ê]\Ý
+H‚B[X[X[[Ý™SY™XÞXÛPÛÛ\]Y
+]\Ý
+H\Ô]Y]YT›Û[Ý[Û”[™[™Ê]\Ý
+H‚BX]]ÔÝ\ÛÜ™X]PXÝ[Û˜X›J]\Ý
+BŸB‚™[˜È
+È
+”Ù\šXÙJH™XÛÝ™\”]Y]YY[Ý™Q^]
+ÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚\ÛÝ\˜ÙTÝ\QH]Y]YY[Ý™Q^]ÛÝ\˜ÙTÝ\
+\ÚÊB‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]XÝ]™U\ÚÔÙ\ÜÚ[ÛžU\ÚÒQ
+Ý\ÚË’Q
+B‚ZYˆÛÝ\˜ÙTÝ\QOHˆˆ\œˆOHš[Ù\ÜÚ[ÛˆOHš[ËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚Yœ›ÛTÝ\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+ÝÛÝ\˜ÙTÝ\Q
+B‚ZYˆ\œˆOHš[œ›ÛTÝ\OHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚KËÈÝ\\™XÛÝ™\žH\È[™XYH[›š[™È[ˆH›Ý[™YÛÜšÙ\‹ˆ[ˆ\Â‚KËÈÙ\šX[^™YY™XÞXÛHÜ\˜][Ûˆ\™XÝHÛÈH™^][\ØœÙ\™\Â‚KËÈ]È\˜X›HÛÛ\][Ûˆ[œÝXYÙˆ˜XÚ[™È[ˆ[˜›Ý[™Y]XÚYÛÜ›Ý][™K‚‚\Ëœ›ØÙ\ÜÔ]Y]YY[Ý™Q^]
+Ý\ÚË’QÙ\ÜÚ[Û‹œ›ÛTÝ\ÛÝ\˜ÙTÝ\Q
+B‚\™]\›ˆYBŸB‚™[˜È
+È
+”Ù\šXÙJH™XÛÝ™\“X[X[[Ý™SY™XÞXÛJÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[ËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚\ÛÝ\˜ÙTÝ\QHX[X[[Ý™SY™XÞXÛTÛÝ\˜ÙTÝ\
+\ÚÊB‚ZYˆÛÝ\˜ÙTÝ\QOHˆˆÂ‚B\™]\›ˆ˜[ÙB‚_B‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]XÝ]™U\ÚÔÙ\ÜÚ[ÛžU\ÚÒQ
+Ý\ÚË’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚BZYˆ\Ëœ\œÚ\ÝX[X[[Ý™SY™XÞXÛPÛÛ\][ÛŠÝ\ÚË’Q
+HÂ‚BB\™]\›ˆ˜[ÙB‚B_B‚B\Ë˜ÛÛ[YSX[X[[Ý™SY™XÞXÛJÝ\ÚË’Q
+B‚B\™]\›ˆYB‚_B‚Yœ›ÛTÝ\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+ÝÛÝ\˜ÙTÝ\Q
+B‚ZYˆ\œˆOHš[œ›ÛTÝ\OHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚]\™Ù]Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+Ý\ÚË•ÛÜšÙ›ÝÔÝ\Q
+B‚ZYˆ\œˆOHš[\™Ù]Ý\OHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚KËÈÝ\\™XÛÝ™\žH\È[™XYH›Ý[™YžHHØ[\‰ÜÈÛÜšÙ\ˆÛÛˆ[ˆB‚KËÈY™XÞXÛH\™XÝHÛÈH™^][\ØœÙ\™\È\˜X›HÛÛ\][Û‹‚‚\Ëœ›ØÙ\ÜÓX[X[[Ý™SY™XÞXÛUÚ]™YY\˜\œšY\Š‚BXÝ\ÚË’QÙ\ÜÚ[Û‹œ›ÛTÝ\\™Ù]Ý\‚B\ÛÝ\˜ÙTÝ\Q\ÚË•ÛÜšÙ›ÝÔÝ\Q\ÚË‘\ØÜš\[Û‹‚JB‚\™]\›ˆYBŸB‚™[˜È\Ô]Y]YT›Û[Ý[Û”[™[™Ê\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚WË[™[™ÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™×B‚\™]\›ˆ[™[™ÂŸB‚™[˜È
+È
+”Ù\šXÙJHØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝÛÛ^ÛÛ^Ý\Q›ÛHÝš[™ÊH
+
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\\œ›ÜŠHÂ‚ZYˆÝ\QOHˆˆÂ‚B\™]\›ˆš[›]‘\œ›Ü™Š‰\ÈÛÜšÙ›ÝÈÝ\Q\È[\H‹›ÛJB‚_B‚ZYˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™ŠÛÜšÙ›ÝÈÝ\Ù]\ˆ\È[˜]˜Z[X›H›Üˆ	\ÈÛÜšÙ›ÝÈÝ\	\H‹›ÛKÝ\Q
+B‚_B‚\Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+ÝÝ\Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š›ØY	\ÈÛÜšÙ›ÝÈÝ\	\Nˆ	]È‹›ÛKÝ\Q\œŠB‚_B‚ZYˆÝ\OHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š‰\ÈÛÜšÙ›ÝÈÝ\	\HØ\È›Ý›Ý[™‹›ÛKÝ\Q
+B‚_B‚\™]\›ˆÝ\š[ŸB‚™[˜È
+È
+”Ù\šXÙJHØY]Y]YT›Û[Ý[Û”ÛÝ\˜ÙTÝ\
+ÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚÊH
+
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\\œ›ÜŠHÂ‚\ÛÝ\˜ÙTÝ\QH]Y]YT›Û[Ý[Û”ÛÝ\˜ÙTÝ\
+\ÚÊB‚ZYˆÛÝ\˜ÙTÝ\QOHˆˆÂ‚B\™]\›ˆš[š[‚_B‚\™]\›ˆË›ØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝÛÝ\˜ÙTÝ\Qœ]Y]YH›Û[Ý[ÛˆÛÝ\˜ÙHŠBŸB‚™[˜È]Y]YT›Û[Ý[Û”ÛÝ\˜ÙTÝ\
+\ÚÈ
+›[Ù[Ë•\ÚÊHÝš[™ÈÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆˆ‚‚_B‚]˜[YKÚÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™×B‚ZYˆ[ÚÈÂ‚B\™]\›ˆˆ‚‚_B‚Y\ØÜš\Ü‹ÚÈH˜[YKŠX\ÜÝš[™×Z[\™˜XÙ^ßJB‚ZYˆ[ÚÈÂ‚B\™]\›ˆˆ‚‚_B‚\ÛÝ\˜ÙTÝ\QÈH\ØÜš\Ü–È™œ›ÛWÜÝ\ÚY—KŠÝš[™ÊB‚\™]\›ˆÛÝ\˜ÙTÝ\QŸB‚‹ËÈ]]ÔÝ\ÛÜ™X]PXÝ[Û˜X›H™\ÜÈÚ]\ˆHÝ\\ÝÙY\Ø[ˆÝ[XÝ‹ËÈÛˆH\ÚÉÜÈÜ™X]K][YH]]Ë\Ý\ÜZ[ˆ
+[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]JK‚‹ËÂ‹ËÈ]]\ÝÝ^HY[XØ[È[™U\ÚÐÜ™X]Y	ÜÈÝÛˆÝX\™™XØ]\ÙHHÝÙY\‹ËÈ›ÝYZ]È›ØœÈ[™XÚY\Èœ™]žHˆÚ]]ˆ\Ý\ÚÜÕÚ]Y]Y]RÙ^B‹ËÈX]Ú\ÈÙ^H^\Ý[˜ÙK][™U\ÚÐÜ™X]Y™\]Z\™\ÈHÜÚ]]™H›ÛÛ[™‹ËÈÚÚ\ÈÙ™šXÙH\ÚÜË[™]™]\›œÈ‘Q“Ô‘HÛZ[Z[™ÈHÙ^H[ˆZ]\ˆØ\ÙK‚‹ËÈ™X][™È^\Ý[˜ÙH[Û™H\Èœ[™[™Èˆ\™Y›Ü™H›ÙXÙYHÚÙ[ˆ›ÈÛÙB‹ËÈ]ÛÝ[ÛX\Žˆ™XÛÝ™\žHØ]È]Ý[™\Ù[™\ÜY™]žK[™\›™Y‹ËÈHÚÛH][\YÙ]Ûˆ]™\žHÝ\\Ú]H›ÝÈ™K[\ÝYÛˆB‹ËÈ™^Û™H[™Yš[š][Kˆ]™\žHÝ\ˆÙ^H[ˆ\ÈÝÙY\\ÈÛX\™YžH]Â‹ËÈ[™\‹[™ØÜËÜÜXÜËÜÝ\\[\Ý[™\‹X™Y›Ü™K\™XÛÝ™\žKÜÜXË›Y]šX]\Â‹ËÈH›Û‹XÛÛ™\™Ú[™È›ÛÝÛÜÈY™XÞXÛHÚÙ[œÈ]Ý^H[™[™ËÛÈHÚÙ[‚‹ËÈÛ\ÜÈHÝÙY\Ø[››Ý˜Z[ˆ\ÈH™YÜ™\ÜÚ[Ûˆ˜]\ˆ[ˆHÛÜÛY]XÈZ\ÛX]Ú‚™[˜È]]ÔÝ\ÛÜ™X]PXÝ[Û˜X›J\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË’\Ñœ›ÛSÙ™šXÙHÂ‚B\™]\›ˆ˜[ÙB‚_B‚\™]\›ˆ[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[[
+\ÚË“Y]Y]JH‚B[[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚË“Y]Y]JBŸB‚‹ËÈ™XÛÝ™\]]ÔÝ\ÛÜ™X]H™\^\ÈHÜÝ\ÚË˜Ü™X]Y[]™\žH›ÜˆH\ÚÈ]‹ËÈÝ[Ø\œšY\È[ˆXÝ[Û˜X›HÜ™X]K][YHÜZ[‹‚‹ËÂ‹ËÈHÜZ[ˆ\È“Õ›ÛÙˆ]›È][˜Ú\[™YˆHX[X[Ý\\ÚÈ][˜Ú\Â‹ËÈÚ]Ý]]™\ˆÝXÚ[™È\ÈÙ^KÛÈ[ˆÜ\˜]ÜˆÝ\[™ÈH\ÚÈžH[™‹ËÈY\ˆHÜÝ[]™\žHX]™\ÈHÚÙ[ˆ™Z[™ˆ]™\žH]]ÛX]Y]]Ë\Ý\‹ËÈ]
+\ÚË›[Ý™Y\[™[˜ÞH™\ÛÛ][Û‹[™U\ÚÔ]Y]YT›Û[ÝY
+H›ÝÈÛZ[\Â‹ËÈ\ÈÙ^H]Ù[ˆšXHÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú™Y›Ü™H]][˜Ú\ËˆB‹ËÈ\˜X›H[‹Y›YÚX\šÙ\ˆ™[XZ[œÈ[[HÙ\ÜÚ[ÛˆÜˆ[ˆ\ÈÜ™X]YÚ[B‹ËÈHØØ[ÝÛ™\œÚ\X\™]™[È\È›ØÙ\ÜÈœ›ÛH™XÛZ[Z[™È]\š[™ÈB‹ËÈ]XÚY][˜Úˆ™\^Z[™È\™HÚ]Ý]HÙ\ÜÚ[ÛˆÚXÚÈÛÝ[][˜ÚB‹ËÈÙXÛÛ™YÙ[ÛÈH\ÚÈ]\È[™XYH[›š[™ÈÜˆ[™XYHš[š\ÚY‚™[˜È
+È
+”Ù\šXÙJH™XÛÝ™\]]ÔÝ\ÛÜ™X]JÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚÊHÂ‚\Ù\ÜÚ[ÛœË\œˆHËœ™\Ë“\Ý\ÚÔÙ\ÜÚ[ÛœÊÝ\ÚË’Q
+B‚ZYˆ\œˆOHš[Â‚BKËÈX]™HHÚÙ[ˆ[ÝXÚYˆHØ[\‰ÜÈ^]ÚXÚÈÝ[ÙY\È]\Â‚BKËÈXÝ[Û˜X›H[™Ü[™ÈÛ™HÙˆ]È›Ý[™Y][\È™]žZ[™Ë‚‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÚXÚÈ^\Ý[™ÈÙ\ÜÚ[ÛœÈ™Y›Ü™H]]Ë\Ý\[Û‹XÜ™X]H™XÛÝ™\žH‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ[ŠÙ\ÜÚ[ÛœÊHˆÂ‚BKËÈH\ÚÈØ\ÈÝ\YžHÛ™HÙˆÜÙHÝ\ˆ]ËÛÈ›ÝB‚BKËÈ[[[™[žH[‹Y›YÚ[™[Ù™ˆ\™HÜ[ˆÛX\ˆ[H˜]\ˆ[‚‚BKËÈY\™[HÚÚ\[™ËÛÈH›ÝÈÛÛ™\™Ù\È[œÝXYÙˆ™Z[™È™K\ØØ[›™YÛ‚‚BKËÈ]™\žH]\™HÝ\\‚‚B\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q˜]]Ë\Ý\[Û‹XÜ™X]H™XÛÝ™\žHŠB‚B\Ë›ÙÙÙ\‹’[™›Ê™\ØØ\™YÜ[]]Ë\Ý\[Û‹XÜ™X]HÚÙ[Žˆ\ÚÈ[™XYH\ÈHÙ\ÜÚ[Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\’[
+œÙ\ÜÚ[Û—ØÛÝ[‹[ŠÙ\ÜÚ[ÛœÊJJB‚B\™]\›‚‚_B‚KËÈ™KY[\ˆ[™U\ÚÐÜ™X]Y^XÝHZÙHH]™H[]™\žHÛÝ[ÛÈB‚KËÈÙ™šXÙKÛÜZ[‹ØÛZ[HÝX\™È[ˆÛ˜ÙK[ˆÛ™HXÙK‚‚\Ëš[™U\ÚÐÜ™X]Y
+ÝØ]Ú\‹•\ÚÑ]™[]^Õ\ÚÒQˆ\ÚË’QJBŸB‚™[˜ÈØZ]›Ü“Y™XÞXÛT™XÛÝ™\žJÝÛÛ^ÛÛ^
+H›ÛÛÂ‚][Y\ˆH[YK“™]Õ[Y\ŠH
+ˆ[YK“Z[\ÙXÛÛ™
+B‚YY™\ˆ[Y\‹”ÝÜ
+
+B‚\Ù[XÝÂ‚XØ\ÙHXÝ‘Û™J
+N‚‚B\™]\›ˆ˜[ÙB‚XØ\ÙH][Y\‹Î‚‚B\™]\›ˆYB‚_BŸB‚™[˜È]Y]YY[Ý™Q^]ÛÝ\˜ÙTÝ\
+\ÚÈ
+›[Ù[Ë•\ÚÊHÝš[™ÈÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆˆ‚‚_B‚]˜[YKÚÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^][™[™×B‚ZYˆ[ÚÈÂ‚B\™]\›ˆˆ‚‚_B‚ZYˆ\ØÜš\Ü‹ÚÈH˜[YKŠX\ÜÝš[™×Z[\™˜XÙ^ßJNÈÚÈÂ‚B\ÛÝ\˜ÙKÈH\ØÜš\Ü–È™œ›ÛWÜÝ\ÚY—KŠÝš[™ÊB‚B\™]\›ˆÛÝ\˜ÙB‚_B‚\™]\›ˆˆ‚ŸB‚™[˜È
+È
+”Ù\šXÙJHÞ[˜Õ\ÚÔÝ]Q›Ü”]Y]YT›Û[Ý[ÛŠÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚË\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+H\œ›ÜˆÂ‚ZYˆ\™Ù]Ý\OHš[Â‚B\™]\›ˆš[‚_B‚[™^\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]™^Ý\žTÜÚ][ÛŠÝ\™Ù]Ý\•ÛÜšÙ›ÝÒQ\™Ù]Ý\”ÜÚ][ÛŠB‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ›]‘\œ›Ü™Š›ØY™^Ý\Y\ˆ›Û[ÝYÝ\	\Îˆ	]È‹\™Ù]Ý\’Q\œŠB‚_B‚[ÛÝ]HH\ÚË”Ý]B‚KËÈ]Y]YH›Û[Ý[Ûˆ\š]™\ÈY™XÞXÛHÝ]Hœ›ÛHHÛÛ\][™Ë\Ý\ÛXÞK‚‚ZYˆÙ›[Ù[ËÛÛ\]\Õ\ÚÓÛ‘[\Š\™Ù]Ý\™^
+HÂ‚BZYˆ[[Ù[Ë’\Õ\›Z[˜[\ÚÔÝ]J\ÚË”Ý]JHÂ‚BB]\ÚË”Ý]HHŒK•\ÚÔÝ]PÛÛ\]Y‚B_B‚_H[ÙHYˆ\ÚË”Ý]HOHŒK•\ÚÔÝ]PÛÛ\]YÂ‚B]\ÚË”Ý]HHŒK•\ÚÔÝ]UÑÂ‚_B‚ZYˆÛÝ]HOH\ÚË”Ý]HÂ‚B\™]\›ˆš[‚_B‚]\ÚË•\]Y]H[YK“›ÝÊ
+K•UÊ
+B‚ZYˆ\œˆHËœ™\Ë•\]U\ÚÔ™\Ù\š[™ÑY™\œ™Y][˜Ú
+Ý\ÚÊNÈ\œˆOHš[Â‚B\™]\›ˆ›]‘\œ›Ü™Šœ\œÚ\Ý›Û[ÝY\ÚÈÝ]Nˆ	]È‹\œŠB‚_B‚\ËœX›\Ú\ÚÕ\]Y
+Ý\ÚÊB‚\ËœX›\Ú\ÚÔÝ]PÚ[™ÙY
+Ý\ÚËÛÝ]JB‚\™]\›ˆš[ŸB‚‹ËÈ]]ÔÝ\\ÚÑ›Ü”Ý\]˜[X]\ÈH\™Ù]Ý\	ÜÈÛ—Ù[\ˆ]]Ë\Ý\XÝ[Û‚‹ËÈ›ÜˆH\ÚÈÚ]›ÈÙ\ÜÚ[ÛˆY]ˆ]]ÔÝ\ÛÜ™X]PÛZ[YY\ÈYHÛ›HÚ[‚‹ËÈHØ[\ˆ
+[™U\ÚÐÜ™X]Y
+H[™XYH™\Ù\™YHÜ™X]K][YH][˜Ú‹ËÈX\šÙ\ˆ™Y›Ü™H\Ü]Ú[™È\™Kˆ]™\žHÝ\ˆØ[\ˆ\ÜÙ\È˜[ÙH[™]Â‹ËÈ]]ÔÝ\\ÚÑ›Ü“ØYYÝ\ÛZ[HHÙ^H]Ù[ˆYˆH\ÚÈÝ[Ø\œšY\Â‹ËÈ]ÛÈHÛÛ˜Ý\œ™[][˜Ú][\Ø[››ÝØœÙ\™HHÚÙ[ˆ\ÈYˆ›Ø›ÙB‹ËÈYØÚY[YH][˜Ú›Üˆ]
+ÙYHÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú
+K‚‹ËÂ‹ËÛ›Û[˜ÞXÛÜËÈHÚ[™ÛH]]Ë\Ý\ÚÚÙ\Ú[]˜[X]\ÈXXÚY™XÞXÛHØ]H™Y›Ü™H\Ü]Ú™[˜È
+È
+”Ù\šXÙJH]]ÔÝ\\ÚÑ›Ü”Ý\
+ÝÛÛ^ÛÛ^\ÚÒQÝ\Q]™[˜[YHÝš[™ËÝ\˜[œÚ][Û’Q[]]ÔÝ\ÛÜ™X]PÛZ[YY›ÛÛ
+HÂ‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈØY\ÚÈ›Üˆ]]Ë\Ý\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚ZYˆ\ÚÈOHš[Â‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚ZYˆËœÚÚ\›ÜšÔ]]ÔÝ\
+Ý\ÚË]™[˜[YK]]ÔÝ\ÛÜ™X]PÛZ[YY
+HÂ‚B\™]\›‚‚_B‚ZYˆ\ÚË”]Y]YY›Ü”Ý\QOHˆˆÂ‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚KËÈ\[™[˜ÞHØ]H›ÜˆÜ™[˜\žH[Ý™\ËØ]Ú\œË[™\[™[˜ÞH™\ÛÛ][Û‹‚‚KËÈÙ\ÜÚ[Û›\ÜÈ]]Ë\Ý\›Û[Ý[ÛœÈ
+™YY\ˆ\ÚË›[Ý™Y[™Ø[YK\Ý\‚KËÈ\ÚËœ]Y]YWÜ›Û[ÝY
+HÚXÚÈHØ[YHØ]H™Y›Ü™HÛZ[Z[™ÈZ\ˆ›Û[Ý[Û‚‚KËÈX\šÙ\‹ˆ\ÈÚXÚÈÝ^\È™Y›Ü™H][˜ÚY™\œ™Y\ÚÈÛÈH›ØÚÙY\ÚÈ™]™\‚‚KËÈÝ\ÈHÙ\ÜÚ[Û‹ˆHÙ[Z[™H›ØÚÈÝ[ÛÛœÝ[Y\ÈHØ[\‰ÜÈ][˜Ú‚KËÈ[[ˆ]˜[X]Q\[™[Y\”™YXÙ\ÜÛÜÚ[™ÙH[™‚KËÈ™XÛÛ˜Ú[Q\[™[˜ÞS][˜Ú\ÓÛ”Ý\\[™\[™[H][˜Ú\È\ÚÈÛ˜ÙB‚KËÈ]È\[™[˜ÞH™\ÛÛ™\ËˆH›ØÚÙY›Û[Ý[ÛˆÚ]›ÈØ]™Y™\]Y\ÝÙ]\Â‚KËÈ]È[žHÚ]Ý]][˜Ú[™ËˆH˜Z[Y\[™[˜ÞH™XY\È›ÈÝXÚ‚KËÈ˜[˜XÚËÛÈ]™\ÝÜ™\ÈHÚÙ[ˆ[œÝXYÙˆÝ˜[™[™È]‚‚ZYˆ›ØÚÙYØ]Q\œ›Ü™YHË™\[™[˜ÞP›ØÚÜÐ]]ÔÝ\
+Ý\ÚÒQ]™[˜[YJNÈ›ØÚÙYÂ‚BZYˆYØ]Q\œ›Ü™YÂ‚BB\ËœÙ]P›ØÚÙY]Y]YT›Û[Ý[Û•Ú]Ý]Y™\œ™YÝ\
+Ý\ÚËÝ\˜[œÚ][Û’Q
+B‚B_B‚BZYˆØ]Q\œ›Ü™Y	‰ˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚B_H[ÙHYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ë™\ØØ\™]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚ZYˆ\Ô]Y]YT›Û[Ý[Û”[™[™Ê\ÚÊHÂ‚BKËÈH\[™[˜ÞHX^H™\ÛÛ™HY\ˆØ[YK\Ý\ÒT›Û[Ý[ÛˆØ\ÈYZ]Y‚‚BKËÈ™\Ý[YH›ÝYÚH›Û[Ý[Ûˆ[™\ˆÛÈ\Ý[˜][Û‹Y[žHY™XÞXÛH\Â‚BKËÈÛZ[YY[™]ÈÚÙ[ˆ\XÚ\]\È[ˆY™\œ™Y[][˜Ú˜Z[\™H™XÛÝ™\žK‚‚BKËÈ]]ÔÝ\ÛÜ™X]PÛZ[YYØ\œšY\È›ÜØ\™\™NˆYˆ[™U\ÚÐÜ™X]Y‚BKËÈ[™XYHÛZ[YYY]RÙ^P]]ÔÝ\ÛÜ™X]H›Üˆ\È][\B‚BKËÈ›Û[Ý[Ûˆ]]\Ý[š\š]]ÝÛ™\œÚ\˜]\ˆ[ˆÝ\[™ÈB‚BKËÈœ™\Ú[˜ÛZ[YYÛ™H
+ÙYHÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú
+K‚‚B\Ëš[™U\ÚÔ]Y]YT›Û[ÝYÚ]]]ÔÝ\ÛÜ™X]PÛZ[YY
+ÝØ]Ú\‹•\ÚÑ]™[]^Â‚BBU\ÚÒQˆ\ÚË’QÝ\˜[œÚ][Û’QˆÝ\˜[œÚ][Û’Q‚B_K]]ÔÝ\ÛÜ™X]PÛZ[YY
+B‚B\™]\›‚‚_B‚ZYˆ\ÚÈOHš[	‰ˆËœÚÝ[ÚÚ\\›Z[˜[]]ÔÝ\
+Ý\ÚÊHÂ‚B\Ë˜ÛÛœÝ[YRYUÛÜšÙ›ÝÓ[Ý™JÝ\ÚÊB‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ë™\ØØ\™]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚KËÈHÝ\[Ý™HXÚY\ÈX›Ý]HY™\œ™YÝ\Û›HY\ˆ]Û›ÝÜÈB‚KËÈ\Ý[˜][ÛˆÝ\
+ÙYH]]ÔÝ\\ÚÑ›Ü“ØYYÝ\
+KˆÝ\ˆ]™[ÈÙY\‚KËÈÛÛœÝ[Z[™È]™Y›Ü™HHÝ\™XY‚‚ZYˆ]™[˜[YHOH]™[Ë•\ÚÓ[Ý™Y	‰ˆË›][˜ÚY™\œ™Y\ÚÊÝ\ÚË]™[˜[YK˜[ÙK]]ÔÝ\ÛÜ™X]PÛZ[YY
+HÂ‚B\™]\›‚‚_B‚‚KËÈØYH\™Ù]Ý\ÈÚXÚÈ]]Ë\Ý\[™[ˆ[ÙH›YÜÂ‚\Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+ÝÝ\Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈØY\™Ù]Ý\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™Ê×ÜÝ\ÚY‹Ý\Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚BKËÈH˜Z[Y™XY\È›È]šY[˜ÙH]H\Ý[˜][ÛˆØ[››Ý[ˆ[‚‚BKËÈYÙ[ÛÈHÝ\[Ý™HÝ[Ù]È]ÈY™\œ™YÝ\][\8 %[›\ÜÂ‚BKËÈH[Ý™H]Ù[ˆ\ÚÙYÈ[™YKˆ]Û™K\ÚÝÝ\™\ÜÚ[ÛˆÙ\Â‚BKËÈ›Ý™YYH\Ý[˜][ÛˆÝ\[™]\Ý™HÛ›Ü™Y™Y›Ü™H[žH][˜Ú‚‚BZYˆ]™[˜[YHOH]™[Ë•\ÚÓ[Ý™YÂ‚BBZYˆË˜ÛÛœÝ[YRYUÛÜšÙ›ÝÓ[Ý™JÝ\ÚÊHÂ‚BBBZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BBBB\Ë™\ØØ\™]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚BBB_B‚BBB\™]\›‚‚BB_B‚BBZYˆË›][˜ÚY™\œ™Y\ÚÊÝ\ÚË]™[˜[YK˜[ÙK]]ÔÝ\ÛÜ™X]PÛZ[YY
+HÂ‚BBB\™]\›‚‚BB_B‚B_B‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚\Ë˜]]ÔÝ\\ÚÑ›Ü“ØYYÝ\
+Ý\ÚËÝ\]™[˜[YK˜[ÙKÝ\˜[œÚ][Û’Q]]ÔÝ\ÛÜ™X]PÛZ[YY
+BŸB‚‹ËÈ]]ÔÝ\][˜ÚÚÙ[œÈØ\œšY\ÈHÛ™K\ÚÝY™XÞXÛHÚÙ[œÈH][˜Ú‹ËÈ][\]\Ý™\ÝÜ™HYˆ]˜Z[È™Y›Ü™H›ÙXÚ[™ÈH\˜X›HÙ\ÜÚ[ÛˆÜ‚‹ËÈ[‹ÛÈH™^Ý\\ÝÙY\™]šY\È[œÝXYÙˆH\ÚÈÚ[[B‹ËÈÜÚ[™È]ÈÜZ[‹‚\H]]ÔÝ\][˜ÚÚÙ[œÈÝXÝÂ‚Z\ÑÝX\™›ÛÛ‚\™\ÝÜ™T]Y]YT›Û[Ý[Ûˆ›ÛÛ‚\]Y]YT›Û[Ý[Û•ÚÙ[ˆ[\™˜XÙ^ßB‚\™\ÝÜ™P]]ÔÝ\ÛÜ™X]H›ÛÛŸB‚\H]]ÔÝ\ÛÜ™X]PÛZ[T™\Ý[Z[‚˜ÛÛœÝ
+‚X]]ÔÝ\ÛÜ™X]S›Ò[[]]ÔÝ\ÛÜ™X]PÛZ[T™\Ý[H[ÝB‚X]]ÔÝ\ÛÜ™X]PÛZ[SÝÛ™Y‚X]]ÔÝ\ÛÜ™X]PÛZ[SÜÝ‚X]]ÔÝ\ÛÜ™X]PÛZ[Q\œ›Ü‚ŠB‚‹ËÈÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú™\Ù\™\ÈHÜ™X]K][YH][˜Ú[[‹ËÈ™Y›Ü™HH]XÚY][˜ÚÝ\ËˆHÜšYÚ[˜[[[\È™[[Ý™YÛ›HY\‚‹ËÈH\˜X›H[‹Y›YÚX\šÙ\ˆ\ÈÜš][‹ˆHÙXÛÛ™Ø[\ˆ\™Y›Ü™HÙY\ÈB‹ËÈÜÝÛZ[KÚ[HH›ØÙ\ÜÈ™\Ý\Ø[ˆ™XÛÝ™\ˆH[‹Y›YÚX\šÙ\‹‚‹ËÂ‹ËÛ›Û[˜ÞXÛÜËÈ\˜X›HÛZ[KÜ™XÛÝ™\žHÜ™\š[™È\ÈÙ\\˜]HÝ[KÜš]K[™ÝÛ™\œÚ\Ý]ÛÛY\Â™[˜È
+È
+”Ù\šXÙJHÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú
+ÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚË[™XYPÛZ[YY›ÛÛ
+H]]ÔÝ\ÛÜ™X]PÛZ[T™\Ý[Â‚ZYˆ\ÚÈOHš[Â‚B\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[Q\œ›Ü‚‚_B‚ZYˆ[™XYPÛZ[YYÂ‚B\Ë˜]]ÔÝ\ÛÜ™X]S]K“ØÚÊ
+B‚BZYˆË˜]]ÔÝ\ÛÜ™X]R[‘›YÚOHš[Â‚BB\Ë˜]]ÔÝ\ÛÜ™X]R[‘›YÚHXZÙJX\ÜÝš[™×\ÝXÝßJB‚B_B‚B\Ë˜]]ÔÝ\ÛÜ™X]R[‘›YÚÝ\ÚË’QHHÝXÝß^ßB‚B\Ë˜]]ÔÝ\ÛÜ™X]S]K•[›ØÚÊ
+B‚B\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[SÝÛ™Y‚_B‚‚\Ë˜]]ÔÝ\ÛÜ™X]S]K“ØÚÊ
+B‚YY™\ˆË˜]]ÔÝ\ÛÜ™X]S]K•[›ØÚÊ
+B‚ZYˆË˜]]ÔÝ\ÛÜ™X]R[‘›YÚOHš[Â‚B\Ë˜]]ÔÝ\ÛÜ™X]R[‘›YÚHXZÙJX\ÜÝš[™×\ÝXÝßJB‚_B‚ZYˆË[‘›YÚHË˜]]ÔÝ\ÛÜ™X]R[‘›YÚÝ\ÚË’QNÈ[‘›YÚÂ‚B\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[SÜÝ‚_B‚‚Z[[H[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[[
+\ÚË“Y]Y]JB‚\Ý[R[‘›YÚH[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚË“Y]Y]JB‚ZYˆZ[[	‰ˆ\Ý[R[‘›YÚÂ‚B\™]\›ˆ]]ÔÝ\ÛÜ™X]S›Ò[[‚_B‚\Ù]\‹Ù]\“ÒÈHËœ™\ËŠ\ÚÓY]Y]RÙ^TÙ]\ŠB‚\™[[Ý™\‹™[[Ý™\“ÒÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠB‚ZYˆ\Ù]\“ÒÈ\™[[Ý™\“ÒÈÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š˜]]Ë\Ý\[Û‹XÜ™X]HÛZ[H[˜]˜Z[X›Nˆ™\ÜÚ]ÜžHXÚÜÈY]Y]Hš[Z]]™\È‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+JB‚B\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[Q\œ›Ü‚‚_B‚ZYˆÝ[R[‘›YÚÂ‚BKËÈ[ˆ[‹Y›YÚX\šÙ\ˆÚ]Ý]HØØ[ÝÛ™\ˆ™[Û™ÜÈÈH™]š[Ý\Â‚BKËÈ›ØÙ\ÜËÜˆÈHÛZ[H]Ü˜\ÚY™]ÙY[ˆ]ÈÛÈÜš]\Ëˆ™XZ[‚BKËÈHÜšYÚ[˜[[[™Y›Ü™HZÚ[™ÈHœ™\Ú™\Ù\˜][Û‹‚‚BZYˆZ[[Â‚BBZYˆ\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^JÝ\ÚË’Q[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]KYJNÈ\œˆOHš[Â‚BBB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™\ÝÜ™HÝ[H]]Ë\Ý\[Û‹XÜ™X]H[[‹‚BBBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚BBB\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[Q\œ›Ü‚‚BB_B‚B_B‚BZYˆË\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚË’Q[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]R[‘›YÚ
+NÈ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆÝ[H]]Ë\Ý\[Û‹XÜ™X]HX\šÙ\ˆ‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚BB\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[Q\œ›Ü‚‚B_B‚_B‚ZYˆ\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^JÝ\ÚË’Q[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]R[‘›YÚYJNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\œÚ\Ý]]Ë\Ý\[Û‹XÜ™X]H[‹Y›YÚX\šÙ\ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[Q\œ›Ü‚‚_B‚XÛZ[YY\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚË’Q[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]JB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛZ[H]]Ë\Ý\[Û‹XÜ™X]H[[‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[Q\œ›Ü‚‚_B‚ZYˆXÛZ[YYÂ‚BWËÈH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚË’Q[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]R[‘›YÚ
+B‚B\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[SÜÝ‚_B‚\Ë˜]]ÔÝ\ÛÜ™X]R[‘›YÚÝ\ÚË’QHHÝXÝß^ßB‚\™]\›ˆ]]ÔÝ\ÛÜ™X]PÛZ[SÝÛ™YŸB‚™[˜È
+È
+”Ù\šXÙJHÛX\]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚÒQÝš[™ÊHÂ‚\Ë˜]]ÔÝ\ÛÜ™X]S]K“ØÚÊ
+B‚Y[]JË˜]]ÔÝ\ÛÜ™X]R[‘›YÚ\ÚÒQ
+B‚\Ë˜]]ÔÝ\ÛÜ™X]S]K•[›ØÚÊ
+BŸB‚™[˜È
+È
+”Ù\šXÙJHÝÛœÐ]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚÒQÝš[™ÊH›ÛÛÂ‚\Ë˜]]ÔÝ\ÛÜ™X]S]K“ØÚÊ
+B‚YY™\ˆË˜]]ÔÝ\ÛÜ™X]S]K•[›ØÚÊ
+B‚WËÝÛ™YHË˜]]ÔÝ\ÛÜ™X]R[‘›YÚÝ\ÚÒQB‚\™]\›ˆÝÛ™YŸB‚‹ËÈ™\ÝÜ™P]]ÔÝ\ÛÜ™X]H™\ÝÜ™\ÈH˜Z[Y™\Ù\˜][Ûˆ[™X]™\ÈB‹ËÈ\˜X›H[[›ÜˆH™^Y™XÞXÛHÝÙY\ˆHÜšYÚ[˜[[[\Â‹ËÈÜš][ˆ™Y›Ü™HH[‹Y›YÚX\šÙ\ˆ\È™[[Ý™YÛÈZ]\ˆÜš]HÜ™\š[™Â‹ËÈÝ[X]™\È™XÛÝ™\žHÛÜšÈY\ˆH›ØÙ\ÜÈ^]‚™[˜È
+È
+”Ù\šXÙJH™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝÛÛ^ÛÛ^\ÚÒQ]™[˜[YHÝš[™ÊHÂ‚\Ù]\‹Ù]\“ÒÈHËœ™\ËŠ\ÚÓY]Y]RÙ^TÙ]\ŠB‚\™[[Ý™\‹™[[Ý™\“ÒÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠB‚ZYˆ\Ù]\“ÒÈ\™[[Ý™\“ÒÈÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ™\ÜÚ]ÜžHØ[››Ý™\ÝÜ™H]]Ë\Ý\[Û‹XÜ™X]H™\Ù\˜][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+JB‚B\Ë˜ÛX\]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚÒQ
+B‚B\™]\›‚‚_B‚ZYˆ\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]KYJNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈ™\ÝÜ™H]]Ë\Ý\[Û‹XÜ™X]H[[‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\Ë˜ÛX\]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚÒQ
+B‚B\™]\›‚‚_B‚ZYˆË\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]R[‘›YÚ
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈÛX\ˆ]]Ë\Ý\[Û‹XÜ™X]H[‹Y›YÚX\šÙ\ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚_B‚\Ë˜ÛX\]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚÒQ
+BŸB‚‹ËÈ\ØØ\™]]ÔÝ\ÛÜ™X]HÛÛœÝ[Y\ÈH™\Ù\˜][ÛˆÚ[ˆH\ÚÈ›ÈÛ™Ù\‚‹ËÈ™YYÈHÜ™X]K][YH][˜Ú
+›Üˆ^[\KH\›Z[˜[ˆÜˆHÝ\Ú]Ý]‹ËÈ]]Ë\Ý\
+Kˆ]\È[[[Û˜[HÙ\\˜]Hœ›ÛH™\ÝÜ™P]]ÔÝ\ÛÜ™X]K‚™[˜È
+È
+”Ù\šXÙJH\ØØ\™]]ÔÝ\ÛÜ™X]JÝÛÛ^ÛÛ^\ÚÒQ]™[˜[YHÝš[™ÊHÂ‚ZYˆ™[[Ý™\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠNÈÚÈÂ‚BZYˆË\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]R[‘›YÚ
+NÈ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈÛX\ˆ]]Ë\Ý\[Û‹XÜ™X]H[‹Y›YÚX\šÙ\ˆ‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B_B‚_B‚\Ë˜ÛX\]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚÒQ
+BŸB‚‹ËÈÛÛ\]P]]ÔÝ\ÛÜ™X]HÛX\œÈ›ÝY™XÞXÛHX\šÙ\œÈY\ˆHÙ\ÜÚ[ÛˆÜ‚‹ËÈ[ˆ\È\˜X›KˆHÙ\ÜÚ[Û‹Y^\Ý[˜ÙHÚXÚÈ[ˆÝ\\™XÛÝ™\žH[ÛÈØ[Â‹ËÈ\È[\‹ÚXÚXZÙ\ÈÛX[\Y[\Ý[Y\ˆH›ØÙ\ÜÈ™\Ý\‚™[˜È
+È
+”Ù\šXÙJHÛÛ\]P]]ÔÝ\ÛÜ™X]JÝÛÛ^ÛÛ^\ÚÒQ]™[˜[YHÝš[™ÊHÂ‚ZYˆ™[[Ý™\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠNÈÚÈÂ‚BY›ÜˆËÙ^HH˜[™ÙH×\Ýš[™ÞÛ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]K[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛÜ™X]R[‘›YÚHÂ‚BBZYˆË\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚÒQÙ^JNÈ\œˆOHš[Â‚BBB\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈÛX\ˆ]]Ë\Ý\[Û‹XÜ™X]HX\šÙ\ˆ‹‚BBBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™Ê›Y]Y]WÚÙ^H‹Ù^JK˜\‘\œ›ÜŠ\œŠJB‚BB_B‚B_B‚_B‚\Ë˜ÛX\]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚÒQ
+BŸB‚‹ËÛ›Û[˜ÞXÛÜÛØÛÙÛš][›[ˆËÈ][˜Ú\Ü]ÚÛÛXš[™\È^\Ý[™ÈÛÜšÙ›ÝÈØ]\ÈÚ]\˜X›HÚÙ[ˆÝÛ™\œÚ\™[˜È
+È
+”Ù\šXÙJH]]ÔÝ\\ÚÑ›Ü“ØYYÝ\
+ÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\]™[˜[YHÝš[™Ë™\ÝÜ™T]Y]YT›Û[Ý[Ûˆ›ÛÛÝ\˜[œÚ][Û’Q[]]ÔÝ\ÛÜ™X]PÛZ[YY›ÛÛ
+HÂ‚ZYˆ\ÚÈOHš[\ÚË”]Y]YY›Ü”Ý\QOHˆˆÝ\OHš[Â‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YY	‰ˆ\ÚÈOHš[Â‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚KËÈ[ˆ]]ÛX][Û‹XÜ™X]Y\ÚÉÜÈ[š]X[Ý\\ÈÝÛ™YžH]È]]ÛX][Û‚‚KËÈ[‹ˆH™YY\ˆ[	ÜÈ\ÚË›[Ý™Y
+Üˆ[žHÝ\ˆÛÜšÙ›ÝÈ[žJH]\Ý›Ý‚KËÈ][˜ÚHÙXÛÛ™Ù\ÜÚ[Ûˆ›Üˆ]ÈH]]ÛX][Ûˆ\Ü]ÚÜˆ]ÈÙZ[[™Â‚KËÈ™\^H\™›Ü›\ÈHÚ[™ÛH][˜Ú[™š[™ÈH[‹ˆÙYB‚KËÈ[Ù[Ë“Y]RÙ^P]]ÛX][Û”Ý\ÝÛ™Y‚‚ZYˆ[Ù[Ë]]ÛX][Û”Ý\ÝÛ™Y
+\ÚË“Y]Y]JH	‰ˆËœ™XÛÛ˜Ú[P]]ÛX][Û”Ý\ÝÛ™\œÚ\
+Ý\ÚÊHÂ‚BY[]J\ÚË“Y]Y]K[Ù[Ë“Y]RÙ^P]]ÛX][Û”Ý\ÝÛ™Y
+B‚_B‚ZYˆ[Ù[Ë]]ÛX][Û”Ý\ÝÛ™Y
+\ÚË“Y]Y]JHÂ‚B\Ë›ÙÙÙ\‹’[™›Ê]™[˜[YJÈŽˆ]]ÛX][Ûˆ[ˆÝÛœÈ\È\ÚÉÜÈÝ\ÈÚÚ\[™ÈÛÜšÙ›ÝÈ]]Ë\Ý\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚BB^˜\”Ýš[™Ê×ÜÝ\ÚY‹Ý\’Q
+JB‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ë™\ØØ\™]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚ZYˆËœÚÚ\›ÜšÔ]]ÔÝ\
+Ý\ÚË]™[˜[YK]]ÔÝ\ÛÜ™X]PÛZ[YY
+HÂ‚B\™]\›‚‚_B‚ZYˆ[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[[
+\ÚË“Y]Y]JH[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚË“Y]Y]JH]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚B\Ù\ÜÚ[ÛœË\œˆHËœ™\Ë“\Ý\ÚÔÙ\ÜÚ[ÛœÊÝ\ÚË’Q
+B‚BZYˆ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈÚXÚÈ^\Ý[™ÈÙ\ÜÚ[ÛœÈ™Y›Ü™H]]Ë\Ý\[Û‹XÜ™X]HÛZ[H‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚BBZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BBB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚BB_B‚BB\™]\›‚‚B_B‚BZYˆ[ŠÙ\ÜÚ[ÛœÊHˆÂ‚BB\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚BB\™]\›‚‚B_B‚_B‚ZYˆËœÚÝ[ÚÚ\\›Z[˜[]]ÔÝ\
+Ý\ÚÊHÂ‚B\Ë˜ÛÛœÝ[YRYUÛÜšÙ›ÝÓ[Ý™JÝ\ÚÊB‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ë™\ØØ\™]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚KËÈÛ™K\ÚÝ[Ý™HÜ[ÛœÈØ[ˆÝ\™\ÜÈ\È[žKˆ™XY[™ÛÛœÝ[YHB‚KËÈ˜[œÚY[X\šÙ\ˆ™Y›Ü™HHY™\œ™Y[][˜ÚÚXÚÎˆÝ\Ú\ÙH[ˆ^\Ý[™Â‚KËÈY™\œ™Y[[ÛÝ[][˜ÚHYÙ[]™[ˆÝYÚH[Ý™H\ÚÙYÂ‚KËÈ[™YKˆ™]Z[š[™ÈHY™\œ™Y[[
+›Ý[][™È]
+HÙY\ÈH]\‚‚KËÈ[YÚX›H[žHX›HÈ\ÙH]‚‚[[Ý™SÜ[ÛœÈHËÛÜšÙ›ÝÓ[Ý™T[™[™ÓÜ[ÛœÊ\ÚÊB‚ZYˆ[Ý™SÜ[ÛœÈOHš[Â‚B\Ë˜ÛX\•ÛÜšÙ›ÝÓ[Ý™T[™[™ÊÝ\ÚË’Q
+B‚_B‚\Ý\™\ÜÙYžS[Ý™HH[Ý™SÜ[ÛœÈOHš[	‰ˆ]ÛÜšÙ›ÝÛ[Ý™K”ÚÝ[]]ÔÝ\YÙ[
+Ý\[Ý™SÜ[ÛœÊB‚KËÈHY™\œ™YÝ\\È\ÚË[]™[[[ˆH[Ý™H[È[ˆYÙ[\ÜÈÝ\‚KËÈ™\Ù\™\ÈH™XÛÜ™›ÜˆH™^YÙ[Ý\ˆÝ\ˆ]™[È™]Z[ˆZ\‚‚KËÈ^\Ý[™ÈY™\œ™Y[][˜Ú[YÚXš[]K‚‚\™]Z[‘Y™\œ™YÝ\HÝ\™\ÜÙYžS[Ý™H‚BJ]™[˜[YHOH]™[Ë•\ÚÓ[Ý™Y	‰ˆ]ÛÜšÙ›ÝÛ[Ý™K”ÚÝ[]]ÔÝ\YÙ[
+Ý\š[
+JB‚ZYˆ\™]Z[‘Y™\œ™YÝ\	‰ˆË›][˜ÚY™\œ™Y\ÚÊÝ\ÚË]™[˜[YK™\ÝÜ™T]Y]YT›Û[Ý[Û‹]]ÔÝ\ÛÜ™X]PÛZ[YY
+HÂ‚B\™]\›‚‚_B‚ZYˆ]ÛÜšÙ›ÝÛ[Ý™K”ÚÝ[]]ÔÝ\YÙ[
+Ý\[Ý™SÜ[ÛœÊHÂ‚B\Ë›ÙÙÙ\‹‘XYÊ]™[˜[YJÈŽˆ\™Ù]Ý\\È›È]]Ë\Ý\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚BB^˜\”Ýš[™Ê×ÜÝ\ÚY‹Ý\’Q
+JB‚BZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÂ‚BB\Ë™\ØØ\™]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚B_B‚B\™]\›‚‚_B‚‚XÛZ[T™\Ý[HË˜ÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú
+Ý\ÚË]]ÔÝ\ÛÜ™X]PÛZ[YY
+B‚ZYˆÛZ[T™\Ý[OH]]ÔÝ\ÛÜ™X]PÛZ[SÜÝÛZ[T™\Ý[OH]]ÔÝ\ÛÜ™X]PÛZ[Q\œ›ÜˆÂ‚B\Ë›ÙÙÙ\‹‘XYÊ]™[˜[YJÈŽˆ]]Ë\Ý\[Û‹XÜ™X]HÛZ[HY›ÝÚ[ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\•Z[
+˜ÛZ[WÜ™\Ý[‹Z[
+ÛZ[T™\Ý[
+JJB‚B\™]\›‚‚_B‚\™\ÝÜ™P]]ÔÝ\ÛÜ™X]HHÛZ[T™\Ý[OH]]ÔÝ\ÛÜ™X]PÛZ[SÝÛ™Y‚‚ZYˆËš\ÓÙ™šXÙU\ÚÊÝ\ÚË’Q
+HÂ‚B\Ë˜]]ÔÝ\Ù™šXÙU\ÚÑ›Ü“ØYYÝ\
+Ý\ÚËÝ\]™[˜[YK™\ÝÜ™T]Y]YT›Û[Ý[Û‹Ý\˜[œÚ][Û’Q[Ý™SÜ[ÛœË™\ÝÜ™P]]ÔÝ\ÛÜ™X]JB‚B\™]\›‚‚_B‚‚]ÛÜšÙ›ÝÐYÙ[›Ùš[RQHËœ™\ÛÛ™TÝ\YÙ[›Ùš[Q›Ü•\ÚÊÝ\ÚËÝ\
+B‚XYÙ[›Ùš[RQHÛÜšÙ›ÝÐYÙ[›Ùš[RQ‚ZYˆYÙ[›Ùš[RQOHˆˆÂ‚BXYÙ[›Ùš[RQÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^PYÙ[›Ùš[RQKŠÝš[™ÊB‚_B‚Y^XÝ]Ü’QÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^Q^XÝ]Ü’QKŠÝš[™ÊB‚Y^XÝ]Ü”›Ùš[RQÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^Q^XÝ]Ü”›Ùš[RQKŠÝš[™ÊB‚\[“[ÙHHÝ\’\ÓÛ‘[\XÝ[ÛŠÙ›[Ù[Ë“Û‘[\‘[˜X›T[“[ÙJB‚\]Y]YT›Û[Ý[Û•ÚÙ[ˆH]Y]YT›Û[Ý[Û“Y™XÞXÛUÚÙ[Š\ÚÊB‚‚\Ë›ÙÙÙ\‹’[™›Ê]™[˜[YJÈŽˆÝ\[™È\ÚÈ
+›ÈÙ\ÜÚ[Û‹]]Ë\Ý\Ý\
+H‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚B^˜\”Ýš[™Ê×ÜÝ\ÚY‹Ý\’Q
+K‚B^˜\”Ýš[™Ê˜YÙ[Ü›Ùš[WÚY‹YÙ[›Ùš[RQ
+K‚B^˜\”Ýš[™Ê™^XÝ]Ü—ÚY‹^XÝ]Ü’Q
+K‚B^˜\”Ýš[™Ê™^XÝ]Ü—Ü›Ùš[WÚY‹^XÝ]Ü”›Ùš[RQ
+K‚B^˜\›ÛÛ
+œ[—Û[ÙH‹[“[ÙJJB‚‚KËÈ\Þ[˜Îˆ]™[\È[]™\œÈÞ[˜Ú›Û›Ý\ÛNÈ›ØÚÚ[™È\™H8¡¤ˆ[Y[Ý]
+ÙYH[™U\ÚÓ[Ý™YÚ]Ù\ÜÚ[ÛˆØÊK‚‚YÛÈ[˜Ê
+HÂ‚BX\Þ[˜ÐÝHÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+B‚‚BKËÈÚ[ˆH\ÚÈ\ÈH\›X[™[]]Ë\Ý\ÝX\™X\šÙ\‹]YX[œÂ‚BKËÈ›Ý\È›Û[Ý[Ûˆ][™HØ]Ú\‰ÜÈÞ[˜Ú›Û›Ý\È]
+]]ÔÝ\™]šY]Õ\ÚÊB‚BKËÈØ[ˆš\™KˆÛ›HHš\œÝ]ÛZXÈÛZ[HÙˆY]RÙ^P]]ÔÝ\ÛZ[YYÚ[œÎÂ‚BKËÈHÜÙ\ˆÚÚ\È][˜Ú™XØ]\ÙHHÚ[›™\ˆÚ[[™H]‚‚BKËÈXœÙ[ÝX\™HÜ™[˜\žH
+›Û‹]Ø]Ú\ŠH]]Ë\Ý\È›ØÙYY\È™Y›Ü™K‚‚BWË\ÑÝX\™H\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÝX\™B‚BZYˆ\ÑÝX\™Â‚BBZYˆ\Ë˜ÛZ[P]]ÔÝ\
+\Þ[˜ÐÝ\ÚË’Q]™[˜[YJHÂ‚BBB\Ë›ÙÙÙ\‹‘XYÊ]™[˜[YJÈŽˆ]]Ë\Ý\ÛZ[HÜÝÈØ]Ú\ˆ]Ú[][˜Ú‹‚BBBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+JB‚BBB\™]\›‚‚BB_B‚B_B‚‚B\Ý\YÙ[›Ùš[RQHYÙ[›Ùš[RQ‚BZYˆÛÜšÙ›ÝÐYÙ[›Ùš[RQOHˆˆÂ‚BB\Ý\YÙ[›Ùš[RQHˆ‚‚B_B‚BWË\œˆHËœÝ\\ÚÊ\Þ[˜ÐÝ\ÚË’QÝ\YÙ[›Ùš[RQ^XÝ]Ü’Q^XÝ]Ü”›Ùš[RQˆ‹\ÚË‘\ØÜš\[Û‹Ý\’Q[“[ÙKYKš[Ý\\ÚÓÜ[ÛœÞÂ‚BBQ[žSÜ[ÛœÎˆ[Ý™SÜ[ÛœË‚BBUÛÜšÙ›ÝÑ[žRQˆÝ\˜[œÚ][Û’Q‚B_JB‚BZYˆ\œ›ÜœË’\Ê\œ‹\œÙZ[[™Ó][˜ÚY™\œ™Y
+HÂ‚BBKËÈHÝÙY\[™XYH\œÚ\ÝYH™\^H™XÛÜ™[™ÝÛœÈ™]žZ[™Â‚BBKËÈ\È][˜ÚÈ™\ÝÜš[™ÈHÛZ[HÚÙ[œÈ\™H
+\ÈHÙ[™\šXÂ‚BBKËÈ˜Z[\™H]™[ÝÈÙ\ÊHÛÝ[]HÙXÛÛ™]]Ë\Ý\][\‚BBKËÈ˜XÙH]™\^H[ÈHÝX›H][˜Ú[™X\šÚ[™ÈH\ÚÉÜÂ‚BBKËÈ]]Ë\Ý\Y˜Z[YX\šÙ\ˆÛÝ[Z\ÛX™[H]Y]YY][˜Ú\ÈB‚BBKËÈ˜Z[YÛ™K‚‚BB\Ë›ÙÙÙ\‹‘XYÊ]™[˜[YJÈŽˆ]]Ë\Ý\Y™\œ™YžHÙ\ÜÚ[ÛˆÙZ[[™ÎÈÚ[™\^HÛ˜ÙHØ\XÚ]Hœ™Y\È\‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+JB‚BBZYˆ™\ÝÜ™P]]ÔÝ\ÛÜ™X]HÂ‚BBB\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]J\Þ[˜ÐÝ\ÚË’Q]™[˜[YJB‚BB_B‚BB\™]\›‚‚B_B‚BZYˆ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹‘\œ›ÜŠ]™[˜[YJÈŽˆ˜Z[YÈ]]Ë\Ý\\ÚÈ‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚BBB^˜\‘\œ›ÜŠ\œŠJB‚BB\Ëš[™P]]ÔÝ\˜Z[\™J\Þ[˜ÐÝ\ÚË’Q]™[˜[YK]]ÔÝ\][˜ÚÚÙ[œÞÂ‚BBBZ\ÑÝX\™ˆ\ÑÝX\™‚BBB\™\ÝÜ™T]Y]YT›Û[Ý[ÛŽˆ™\ÝÜ™T]Y]YT›Û[Ý[Û‹‚BBB\]Y]YT›Û[Ý[Û•ÚÙ[Žˆ]Y]YT›Û[Ý[Û•ÚÙ[‹‚BBB\™\ÝÜ™P]]ÔÝ\ÛÜ™X]Nˆ™\ÝÜ™P]]ÔÝ\ÛÜ™X]K‚BB_JB‚BB\™]\›‚‚B_B‚BZYˆ™\ÝÜ™P]]ÔÝ\ÛÜ™X]HÂ‚BB\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]J\Þ[˜ÐÝ\ÚË’Q]™[˜[YJB‚B_B‚_J
+BŸB‚™[˜È\ÚÔ™\]Z\™\ÓX[X[›ÜšÔ”Ý\
+\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚\™\]Z\™YÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^Q›ÜšÔ”™\]Z\™\ÓX[X[Ý\KŠ›ÛÛ
+B‚\™]\›ˆ™\]Z\™YŸB‚™[˜È
+È
+”Ù\šXÙJHÚÚ\›ÜšÔ]]ÔÝ\
+ÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚË]™[˜[YHÝš[™Ë]]ÔÝ\ÛÜ™X]PÛZ[YY›ÛÛ
+H›ÛÛÂ‚ZYˆ]\ÚÔ™\]Z\™\ÓX[X[›ÜšÔ”Ý\
+\ÚÊHÂ‚B\™]\›ˆ˜[ÙB‚_B‚\Ë›ÙÙÙ\‹’[™›Ê]™[˜[YJÈŽˆ›ÜšÈ™]šY]È\ÚÈ\ÈØZ][™È›ÜˆHX[X[Ý\‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+JB‚ZYˆ]]ÔÝ\ÛÜ™X]PÛZ[YY[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[[
+\ÚË“Y]Y]JH[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚË“Y]Y]JHÂ‚B\Ë™\ØØ\™]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚_B‚\™]\›ˆYBŸB‚‹ËÈ]]ÔÝ\Ù™šXÙU\ÚÑ›Ü“ØYYÝ\\ÈHÙ™šXÙKX]Ø\™HÛÝ[\œ\ÙˆB‹ËÈØ[˜˜[ˆ][˜Ú]X›Ý™Kˆ[ˆÙ™šXÙH\ÚÈ\È›ÈÙ\ÜÚ[Û‹X˜\ÙY][˜Ú›Ý]B‹ËÈ
+ÙYH˜[Y]SÙ™šXÙT[[YQ[ŠH8 %Ý\\ÚÈØ[ˆ™]™\ˆÝXØÙYY›Üˆ]]‹ËÈ\ÝÙÜÈ›Ù™šXÙH[[YHÛÛ^\È[˜ÛÛ\]Hˆ[™Ý\È›Ý[™Ëˆ]Y]YB‹ËÈH[ˆ›ÝYÚH[™Ú[™IÜÈÙ™šXÙHY\\œÈ[œÝXYHØ[YHYXÚ[š\ÛHB‹ËÈØÚY[\‰ÜÈ™XÛÝ™\žHÝÙY\[™H˜\ÜÚYÛˆ\ÚÈˆ›ÝÈ[™XYH\ÙHÈÝ\‹ËÈÙ™šXÙHÛÜšÈ
+[\›˜[ÛÙ™šXÙKÜÙ\šXÙKÜØÚY[\—Ü™XÛÝ™\žK™ÛÊK‚™[˜È
+È
+”Ù\šXÙJH]]ÔÝ\Ù™šXÙU\ÚÑ›Ü“ØYYÝ\
+ÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\]™[˜[YHÝš[™Ë™\ÝÜ™T]Y]YT›Û[Ý[Ûˆ›ÛÛÝ\˜[œÚ][Û’Q[[Ý™SÜ[ÛœÈ
+ÛÜšÙ›ÝÛ[Ý™K‘[žSÜ[ÛœË™\ÝÜ™P]]ÔÝ\ÛÜ™X]H›ÛÛ
+HÂ‚\]Y]YT›Û[Ý[Û•ÚÙ[ˆH]Y]YT›Û[Ý[Û“Y™XÞXÛUÚÙ[Š\ÚÊB‚KËÈ\Þ[˜È›ÜˆHØ[YH™X\ÛÛˆ\ÈHØ[˜˜[ˆ]X›Ý™NˆH]™[\Â‚KËÈ[]™\œÈÞ[˜Ú›Û›Ý\ÛH[™›ØÚÚ[™È\™HÛÝ[Ý[H[™\‚‚KËÈ]X›\ÚYH[Ý™K‚‚YÛÈ[˜Ê
+HÂ‚BX\Þ[˜ÐÝHÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+B‚‚BWË\ÑÝX\™H\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÝX\™B‚BZYˆ\ÑÝX\™Â‚BBZYˆ\Ë˜ÛZ[P]]ÔÝ\
+\Þ[˜ÐÝ\ÚË’Q]™[˜[YJHÂ‚BBB\Ë›ÙÙÙ\‹‘XYÊ]™[˜[YJÈŽˆ]]Ë\Ý\ÛZ[HÜÝÈØ]Ú\ˆ]Ú[][˜Ú‹‚BBBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+JB‚BBB\™]\›‚‚BB_B‚B_B‚‚B[Ý]ÛÛYK\œˆHËœ]Y]YSÙ™šXÙP]]ÔÝ\[Š\Þ[˜ÐÝ\ÚËÝ\Ý\˜[œÚ][Û’Q[Ý™SÜ[ÛœÊB‚BZYˆ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹‘\œ›ÜŠ]™[˜[YJÈŽˆ˜Z[YÈ]Y]YHÙ™šXÙH]]Ë\Ý\[ˆ‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚BBB^˜\‘\œ›ÜŠ\œŠJB‚BB\Ëš[™P]]ÔÝ\˜Z[\™J\Þ[˜ÐÝ\ÚË’Q]™[˜[YK]]ÔÝ\][˜ÚÚÙ[œÞÂ‚BBBZ\ÑÝX\™ˆ\ÑÝX\™‚BBB\™\ÝÜ™T]Y]YT›Û[Ý[ÛŽˆ™\ÝÜ™T]Y]YT›Û[Ý[Û‹‚BBB\]Y]YT›Û[Ý[Û•ÚÙ[Žˆ]Y]YT›Û[Ý[Û•ÚÙ[‹‚BBB\™\ÝÜ™P]]ÔÝ\ÛÜ™X]Nˆ™\ÝÜ™P]]ÔÝ\ÛÜ™X]K‚BB_JB‚BB\™]\›‚‚B_B‚BKËÈÙÈHÝ]ÛÛYHÛ›HY\ˆH][\XÝX[H™\ÛÛ™\È8 %HÙÂ‚BKËÈÚ]H\È™\XÙY˜[ˆ™Y›Ü™HHÛÜ›Ý][™H™[ÝÈ]ÛÈ]‚BKËÈ\ÜÙ\YH]Y]YY[ˆÚ]\ˆÜˆ›ÝÛ™HØ\Ëˆ]Y]YSÝ]ÛÛYT]Y]YY‚BKËÈ\ÈHÛ›HØ\ÙH]YX[œÈH™]È[œÈ›ÝÈØ\ÈXÝX[H[œÙ\YÂ‚BKËÈY\YØÛØ[\ØÙY\™HÙÙÙY]XYÈÛÈH™KY[žH]\Â‚BKËÈÛÜœ™XÝHÝ\™\ÜÙYÚ][ˆ]ÈÝÛˆÚ[™ÝÈÙ\È›Ý™XY\ÈB‚BKËÈ][˜Ú˜Z[\™K‚‚BZYˆÝ]ÛÛYHOH[™Ú[™K”]Y]YSÝ]ÛÛYT]Y]YYÂ‚BB\Ë›ÙÙÙ\‹’[™›Ê]™[˜[YJÈŽˆ]Y]YYÙ™šXÙH[ˆ
+›ÈÙ\ÜÚ[Û‹]]Ë\Ý\Ý\
+H‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚BBB^˜\”Ýš[™Ê×ÜÝ\ÚY‹Ý\’Q
+JB‚BBZYˆ™\ÝÜ™P]]ÔÝ\ÛÜ™X]HÂ‚BBB\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]J\Þ[˜ÐÝ\ÚË’Q]™[˜[YJB‚BB_B‚BB\™]\›‚‚B_B‚B\Ë›ÙÙÙ\‹‘XYÊ]™[˜[YJÈŽˆÙ™šXÙH]]Ë\Ý\[ˆ›Ý]Y]YY‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚BB^˜\”Ýš[™Ê×ÜÝ\ÚY‹Ý\’Q
+K‚BB^˜\”Ýš[™Ê›Ý]ÛÛYH‹Ýš[™ÊÝ]ÛÛYJJJB‚BZYˆ™\ÝÜ™P]]ÔÝ\ÛÜ™X]HÂ‚BB\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]J\Þ[˜ÐÝ\ÚË’Q]™[˜[YJB‚B_B‚_J
+BŸB‚‹ËÈÙ™šXÙP]]ÔÝ\[”™X\ÛÛˆZ\œ›ÜœÈÙ™šXÙKÜÙ\šXÙK”[”™X\ÛÛ•\ÚÐ\ÜÚYÛ™Y‹ËÈ
+\Ú×Ø\ÜÚYÛ™YŠKˆÙ\\ÈH]\˜[˜]\ˆ[ˆ[\Ü[™Â‹ËÈ[\›˜[ÛÙ™šXÙKÜÙ\šXÙNˆHÛÈXÚØYÙ\È[[[Û˜[H]›ÚY[\Ü[™Â‹ËÈXXÚÝ\ˆ
+ÙYH[œÔÙ\šXÙQ[™Ú[™PY\\ˆ[ˆ˜XÚÙ[™\ÛXZ[‹™ÛÊKÛÈB‹ËÈÚ\™Y™X\ÛÛˆÝš[™È\È\XØ]Y˜]\ˆ[ˆ[YXÜ›ÜÜÈH›Ý[™\žK‚˜ÛÛœÝÙ™šXÙP]]ÔÝ\[”™X\ÛÛˆH\Ú×Ø\ÜÚYÛ™Y‚‚‹ËÈÙ™šXÙT[”^[ØYÛ™U[YR[œÝXÝ[ÛœÒÙ^H˜[Y\ÈH[‹\^[ØYšY[Ø\œžZ[™ÈB‹ËÈ[Ý™IÜÈÛ™K\ÚÝ[œÝXÝ[ÛœÈ[È[ˆÙ™šXÙH[‹ˆ]]\ÝX]ÚH™XY\ˆ[‚‹ËÈÙ™šXÙKÜÙ\šXÙH
+Ù™šXÙ\Ù\šXÙK”[”^[ØYÛ™U[YR[œÝXÝ[ÛœÒÙ^JNÈHÛÂ‹ËÈXÚØYÙ\È[[[Û˜[H]›ÚY[\Ü[™ÈXXÚÝ\‹ÛÈHÙ^H\È\XØ]Y‹ËÈ\ÈH]\˜[˜]\ˆ[ˆÚ\™YXÜ›ÜÜÈH›Ý[™\žH
+Ø[YH˜][Û˜[H\Â‹ËÈÙ™šXÙP]]ÔÝ\[”™X\ÛÛˆX›Ý™JK‚˜ÛÛœÝÙ™šXÙT[”^[ØYÛ™U[YR[œÝXÝ[ÛœÒÙ^HH›Û™WÝ[YWÚ[œÝXÝ[ÛœÈ‚‚‹ËÈ]Y]YSÙ™šXÙP]]ÔÝ\[ˆXZÙ\È]]×ÜÝ\ØYÙ[Ù™šXÙKX]Ø\™Nˆ[œÝXYÙ‚‹ËÈÝ\\ÚÈ
+Ø[˜˜[‹[Û›JK]™\ÛÛ™\È[ˆYÙ[HØ[YHØ^HHœš[X\žH‚‹ËÈ]Y]YWÜ[ˆ\™Ù]ÛÝ[8 %™Y™\œš[™ÈH\ÚÉÜÈÝ\œ™[[›™\ˆ\XÚ\[‹ËÈ˜[[™È˜XÚÈÈ]È\ÜÚYÛ™YH8 %[™]Y]Y\ÈH[ˆ›ÝYÚ[™Ú[™T[”]Y]YK‚™[˜È
+È
+”Ù\šXÙJH]Y]YSÙ™šXÙP]]ÔÝ\[ŠÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\Ý\˜[œÚ][Û’Q[[Ý™SÜ[ÛœÈ
+ÛÜšÙ›ÝÛ[Ý™K‘[žSÜ[ÛœÊH
+[™Ú[™K”]Y]YSÝ]ÛÛYK\œ›ÜŠHÂ‚ZYˆË™[™Ú[™T[”]Y]YHOHš[Â‚B\™]\›ˆˆ‹›]‘\œ›Ü™Š›Ù™šXÙH[ˆ]Y]YH\È›ÝÚ\™YŠB‚_B‚XYÙ[›Ùš[RQH\ÚË\ÜÚYÛ™YPYÙ[›Ùš[RQ‚ZYˆË™[™Ú[™Tš[X\žHOHš[Â‚B\™\ÛÛ™Y\œˆHË™[™Ú[™Tš[X\žK”š[X\žPYÙ[›Ùš[RQ
+ÝÝ\’Q\ÚË’Q
+B‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆˆ‹›]‘\œ›Ü™Šœ™\ÛÛ™Hš[X\žHYÙ[›ÜˆÙ™šXÙH]]Ë\Ý\Ûˆ\ÚÈ	\Îˆ	]È‹\ÚË’Q\œŠB‚B_B‚BZYˆ™\ÛÛ™YOHˆˆÂ‚BBXYÙ[›Ùš[RQH™\ÛÛ™Y‚B_B‚_B‚ZYˆYÙ[›Ùš[RQOHˆˆÂ‚B\™]\›ˆˆ‹›]‘\œ›Ü™Š››ÈYÙ[›Ùš[H™\ÛÛ™Y›ÜˆÙ™šXÙH]]Ë\Ý\Ûˆ\ÚÈ	\È‹\ÚË’Q
+B‚_B‚\^[ØYHX\ÜÝš[™×X[ž^ÛY]RÙ^U\ÚÒQˆ\ÚË’QB‚KËÈ[ˆÙ™šXÙH[ˆZ[È]È›Û\œ›ÛHH\‹\™X\ÛÛˆ[\]K›ÝB‚KËÈ\˜X›HÝ\›Û\ÛÈH[Ý™IÜÈÛ™K\ÚÝ[œÝXÝ[ÛœÈšYHÛˆH[‚‚KËÈ^[ØY[™\™H\[™YžHHÙ™šXÙH›Û\Z[\ˆ
+Z[›Û\™XYÂ‚KËÈÙ™šXÙT[”^[ØYÛ™U[YR[œÝXÝ[ÛœÒÙ^JKˆ™\Ù]ØÛÛ^\ÈH›Ë[Ü›ÜˆB‚KËÈœ™\ÚÙ™šXÙH[‹[™ÚÚ\ÜÝ\Ü›Û\Ú]›È[œÝXÝ[ÛœÈØ\È[™XYB‚KËÈÝ\™\ÜÙYžHHØ[\ˆ™Y›Ü™H\È]Ø\È™XXÚY‚‚ZYˆ[Ý™SÜ[ÛœÈOHš[	‰ˆ[Ý™SÜ[ÛœË’[œÝXÝ[ÛœÈOHˆˆÂ‚B\^[ØYÛÙ™šXÙT[”^[ØYÛ™U[YR[œÝXÝ[ÛœÒÙ^WHH[Ý™SÜ[ÛœË’[œÝXÝ[ÛœÂ‚_B‚\™\HH[™Ú[™K”]Y]YT[”™\]Y\ÝÂ‚BPYÙ[›Ùš[RQˆYÙ[›Ùš[RQ‚BU\ÚÒQˆ\ÚË’Q‚BPØ]\Ú[™Õ\ÚÒQˆ\ÚË’Q‚BUÛÜšÙ›ÝÔÝ\QˆÝ\’Q‚BT™X\ÛÛŽˆÙ™šXÙP]]ÔÝ\[”™X\ÛÛ‹‚BRY[\Ý[˜ÞRÙ^NˆÙ™šXÙP]]ÔÝ\Y[\Ý[˜ÞRÙ^J\ÚËYÙ[›Ùš[RQÝ\’QÝ\˜[œÚ][Û’Q
+K‚BT^[ØYˆ^[ØY‚_B‚ZYˆÝ\˜[œÚ][Û’QOHÂ‚B\™\KØ]\Ú[™ÔÝ\˜[œÚ][Û’QHÝ˜ÛÛ‹‘›Ü›X][
+Ý\˜[œÚ][Û’QL
+B‚_B‚\™]\›ˆË™[™Ú[™T[”]Y]YK”]Y]YT[ŠÝ™\JBŸB‚‹ËÈÙ™šXÙP]]ÔÝ\Y[\Ý[˜ÞRÙ^H\Ù\ÈH[[]]X›HÛÜšÙ›ÝË\Ý\˜[œÚ][Û‚‹ËÈ›ÝÈ\ÈH\‹Y[žHÛÛ\Û™[ˆH™\›ÈÝ\˜[œÚ][Û’QYX[œÈB‹ËÈ\‹[ØØÝ\œ™[˜ÙHY[]H\È[˜]˜Z[X›KÛÈH[œ]Y]YHÛÙ\ÈÙ^[\ÜÈ˜]\‚‹ËÈ[ˆ˜[[™È˜XÚÈÈH[YKY\š]™YÙ^H]ÛÝ[™]™\ˆÝ\™\ÜÈB‹ËÈ™Y[]™\žK‚™[˜ÈÙ™šXÙP]]ÔÝ\Y[\Ý[˜ÞRÙ^J\ÚÈ
+›[Ù[Ë•\ÚËYÙ[›Ùš[RQÝ\QÝš[™ËÝ\˜[œÚ][Û’Q[
+HÝš[™ÈÂ‚ZYˆÝ\˜[œÚ][Û’QOHÂ‚B\[œÜÙ\šXÙK”™\ÜÙ^[\ÜÑ[œ]Y]YJÙ™šXÙP]]ÔÝ\[”™X\ÛÛ‹[œÜÙ\šXÙK’Ù^[\ÜÐØ]\ÙU[œ™\ÛÛ™Yž™\›×ÜÝ\Ý˜[œÚ][ÛˆŠB‚B\™]\›ˆˆ‚‚_B‚Y[žRQHÝ˜ÛÛ‹‘›Ü›X][
+Ý\˜[œÚ][Û’QL
+B‚\™]\›ˆ›]”Üš[Š‰\Î‰\Î‰\Î‰\Î‰\È‹‚B[Ù™šXÙP]]ÔÝ\[”™X\ÛÛ‹\ÚË’QYÙ[›Ùš[RQÝ\Q[žRQ
+BŸB‚‹ËÈ[™P]]ÔÝ\˜Z[\™H™XÛÜ™ÈH˜Z[Y]]Ë\Ý\][\ˆ]™\ÝÜ™\ÈB‹ËÈY]RÙ^P]]ÔÝ\ÛZ[YYÚÙ[ˆÛ›HÚ[ˆ\ÑÝX\™\ÈYNˆÛZ[P]]ÔÝ\\Â‹ËÈÛ›H]™\ˆØ[Y
+[™HÚÙ[ˆÛ›H]™\ˆZÙ[ŠHÚ[ˆH\ÚÈØ\œšY\Â‹ËÈY]RÙ^P]]ÔÝ\ÝX\™ÛÈ™\ÝÜš[™È][˜ÛÛ™][Û˜[HÝ[\Â‹ËÈ]]×ÜÝ\ØÛZ[YYÛÈ\ÚÜÈ]™]™\ˆØ\œšYYHÝX\™ÛÜœ\[™ÈB‹ËÈ[˜\šX[ØÝ[Y[Y]Y]RÙ^P]]ÔÝ\ÝX\™ˆ][ÛÈ™\ÝÜ™\Â‹ËÈY]RÙ^P]]ÔÝ\ÛÜ™X]HÚ[ˆ\È][\ÛZ[YY]ÛÈHÝ\\ÚËÜ]Y]YB‹ËÈ˜Z[\™H™Y›Ü™HH\˜X›HÙ\ÜÚ[ÛˆÜˆ[ˆ^\ÝÈX]™\ÈH\ÚÈ™]žXX›HžB‹ËÈH™^Ý\\ÝÙY\[œÝXYÙˆÝ˜[™YÚ]›ÈX\šÙ\ˆ][ˆ][ÛÂ‹ËÈÝ[\ÈY]RÙ^P]]ÔÝ\˜Z[YÛÈH˜Z[\™HÝ\™˜XÙ\ÈÛˆH\ÚÈØ\™‹ËÈ[œÝXYÙˆÛ›H[ˆ˜XÚÙ[™ÙÜË‚™[˜È
+È
+”Ù\šXÙJH[™P]]ÔÝ\˜Z[\™JÝÛÛ^ÛÛ^\ÚÒQ]™[˜[YHÝš[™ËÚÙ[œÈ]]ÔÝ\][˜ÚÚÙ[œÊHÂ‚ZYˆÚÙ[œËš\ÑÝX\™Â‚B\Ëœ™\ÝÜ™P]]ÔÝ\ÛZ[JÝ\ÚÒQ]™[˜[YJB‚_B‚ZYˆÚÙ[œËœ™\ÝÜ™T]Y]YT›Û[Ý[ÛˆÂ‚B\Ëœ™\ÝÜ™U\ÚÓY™XÞXÛUÚÙ[ŠÝ\ÚÒQ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™ËÚÙ[œËœ]Y]YT›Û[Ý[Û•ÚÙ[‹]™[˜[YJB‚_B‚ZYˆÚÙ[œËœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]HÂ‚B\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚÒQ]™[˜[YJB‚_B‚\ËœÙ]\ÚÐ]]ÔÝ\˜Z[YX\šÙ\ŠÝ\ÚÒQ]™[˜[YJBŸB‚‹ËÛ›Û[˜ÞXÛÜÛØÛÙÛš][›[ˆËÈY™\œ™Y][˜Ú\ÈÛÛÜ™[˜]HÛÈ\˜X›HÚÙ[œÈ[™\Þ[˜ÈÝXØÙ\ÜËÙ˜Z[\™HÛX[\™[˜È
+È
+”Ù\šXÙJH][˜ÚY™\œ™Y\ÚÊÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚË]™[˜[YHÝš[™Ë™\ÝÜ™T]Y]YT›Û[Ý[Ûˆ›ÛÛ]]ÔÝ\ÛÜ™X]PÛZ[YY‹‹˜›ÛÛ
+H›ÛÛÂ‚ZYˆ\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚\˜]ËÚÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^QY™\œ™Y][˜ÚB‚ZYˆ[ÚÈÂ‚B\™]\›ˆ˜[ÙB‚_B‚Y[˜ÛÙY\œˆHœÛÛ‹“X\œÚ[
+˜]ÊB‚ZYˆ\œˆOHš[Â‚BZYˆ[Š]]ÔÝ\ÛÜ™X]PÛZ[YY
+Hˆ	‰ˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÌHÂ‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚B_B‚B\™]\›ˆ˜[ÙB‚_B‚]˜\ˆ[[ÝXÝÂ‚BR[[Ýš[™ÈœÛÛŽˆš[[˜‚BPYÙ[›Ùš[RQÝš[™ÈœÛÛŽˆ˜YÙ[Ü›Ùš[WÚY˜‚BQ^XÝ]Ü’QÝš[™ÈœÛÛŽˆ™^XÝ]Ü—ÚY˜‚BQ^XÝ]Ü”›Ùš[RQÝš[™ÈœÛÛŽˆ™^XÝ]Ü—Ü›Ùš[WÚY˜‚BU\Ù\’QÝš[™ÈœÛÛŽˆ\Ù\—ÚY˜‚BT™XÛÜ™™XÙ[\ÙH›ÛÛœÛÛŽˆœ™XÛÜ™Ü™XÙ[Ý\ÙH˜‚BT›Û\Ýš[™ÈœÛÛŽˆœ›Û\˜‚BT[“[ÙH›ÛÛœÛÛŽˆœ[—Û[ÙH˜‚BP]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[œÛÛŽˆ˜]XÚY[È˜‚_B‚ZYˆ\œˆHœÛÛ‹•[›X\œÚ[
+[˜ÛÙY	š[[
+NÈ\œˆOHš[[[YÙ[›Ùš[RQOHˆˆÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ[˜[YY™\œ™Y][˜Ú[[‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚BZYˆ[Š]]ÔÝ\ÛÜ™X]PÛZ[YY
+Hˆ	‰ˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÌHÂ‚BB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]JÝ\ÚË’Q]™[˜[YJB‚B_B‚B\™]\›ˆYB‚_B‚XÜ™X]PÛZ[YYH˜[ÙB‚\™\]Y\ÝYÜ™X]PÛZ[HH[Š]]ÔÝ\ÛÜ™X]PÛZ[YY
+Hˆ	‰ˆ]]ÔÝ\ÛÜ™X]PÛZ[YYÌB‚ZYˆ™\]Y\ÝYÜ™X]PÛZ[H[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[[
+\ÚË“Y]Y]JH[Ù[Ë’\Ð]]ÔÝ\ÛÜ™X]R[‘›YÚ
+\ÚË“Y]Y]JHÂ‚BXÛZ[T™\Ý[HË˜ÛZ[P]]ÔÝ\ÛÜ™X]Q›Ü“][˜Ú
+Ý\ÚË™\]Y\ÝYÜ™X]PÛZ[JB‚B\ÝÚ]ÚÛZ[T™\Ý[Â‚BXØ\ÙH]]ÔÝ\ÛÜ™X]PÛZ[SÝÛ™Y‚‚BBXÜ™X]PÛZ[YYHYB‚BXØ\ÙH]]ÔÝ\ÛÜ™X]S›Ò[[‚‚BBZYˆ™\]Y\ÝYÜ™X]PÛZ[HÂ‚BBB\™]\›ˆYB‚BB_B‚BYY˜][‚‚BB\™]\›ˆYB‚B_B‚_B‚[][˜Ú[[H[[Ý\‚ZYˆ[[’[[OHœ™\\™HˆÂ‚B[][˜Ú[[H[[™\\™B‚_B‚YÛÈ[˜Ê
+HÂ‚B[][˜ÚÝHÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+B‚B]Ú\ÛZ[SÒÈHË˜ÛZ[QY™\œ™Y][˜Ú
+][˜ÚÝ\ÚË’Q]™[˜[YJB‚BZYˆXÛZ[SÒÈÂ‚BBZYˆÜ™X]PÛZ[YYÂ‚BBB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]J][˜ÚÝ\ÚË’Q]™[˜[YJB‚BB_B‚BB\™]\›‚‚B_B‚B[][˜Ú™\Ü][˜Ú\œˆHË“][˜ÚÙ\ÜÚ[ÛŠ][˜ÚÝ	“][˜ÚÙ\ÜÚ[Û”™\]Y\ÝÂ‚BBU\ÚÒQˆ\ÚË’Q[[ˆ][˜Ú[[YÙ[›Ùš[RQˆ[[YÙ[›Ùš[RQ‚BB\™]\ÙT™\\™Yš[X\žNˆ][˜Ú[[OH[[Ý\	‰ˆ[Ù[Ë’\ÔÝ\Ú[•[˜›ØÚÙY[[
+\ÚÊK‚BBQ^XÝ]Ü’Qˆ[[‘^XÝ]Ü’Q^XÝ]Ü”›Ùš[RQˆ[[‘^XÝ]Ü”›Ùš[RQ‚BBUÛÜšÙ›ÝÔÝ\Qˆ\ÚË•ÛÜšÙ›ÝÔÝ\Q›Û\ˆ[[”›Û\‚BBT[“[ÙNˆ[[”[“[ÙK]XÚY[Îˆ[[]XÚY[Ë][˜ÚÛÜšÜÜXÙNˆYK‚B_JB‚BZYˆ][˜Ú\œˆOHš[][˜Ú™\ÜOHš[[][˜Ú™\Ü”ÝXØÙ\ÜÈÂ‚BBZYˆ][˜Ú\œˆOHš[Â‚BBB[][˜Ú\œˆH\œ›ÜœË“™]Ê™Y™\œ™Y][˜Ú™]\›™Y[ˆ[œÝXØÙ\ÜÙ[™\ÜÛœÙHŠB‚BB_B‚BB\Ë›ÙÙÙ\‹‘\œ›ÜŠ]™[˜[YJÈŽˆ˜Z[YÈ][˜ÚY™\œ™Y\ÚÈ‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ][˜Ú\œŠJB‚BB\Ëœ™\ÝÜ™QY™\œ™Y][˜Ú
+][˜ÚÝ\ÚË’QÚ\]™[˜[YJB‚BBZYˆ™\ÝÜ™T]Y]YT›Û[Ý[ÛˆÂ‚BBB\Ëœ™\ÝÜ™U\ÚÓY™XÞXÛUÚÙ[Š][˜ÚÝ\ÚË’Q[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™Ë]Y]YT›Û[Ý[Û“Y™XÞXÛUÚÙ[Š\ÚÊK]™[˜[YJB‚BB_B‚BBZYˆÜ™X]PÛZ[YYÂ‚BBB\Ëœ™\ÝÜ™P]]ÔÝ\ÛÜ™X]J][˜ÚÝ\ÚË’Q]™[˜[YJB‚BB_B‚BB\™]\›‚‚B_B‚BZYˆÜ™X]PÛZ[YYÂ‚BB\Ë˜ÛÛ\]P]]ÔÝ\ÛÜ™X]J][˜ÚÝ\ÚË’Q]™[˜[YJB‚B_B‚BZYˆ[[”™XÛÜ™™XÙ[\ÙHÂ‚BB\Ëœ™XÛÜ™ÝXØÙ\ÜÙ[Y™\œ™Y\ÚÔ›Ùš[P\Þ[˜Ê][˜ÚÝ[[•\Ù\’Q][˜Ú™\ÜYÙ[›Ùš[RQ
+B‚B_B‚BKËÈX›\ÚH™\ÜÚ]ÜžKX˜XÚÙY\ÚË›ÝH™KXÛZ[HÛ˜\ÚÝ\Â‚BKËÈÛÜÝ\™HØ\\™YˆHÛÛ˜Ý\œ™[ÙZ[[™ÈY™\œ˜[Ø[ˆÜš]HHœ™\Ú‚BKËÈY™\œ™YÛ][˜Ú™XÛÜ™Ú[H][˜ÚÙ\ÜÚ[Ûˆ[œË[™[][™ÈB‚BKËÈÙ^Hœ›ÛHHÝ[H[‹[Y[[ÜžHÛÜHÛÝ[›Ý\ØØ\™]‚BKËÈÛÛ˜Ý\œ™[Üš]H[™X›\Ú]\ÈÛÛ™K‚‚BXÝ\œ™[\œˆHËœ™\Ë‘Ù]\ÚÊ][˜ÚÝ\ÚË’Q
+B‚BZYˆ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈ™[ØY\ÚÈY\ˆY™\œ™Y][˜ÚÈX›\Ú[™È™K[][˜ÚÛ˜\ÚÝ‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚BBXÝ\œ™[H\ÚÂ‚BBY[]JÝ\œ™[“Y]Y]K[Ù[Ë“Y]RÙ^QY™\œ™Y][˜Ú
+B‚BBXÝ\œ™[•\]Y]H[YK“›ÝÊ
+K•UÊ
+B‚B_B‚B\ËœX›\Ú\ÚÕ\]Y
+][˜ÚÝÝ\œ™[
+B‚_J
+B‚\™]\›ˆYBŸB‚‹ËÈÛZ[QY™\œ™Y][˜Ú™\Ù\™\ÈH][˜ÚZ[[Ù^\ÈÙˆH\ÚÉÜÈÚ\™Y‹ËÈY™\œ™YÛ][˜Ú™XÛÜ™›ÜˆHØ]H]\ÈX›Ý]Èš\™H
+ÒT›Û[Ý[ÛˆÜ‚‹ËÈ\[™[˜ÞH™\ÛÛ][ÛŠKˆ]ZÙ\ÈÛ›HH][˜ÚZ[[Ù^\È[™X]™\È[žB‹ËÈÛÛ˜Ý\œ™[K]Üš][ˆÙZ[[™×ÊˆÙ^\È[ˆXÙH
+PËMNXJH8 %HØ[YHÝX‹ZÙ^B‹ËÈZÙKÜ™\ÝÜ™H›ÝØÛÛÛZ[QY™\œ™Y][˜Ú›Ü”Ý\\Ù\È›ÜˆH\™XÝ\Ý\‹ËÈ]ÛÈHÛÈÛÛœÝ[Y\œÈÙˆHÚ\™Y™XÛÜ™Ø[ˆ™]™\ˆÛØ˜™\ˆXXÚ‹ËÈÝ\‰ÜÈ[ˆÙˆ]‚™[˜È
+È
+”Ù\šXÙJHÛZ[QY™\œ™Y][˜Ú
+ÝÛÛ^ÛÛ^\ÚÒQ]™[˜[YHÝš[™ÊH
+X\ÜÝš[™×Z[\™˜XÙ^ßK›ÛÛ
+HÂ‚]Ú\ÛZ[YY\œˆHËœ™\Ë•ZÙU\ÚÑY™\œ™Y][˜ÚÒTÙ^\ÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈÛZ[HY™\œ™Y][˜Ú‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[˜[ÙB‚_B‚\™]\›ˆÚ\ÛZ[YYŸB‚‹ËÈ™\ÝÜ™QY™\œ™Y][˜Ú]ÈH˜Z[Y][˜Ú	ÜÈÛZ[YYÙ^\È˜XÚËY\™Ú[™Â‹ËÈ[ÈÚ]]™\ˆH™XÛÜ™ÛÈ›ÝÈ˜]\ˆ[ˆ™\XÚ[™È]8 %ÛÈHÙZ[[™Â‹ËÈ™XÛÜ™Üš][ˆÚ[HH][˜ÚØ\È[ˆ›YÚÝ\š]™\ÈH™\ÝÜ™K‚™[˜È
+È
+”Ù\šXÙJH™\ÝÜ™QY™\œ™Y][˜Ú
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÚ\X\ÜÝš[™×Z[\™˜XÙ^ßK]™[˜[YHÝš[™ÊHÂ‚ZYˆ[ŠÚ\
+HOHÂ‚B\™]\›‚‚_B‚ZYˆ\œˆHËœ™\Ë”™\ÝÜ™U\ÚÑY™\œ™Y][˜ÚÒTÙ^\ÊÝ\ÚÒQÚ\
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈ™\ÝÜ™HY™\œ™Y][˜Ú[[‹˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚‹ËÈÛZ[P]]ÔÝ\]ÛZXØ[H™[[Ý™\ÈHY]RÙ^P]]ÔÝ\ÛZ[YYÚÙ[ˆœ›ÛHB‹ËÈ\ÚËˆ]™]\›œÈYHÛ›H›ÜˆHš\œÝØ[\ˆ]™[[Ý™\ÈHÙ^K‚‹ËÈ›Ý]H
+]™[Yš]™[ˆ]]ÔÝ\\ÚÑ›Ü”Ý\
+H[™]ˆ
+Ø]Ú\‰ÜÂ‹ËÈÞ[˜Ú›Û›Ý\È]]ÔÝ\™]šY]Õ\ÚÊH]\ÝØ[\ÈÚ[ˆHÚÙ[ˆ\È™\Ù[Â‹ËÈÛ›HHÚ[›™\ˆ›ØÙYYÈÈÝ\\ÚËˆÚ[ˆHÚÙ[ˆ\ÈXœÙ[
+Ü™[˜\žB‹ËÈ›Û‹]Ø]Ú\ˆ]]Ë\Ý\
+KHØ[\ˆÚÚ\ÈHÛZ[H[™][˜Ú\È\È™Y›Ü™K‚™[˜È
+È
+”Ù\šXÙJHÛZ[P]]ÔÝ\
+ÝÛÛ^ÛÛ^\ÚÒQ]™[˜[YHÝš[™ÊH›ÛÛÂ‚\™[[Ý™\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠB‚ZYˆ[ÚÈÂ‚B\™]\›ˆYHËÈ™\ÈÙ\Û‰ÝÝ\Ü]ÛZXÈ™[[Ý˜[È[ÝÈ][˜Ú‚_B‚XÛZ[YY\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛZ[YY
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈÛZ[H]]Ë\Ý\ÚÙ[ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙB‚_B‚\™]\›ˆÛZ[YYŸB‚‹ËÈ™\ÝÜ™P]]ÔÝ\ÛZ[H]ÈHY]RÙ^P]]ÔÝ\ÛZ[YYÚÙ[ˆ˜XÚÈÚ[ˆB‹ËÈ][˜Ú˜Z[ÈÛÈH]\ˆ]™[šYÙÙ\ˆØ[ˆ™]žKˆZ\œ›ÜœÈ™\ÝÜ™QY™\œ™Y][˜Ú‚™[˜È
+È
+”Ù\šXÙJH™\ÝÜ™P]]ÔÝ\ÛZ[JÝÛÛ^ÛÛ^\ÚÒQ]™[˜[YHÝš[™ÊHÂ‚\Ù]\‹ÚÈHËœ™\ËŠ[\™˜XÙHÂ‚BTÙ]\ÚÓY]Y]RÙ^JÛÛ^ÛÛ^Ýš[™ËÝš[™Ë[\™˜XÙ^ßJH\œ›Ü‚‚_JB‚ZYˆ[ÚÈÂ‚B\™]\›‚‚_B‚ZYˆ\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^P]]ÔÝ\ÛZ[YYYJNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈ™\ÝÜ™H]]Ë\Ý\ÛZ[H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚‹ËÈÙ]\ÚÐ]]ÔÝ\˜Z[YX\šÙ\ˆÝ[\ÈY]RÙ^P]]ÔÝ\˜Z[YÛˆH\ÚÈ[™‹ËÈ™\X›\Ú\È\ÚË\]YÛÈH˜Z[\™HÝ\™˜XÙ\ÈÛˆHØ\™ˆÛX\™YžB‹ËÈÛX\•\ÚÐ]]ÔÝ\˜Z[YX\šÙ\ˆÚ[ˆHÙ\ÜÚ[Ûˆ›ÜˆH\ÚÈ™^™XXÚ\Â‹ËÈÕT•S‘ËÔ•S“’S‘Ë‚™[˜È
+È
+”Ù\šXÙJHÙ]\ÚÐ]]ÔÝ\˜Z[YX\šÙ\ŠÝÛÛ^ÛÛ^\ÚÒQ]™[˜[YHÝš[™ÊHÂ‚\Ù]\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^TÙ]\’Y“›ÐXÝ]™TÙ\ÜÚ[ÛŠB‚ZYˆ[ÚÈÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ™\ÜÚ]ÜžHØ[››ÝÛÛ™][Û˜[HÙ]]]Ë\Ý\Y˜Z[YX\šÙ\ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+JB‚B\™]\›‚‚_B‚]Üš][‹\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^RY“›ÐXÝ]™TÙ\ÜÚ[ÛŠÝ\ÚÒQ[Ù[Ë“Y]RÙ^P]]ÔÝ\˜Z[YYJB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈÙ]]]Ë\Ý\Y˜Z[YX\šÙ\ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ]Üš][ˆÂ‚B\Ë›ÙÙÙ\‹‘XYÊ]™[˜[YJÈŽˆÚÚ\Y]]Ë\Ý\Y˜Z[YX\šÙ\ˆ™XØ]\ÙH\ÚÈÛÜšÈ\ÈXÝ]™H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+JB‚B\™]\›‚‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[\ÚÈOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š]™[˜[YJÈŽˆ˜Z[YÈØY\ÚÈ›Üˆ]]Ë\Ý\Y˜Z[YX›\Ú‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚\ËœX›\Ú\ÚÕ\]Y
+Ý\ÚÊBŸB‚‹ËÈ[™U\ÚÓ[Ý™YÚ]Ù\ÜÚ[Ûˆ[™\ÈHØ\ÙHÚ\™HH\ÚÈÚ][ˆ^\Ý[™ÈÙ\ÜÚ[Û‚‹ËÈ\È[Ý™Y™]ÙY[ˆÝ\Ëˆ]›ØÙ\ÜÙ\ÈÛ—Ù^]›ÜˆHÛÝ\˜ÙHÝ\[™Û—Ù[\‚‹ËÈ›ÜˆH\™Ù]Ý\‚‹ËÂ‹ËÈHÛ—Ù^]ÛÛ—Ù[\ˆ›ØÙ\ÜÚ[™È\È][˜ÚY\Þ[˜Ú›Û›Ý\ÛH™XØ]\ÙH\È[™\‚‹ËÈ[œÈÞ[˜Ú›Û›Ý\ÛH[œÚYHH[‹[Y[[ÜžH]™[\ÈX›\ÚØ[ˆYˆ›ØÙ\ÜÓÛ‘[\‚‹ËÈ›ØÚÜÈ
+K™Ë‹]]×ÜÝ\ØYÙ[ØZ][™È›ÜˆHYÙ[\›ŠKH[Ý™U\ÚÈ‹ËÈ[™\ˆ]X›\ÚYH]™[[ÛÈ›ØÚÜËØ]\Ú[™Èœ›ÝÜÙ\ˆ™\]Y\Ý[Y[Ý]Ë‚™[˜È
+È
+”Ù\šXÙJH[™U\ÚÓ[Ý™YÚ]Ù\ÜÚ[ÛŠÝÛÛ^ÛÛ^]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]JHÂ‚\Ëš[™U\ÚÓ[Ý™YÚ]˜\œšY\ŠÝ]K˜[ÙKš[
+BŸB‚™[˜È
+È
+”Ù\šXÙJH[™U\ÚÓ[Ý™YÚ]˜\œšY\ŠÝÛÛ^ÛÛ^]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]KX[X[˜\œšY\ˆ›ÛÛ]Y]YT›Û[Ý[Û•ÚÙ[ˆ[\™˜XÙ^ßJHÂ‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝ]K”Ù\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚË›[Ý™Yˆ˜Z[YÈØYÙ\ÜÚ[Ûˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹]K”Ù\ÜÚ[Û’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚\Ë™œ›ÛTÝ\[™\™Ù]›Ü•\ÚÓ[Ý™Y
+Ý]KÙ\ÜÚ[Û‹š[š[X[X[˜\œšY\‹]Y]YT›Û[Ý[Û•ÚÙ[ŠBŸB‚™[˜È
+È
+”Ù\šXÙJH[™U\ÚÓ[Ý™YÚ]ØYYÙ\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚Y]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]K‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Yœ›ÛTÝ\\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚[X[X[˜\œšY\ˆ›ÛÛ‚\]Y]YT›Û[Ý[Û•ÚÙ[ˆ[\™˜XÙ^ßKŠHÂ‚\Ë™œ›ÛTÝ\[™\™Ù]›Ü•\ÚÓ[Ý™Y
+Ý]KÙ\ÜÚ[Û‹œ›ÛTÝ\\™Ù]Ý\X[X[˜\œšY\‹]Y]YT›Û[Ý[Û•ÚÙ[ŠBŸB‚™[˜È
+È
+”Ù\šXÙJHœ›ÛTÝ\[™\™Ù]›Ü•\ÚÓ[Ý™Y
+‚XÝÛÛ^ÛÛ^‚Y]HØ]Ú\‹•\ÚÓ[Ý™Y]™[]K‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Yœ›ÛTÝ\\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚[X[X[˜\œšY\ˆ›ÛÛ‚\]Y]YT›Û[Ý[Û•ÚÙ[ˆ[\™˜XÙ^ßKŠHÂ‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\™]\›‚‚_B‚‚ZYˆ]K”]Y]YY›Ü”Ý\QOHˆˆ	‰ˆY]K•ÒTYZ]YÂ‚BYÛÈËœ›ØÙ\ÜÔ]Y]YY[Ý™Q^]
+‚BBXÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+K]K•\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\]K‘œ›ÛTÝ\Q‚BJB‚B\™]\›‚‚_B‚ZYˆX[X[˜\œšY\ˆÂ‚BYÛÈËœ›ØÙ\ÜÓX[X[[Ý™SY™XÞXÛUÚ]™YY\˜\œšY\Š‚BBXÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+K]K•\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\\™Ù]Ý\‚BBY]K‘œ›ÛTÝ\Q]K•ÔÝ\Q]K•\ÚÑ\ØÜš\[Û‹]K”Ý\˜[œÚ][Û’Q‚BJB‚B\™]\›‚‚_B‚YÛÈ[˜Ê
+HÂ‚BZYˆ\œˆHËœ›ØÙ\ÜÔÝ\^][™[\•Ú]Ý\Ê‚BBXÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+K]K•\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\\™Ù]Ý\‚BBY]K‘œ›ÛTÝ\Q]K•ÔÝ\Q]K•\ÚÑ\ØÜš\[Û‹]K”]Y]YT›Û[Ý[Û‹]Y]YT›Û[Ý[Û•ÚÙ[‹]K”Ý\˜[œÚ][Û’Q‚BJNÈ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š\ÚË›[Ý™YˆÝ\^][™[\ˆY™XÞXÛH˜Z[Y‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹]K•\ÚÒQ
+K‚BBB^˜\”Ýš[™Ê™œ›ÛWÜÝ\ÚY‹]K‘œ›ÛTÝ\Q
+K‚BBB^˜\”Ýš[™Ê×ÜÝ\ÚY‹]K•ÔÝ\Q
+K‚BBB^˜\‘\œ›ÜŠ\œŠJB‚B_B‚_J
+BŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÔÝ\^]
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹œ›ÛTÝ\QÝš[™ÊHÂ‚Yœ›ÛTÝ\\œˆHË›ØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝœ›ÛTÝ\Qœ]Y]YY[Ý™HÛÝ\˜ÙHŠB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈØYœ›ÛK\Ý\›Üˆ]Y]YY[Ý™HÛ—Ù^]‹‚BB^˜\”Ýš[™ÊœÝ\ÚY‹œ›ÛTÝ\Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ\œˆHËœ›ØÙ\ÜÔÝ\^]Ú]Ý\
+Ý\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\œ›ÛTÝ\Q
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ›ØÙ\ÜÈ]Y]YY[Ý™HÛ—Ù^]‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™ÊœÝ\ÚY‹œ›ÛTÝ\Q
+K˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÔÝ\^]Ú]Ý\
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹œ›ÛTÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\œ›ÛTÝ\QÝš[™ÊH\œ›ÜˆÂ‚ZYˆœ›ÛTÝ\OHš[Â‚B]˜\ˆ\œˆ\œ›Ü‚‚BYœ›ÛTÝ\\œˆHË›ØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝœ›ÛTÝ\Qœ]Y]YY[Ý™HÛÝ\˜ÙHŠB‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆ\œ‚‚B_B‚_B‚\Ëœ›ØÙ\ÜÓÛ‘^]
+Ý\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\
+B‚\™]\›ˆš[ŸB‚‹ËÈ[œÝ\™T]Y]YY[Ý™Q^]\ØÜš\Üˆ™XÛÜ™ÈHÛÝ\˜ÙHÝ\ÛˆH\˜X›B‹ËÈ]Y]YY[[Ý™HÚÙ[‹ˆÛ\ˆ›ÝÜÈX^HÛÛZ[ˆÛ›HYNÈH]™[^[ØY]Â‹ËÈHš\œÝ[]™\žH\Ü˜YHÜÙH›ÝÜÈ™Y›Ü™HH\Þ[˜Ú›Û›Ý\ÈÚYHY™™XÝ‚™[˜È
+È
+”Ù\šXÙJH[œÝ\™T]Y]YY[Ý™Q^]\ØÜš\ÜŠÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËœ›ÛTÝ\QÝš[™ÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[œ›ÛTÝ\QOHˆˆ\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆËÛÛ\]YH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^]ÛÛ\]YNÈÛÛ\]YÂ‚B\™]\›ˆ˜[ÙB‚_B‚]˜[YKX\šÙYH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^][™[™×B‚ZYˆ[X\šÙYÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ\ØÜš\Ü‹ÚÈH˜[YKŠX\ÜÝš[™×Z[\™˜XÙ^ßJNÈÚÈÂ‚BZYˆÛÝ\˜ÙKÈH\ØÜš\Ü–È™œ›ÛWÜÝ\ÚY—KŠÝš[™ÊNÈÛÝ\˜ÙHOHœ›ÛTÝ\QÂ‚BB\™]\›ˆYB‚B_B‚_B‚\Ù]\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^TÙ]\ŠB‚ZYˆ[ÚÈÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^JÝ\ÚË’Q[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^][™[™ËX\ÜÝš[™×Z[\™˜XÙ^ß^Â‚BH™œ›ÛWÜÝ\ÚYŽˆœ›ÛTÝ\Q‚_JNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\œÚ\Ý]Y]YY[Ý™HÛÝ\˜ÙHÝ\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙB‚_B‚\™]\›ˆYBŸB‚™[˜È]Y]YY[Ý™Q^]ÛÛ\]Y
+\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚WËÛÛ\]YH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^]ÛÛ\]YB‚\™]\›ˆÛÛ\]YŸB‚™[˜ÈX[X[[Ý™SY™XÞXÛT[™[™Ê\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆË[™[™ÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^SX[X[[Ý™SY™XÞXÛT[™[™×NÈ\[™[™ÈÂ‚B\™]\›ˆ˜[ÙB‚_B‚WËÛÛ\]YH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^SX[X[[Ý™SY™XÞXÛPÛÛ\]YB‚\™]\›ˆXÛÛ\]YŸB‚™[˜ÈX[X[[Ý™SY™XÞXÛPÛÛ\]Y
+\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚WËÛÛ\]YH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^SX[X[[Ý™SY™XÞXÛPÛÛ\]YB‚\™]\›ˆÛÛ\]YŸB‚™[˜ÈX[X[[Ý™SY™XÞXÛTÛÝ\˜ÙTÝ\
+\ÚÈ
+›[Ù[Ë•\ÚÊHÝš[™ÈÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆˆ‚‚_B‚]˜[YKÚÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^SX[X[[Ý™SY™XÞXÛT[™[™×B‚ZYˆ[ÚÈÂ‚B\™]\›ˆˆ‚‚_B‚ZYˆ\ØÜš\Ü‹ÚÈH˜[YKŠX\ÜÝš[™×Z[\™˜XÙ^ßJNÈÚÈÂ‚B\ÛÝ\˜ÙKÈH\ØÜš\Ü–È™œ›ÛWÜÝ\ÚY—KŠÝš[™ÊB‚B\™]\›ˆÛÝ\˜ÙB‚_B‚\™]\›ˆˆ‚ŸB‚‹ËÈ›ØÙ\ÜÔ]Y]YY[Ý™Q^][œÈHÛÝ\˜ÙK\Ý\ÚYHY™™XÝ^XÝHÛ˜ÙH\‚‹ËÈ\ÚËˆH[‹[Y[[ÜžHØÚÈÙ\šX[^™\È\XØ]H]™[[]™\šY\ËÚ[HB‹ËÈ[™[™ËØÛÛ\]YY]Y]HZ\ˆXZÙ\ÈHÜ™\š[™È™XÛÝ™\˜X›HY\ˆB‹ËÈ›ØÙ\ÜÈ™\Ý\‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÔ]Y]YY[Ý™Q^]
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Yœ›ÛTÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚Yœ›ÛTÝ\QÝš[™ËŠHÂ‚[ØÚÕ˜[YKÈHËœ]Y]YY[Ý™SY™XÞXÛSØÚÜË“ØYÜ”ÝÜ™J\ÚÒQ	œÞ[˜Ë“]]^ßJB‚[ØÚÈHØÚÕ˜[YKŠ
+œÞ[˜Ë“]]^
+B‚[ØÚË“ØÚÊ
+B‚YY™\ˆØÚË•[›ØÚÊ
+B‚‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[\ÚÈOHš[]Y]YY[Ý™Q^]ÛÛ\]Y
+\ÚÊHÂ‚B\™]\›‚‚_B‚ZYˆË[™[™ÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^][™[™×NÈ\[™[™ÈÂ‚B\™]\›‚‚_B‚ZYˆÛÝ\˜ÙTÝ\QH]Y]YY[Ý™Q^]ÛÝ\˜ÙTÝ\
+\ÚÊNÈÛÝ\˜ÙTÝ\QOHˆˆ	‰ˆÛÝ\˜ÙTÝ\QOHœ›ÛTÝ\QÂ‚BKËÈHÝ[H[]™\žHœ›ÛH[ˆX\›Y\ˆ[Ý™H]\Ý›Ý^XÝ]HYØZ[œÝB‚BKËÈX\šÙ\ˆ›ÜˆH™]Ù\ˆ]Y]YY[Ý™HÛˆHØ[YH\ÚË‚‚B\™]\›‚‚_B‚ZYˆË›Û”]Y]YY[Ý™Q^]Ý\OHš[Â‚B\Ë›Û”]Y]YY[Ý™Q^]Ý\
+
+B‚_B‚ZYˆ\œˆHËœ›ØÙ\ÜÔÝ\^]Ú]Ý\
+Ý\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\œ›ÛTÝ\Q
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ›ØÙ\ÜÈ]Y]YY[Ý™HÛ—Ù^]‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™ÊœÝ\ÚY‹œ›ÛTÝ\Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ\Ëœ\œÚ\Ý]Y]YY[Ý™Q^]ÛÛ\][ÛŠÝ\ÚÒQ
+HÂ‚B\™]\›‚‚_B‚\Ë˜ÛX\“X[X[[Ý™SY™XÞXÛT[™[™ÊÝ\ÚÒQ
+B‚ZYˆË›Û”]Y]YY[Ý™Q^]ÛÛ\]HOHš[Â‚B\Ë›Û”]Y]YY[Ý™Q^]ÛÛ\]J
+B‚_B‚\Ë˜ÛÛ[YT]Y]YY[Ý™SY™XÞXÛJÝ\ÚÒQœ›ÛTÝ\Q
+BŸB‚™[˜È
+È
+”Ù\šXÙJH\œÚ\Ý]Y]YY[Ý™Q^]ÛÛ\][ÛŠÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊH›ÛÛÂ‚\Ù]\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^TÙ]\ŠB‚ZYˆ[ÚÈÂ‚B\Ë›ÙÙÙ\‹•Ø\›Šœ]Y]YY[Ý™HÛÝ\˜ÙKY^]ÛÛ\][ÛˆØ[››Ý™H\œÚ\ÝY‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+JB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^]ÛÛ\]YYJNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\œÚ\Ý]Y]YY[Ý™HÛÝ\˜ÙKY^]ÛÛ\][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ™[[Ý™\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠNÈÚÈÂ‚BZYˆË\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^T]Y]YY[Ý™Q^][™[™ÊNÈ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆ]Y]YY[Ý™HÛÝ\˜ÙKY^]ÚÙ[ˆ‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B_B‚_B‚\™]\›ˆYBŸB‚™[˜È
+È
+”Ù\šXÙJHÛX\“X[X[[Ý™SY™XÞXÛT[™[™ÊÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊHÂ‚\™[[Ý™\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^T™[[Ý™\ŠB‚ZYˆ[ÚÈÂ‚B\™]\›‚‚_B‚ZYˆË\œˆH™[[Ý™\‹”™[[Ý™U\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^SX[X[[Ý™SY™XÞXÛT[™[™ÊNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆX[X[[Ý™HY™XÞXÛHÚÙ[ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚™[˜È
+È
+”Ù\šXÙJH\œÚ\ÝX[X[[Ý™SY™XÞXÛPÛÛ\][ÛŠÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊH›ÛÛÂ‚\Ù]\‹ÚÈHËœ™\ËŠ\ÚÓY]Y]RÙ^TÙ]\ŠB‚ZYˆ[ÚÈÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š›X[X[[Ý™HY™XÞXÛHÛÛ\][ÛˆØ[››Ý™H\œÚ\ÝY‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+JB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ\œˆHÙ]\‹”Ù]\ÚÓY]Y]RÙ^JÝ\ÚÒQ[Ù[Ë“Y]RÙ^SX[X[[Ý™SY™XÞXÛPÛÛ\]YYJNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\œÚ\ÝX[X[[Ý™HY™XÞXÛHÛÛ\][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙB‚_B‚\Ë˜ÛX\“X[X[[Ý™SY™XÞXÛT[™[™ÊÝ\ÚÒQ
+B‚\™]\›ˆYBŸB‚™[˜È
+È
+”Ù\šXÙJHÛÛ[YSX[X[[Ý™SY™XÞXÛJÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊH\œ›ÜˆÂ‚[]\Ý\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[]\ÝOHš[Â‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆ\œ‚‚B_B‚B\™]\›ˆ\œ›ÜœË“™]Ê›X[X[[Ý™HY™XÞXÛH\ÚÈ›Ý›Ý[™ŠB‚_B‚ZYˆ[X[X[[Ý™SY™XÞXÛPÛÛ\]Y
+]\Ý
+HÂ‚B\™]\›ˆš[‚_B‚ZYˆË™™YY\”[ÈOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š›X[X[[Ý™HY™XÞXÛH\È›È™YY\ˆ™XÛÛ˜Ú[\ˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+JB‚B\™]\›ˆ\œ›ÜœË“™]Ê›X[X[[Ý™HY™XÞXÛH™YY\ˆ™XÛÛ˜Ú[\ˆ\È[˜]˜Z[X›HŠB‚_B‚ZYˆ\œˆHË™™YY\”[Ë”™XÛÛ˜Ú[Q™YY\”[ÊÝ]\Ý•ÛÜšÙ›ÝÒQ]\Ý•ÛÜšÙ›ÝÔÝ\Q
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š›X[X[[Ý™HY™XÞXÛH™YY\ˆ™XÛÛ˜Ú[X][Ûˆ˜Z[Y‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ\œ‚‚_B‚\™]\›ˆš[ŸB‚™[˜È
+È
+”Ù\šXÙJHÛX\“X[X[[Ý™SY™XÞXÛSX\šÙ\œÒYÛÛ\]Y
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÛÛ\]Y][YK•[YJH
+›ÛÛ\œ›ÜŠHÂ‚XÛX[™\‹ÚÈHËœ™\ËŠX[X[[Ý™SY™XÞXÛSX\šÙ\ÛX[™\ŠB‚ZYˆ[ÚÈÂ‚B\™]\›ˆ˜[ÙK\œ›ÜœË“™]Êœ™\ÜÚ]ÜžHØ[››Ý]ÛZXØ[HÛX\ˆX[X[[Ý™HY™XÞXÛHX\šÙ\œÈŠB‚_B‚XÛX\™Y\œˆHÛX[™\‹ÛX\“X[X[[Ý™SY™XÞXÛSX\šÙ\œÒYÛÛ\]Y
+Ý\ÚÒQÛÛ\]Y]
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆX[X[[Ý™HY™XÞXÛHX\šÙ\œÈ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙK\œ‚‚_B‚ZYˆÛX\™YÂ‚BZYˆ\ÚËØY\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+NÈØY\œˆOHš[	‰ˆ\ÚÈOHš[Â‚BB\ËœX›\Ú\ÚÕ\]Y
+Ý\ÚÊB‚B_B‚_B‚\™]\›ˆÛX\™Yš[ŸB‚‹ËÈ›ØÙ\ÜÓX[X[[Ý™SY™XÞXÛUÚ]™YY\˜\œšY\ˆ[œÈHÜšYÚ[˜[[Ý™HY™XÞXÛB‹ËÈ™Y›Ü™HØZÚ[™È™YY\ˆ[ËˆH\‹]\ÚÈØÚÈ[™\˜X›H[™[™ËØÛÛ\]Y‹ËÈX\šÙ\œÈXZÙH\XØ]H[]™\šY\È[™™\Ý\™XÛÝ™\žHØY™K‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓX[X[[Ý™SY™XÞXÛUÚ]™YY\˜\œšY\Š‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Yœ›ÛTÝ\\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚Yœ›ÛTÝ\QÔÝ\Q\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚Y[žRQÈ‹‹š[ŠHÂ‚[ØÚÕ˜[YKÈHËœ]Y]YY[Ý™SY™XÞXÛSØÚÜË“ØYÜ”ÝÜ™J\ÚÒQ	œÞ[˜Ë“]]^ßJB‚[ØÚÈHØÚÕ˜[YKŠ
+œÞ[˜Ë“]]^
+B‚[ØÚË“ØÚÊ
+B‚YY™\ˆØÚË•[›ØÚÊ
+B‚‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[\ÚÈOHš[[X[X[[Ý™SY™XÞXÛT[™[™Ê\ÚÊHÂ‚B\™]\›‚‚_B‚ZYˆÛÝ\˜ÙTÝ\QHX[X[[Ý™SY™XÞXÛTÛÝ\˜ÙTÝ\
+\ÚÊNÈÛÝ\˜ÙTÝ\QOHˆˆ	‰ˆÛÝ\˜ÙTÝ\QOHœ›ÛTÝ\QÂ‚B\™]\›‚‚_B‚ZYˆ\ÚË•ÛÜšÙ›ÝÔÝ\QOHÔÝ\QÂ‚B\™]\›‚‚_B‚ZYˆË›Û“X[X[[Ý™SY™XÞXÛTÝ\OHš[Â‚B\Ë›Û“X[X[[Ý™SY™XÞXÛTÝ\
+
+B‚_B‚ZYˆ\œˆHËœ›ØÙ\ÜÔÝ\^][™[\•Ú]Ý\Ê‚BXÝ\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\\™Ù]Ý\‚BYœ›ÛTÝ\QÔÝ\Q\ÚÑ\ØÜš\[Û‹˜[ÙKš[[žRQË‹‹‹‚JNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š›X[X[[Ý™HY™XÞXÛHÝÜY™Y›Ü™HÛÛ\][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™Ê™œ›ÛWÜÝ\ÚY‹œ›ÛTÝ\Q
+K‚BB^˜\”Ýš[™Ê×ÜÝ\ÚY‹ÔÝ\Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ\Ëœ\œÚ\ÝX[X[[Ý™SY™XÞXÛPÛÛ\][ÛŠÝ\ÚÒQ
+HÂ‚B\™]\›‚‚_B‚\Ë˜ÛÛ[YSX[X[[Ý™SY™XÞXÛJÝ\ÚÒQ
+BŸB‚™[˜È
+È
+”Ù\šXÙJHÛÛ[YT]Y]YY[Ý™SY™XÞXÛJÝÛÛ^ÛÛ^\ÚÒQ˜XØ]YÝ\QÝš[™ÊHÂ‚[]\Ý\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[]\ÝOHš[Â‚B\™]\›‚‚_B‚ZYˆ\Ô]Y]YT›Û[Ý[Û”[™[™Ê]\Ý
+HÂ‚B\Ëš[™U\ÚÔ]Y]YT›Û[ÝY
+ÝØ]Ú\‹•\ÚÑ]™[]^Õ\ÚÒQˆ\ÚÒQJB‚_H[ÙHYˆ]\Ý”]Y]YY›Ü”Ý\QOHˆˆ	‰ˆËÛÜšÙ›ÝÔÝÜ™HOHš[	‰ˆ˜XØ]YÝ\QOHˆˆÂ‚B\ËÛÜšÙ›ÝÔÝÜ™Kœ[™^\ÚÓÛ•˜XØ]JÝ˜XØ]YÝ\QˆŠB‚_BŸB‚‹ËÈ›ØÙ\ÜÔÝ\^][™[\ˆ[œÈHÛ—Ù^]8¡¤ˆÛX\ˆ™]šY]È8¡¤ˆ™[ØYÙ\ÜÚ[Ûˆ8¡¤ˆÛ—Ù[\‚‹ËÈÙ\]Y[˜ÙH›ÜˆHÝ\˜[œÚ][Û‹ˆ\ÙYžH[™U\ÚÓ[Ý™YÚ]Ù\ÜÚ[Ûˆ
+Ú\™H[Ý™U\ÚÂ‹ËÈ[™XYH\œÚ\ÝYHÝ\Ú[™ÙH[ˆHŠK‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÔÝ\^][™[\ŠÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹œ›ÛTÝ\QÔÝ\Q\ÚÑ\ØÜš\[ÛˆÝš[™ÊH\œ›ÜˆÂ‚KËÈ›ØÙ\ÜÈÛ—Ù^]›ÜˆHÝ\ÙIÜ™HX]š[™Â‚ZYˆ\œˆHËœ›ØÙ\ÜÔÝ\^][™[\•Ú]Ý\ÊÝ\ÚÒQÙ\ÜÚ[Û‹š[š[œ›ÛTÝ\QÔÝ\Q\ÚÑ\ØÜš\[Û‹˜[ÙKš[
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›ŠœÝ\^][™[\ˆY™XÞXÛH˜Z[Y‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™Ê™œ›ÛWÜÝ\ÚY‹œ›ÛTÝ\Q
+K‚BB^˜\”Ýš[™Ê×ÜÝ\ÚY‹ÔÝ\Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ\œ‚‚_B‚\™]\›ˆš[ŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÔÝ\^][™[\•Ú]Ý\Ê‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Yœ›ÛTÝ\\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚Yœ›ÛTÝ\QÔÝ\Q\ÚÑ\ØÜš\[ÛˆÝš[™Ë]Y]YT›Û[Ý[Ûˆ›ÛÛ]Y]YT›Û[Ý[Û•ÚÙ[ˆ[\™˜XÙ^ßK‚Y[žRQÈ‹‹š[ŠH\œ›ÜˆÂ‚ZYˆœ›ÛTÝ\OHš[Â‚B]˜\ˆ\œˆ\œ›Ü‚‚BYœ›ÛTÝ\\œˆHË›ØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝœ›ÛTÝ\Q˜[œÚ][ÛˆÛÝ\˜ÙHŠB‚BZYˆ\œˆOHš[Â‚BBZYˆ]Y]YT›Û[Ý[ÛˆÂ‚BBB\Ëœ™\ÝÜ™U\ÚÓY™XÞXÛUÚÙ[ŠÝ\ÚÒQ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™Ë]Y]YT›Û[Ý[Û•ÚÙ[‹\ÚË›[Ý™YÛÝ\˜ÙHÛÚÝ\ŠB‚BB_B‚BB\™]\›ˆ\œ‚‚B_B‚_B‚\Ëœ›ØÙ\ÜÓÛ‘^]
+Ý\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\
+B‚‚ZYˆ\™Ù]Ý\OHš[Â‚B]˜\ˆ\œˆ\œ›Ü‚‚B]\™Ù]Ý\\œˆHË›ØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝÔÝ\Q˜[œÚ][Ûˆ\™Ù]ŠB‚BZYˆ\œˆOHš[Â‚BBZYˆ]Y]YT›Û[Ý[ÛˆÂ‚BBB\Ëœ™\ÝÜ™U\ÚÓY™XÞXÛUÚÙ[ŠÝ\ÚÒQ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™Ë]Y]YT›Û[Ý[Û•ÚÙ[‹\ÚË›[Ý™Y\™Ù]ÛÚÝ\ŠB‚BB_B‚BB\™]\›ˆ\œ‚‚B_B‚_B‚‚XÛX\”™]šY]ÈH\™Ù]Ý\’\ÓÛ‘[\XÝ[ÛŠÙ›[Ù[Ë“Û‘[\]]ÔÝ\YÙ[
+B‚ZYˆ\œˆHË™š[˜[^™TÝ\[\ŠÝ\ÚÒQÙ\ÜÚ[Û‹’Q\™Ù]Ý\\ÚÑ\ØÜš\[Û‹ÛX\”™]šY]Ëœ›ÛTÝ\[žRQË‹‹ŠNÈ\œˆOHš[Â‚BZYˆ]Y]YT›Û[Ý[ÛˆÂ‚BB\Ëœ™\ÝÜ™U\ÚÓY™XÞXÛUÚÙ[ŠÝ\ÚÒQ[Ù[Ë“Y]RÙ^T]Y]YT›Û[Ý[Û”[™[™Ë]Y]YT›Û[Ý[Û•ÚÙ[‹\ÚË›[Ý™YŠB‚B_B‚B\™]\›ˆ\œ‚‚_B‚\™]\›ˆš[ŸB‚‹ËÈš[˜[^™TÝ\[\ˆÜ[Û˜[HÛX\œÈ™]šY]ÈÝ]\Ë™[ØYÈHÙ\ÜÚ[Û‹[™‹ËÈ›ØÙ\ÜÙ\ÈÛ—Ù[\ˆXÝ[ÛœÈ›ÜˆH\™Ù]Ý\ˆÚ\™YžH^XÝ]TÝ\˜[œÚ][Û‚‹ËÈ[™›ØÙ\ÜÔÝ\^][™[\‹‚™[˜È
+È
+”Ù\šXÙJHš[˜[^™TÝ\[\ŠÝÛÛ^ÛÛ^\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\\ÚÑ\ØÜš\[ÛˆÝš[™ËÛX\”™]šY]È›ÛÛÛÝ\˜ÙTÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\[žRQÈ‹‹š[
+H\œ›ÜˆÂ‚ZYˆÛX\”™]šY]ÈÂ‚BZYˆ\œˆHËœ™\Ë•\]TÙ\ÜÚ[Û”™]šY]ÔÝ]\ÊÝÙ\ÜÚ[Û’QˆŠNÈ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆÙ\ÜÚ[Ûˆ™]šY]ÈÝ]\È‹‚BBB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BBB^˜\‘\œ›ÜŠ\œŠJB‚BB\™]\›ˆ›]‘\œ›Ü™Š˜ÛX\ˆÙ\ÜÚ[Ûˆ™]šY]ÈÝ]\Îˆ	]È‹\œŠB‚B_B‚_B‚‚KËÈ™[ØYÙ\ÜÚ[ÛˆY\ˆÛ—Ù^]X^H]™HÚ[™ÙYY]Y]B‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈØYÙ\ÜÚ[Ûˆ›ÜˆÛ—Ù[\ˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚B\™]\›ˆ›]‘\œ›Ü™Š›ØYÙ\ÜÚ[Ûˆ›ÜˆÛ—Ù[\Žˆ	]È‹\œŠB‚_B‚‚KËÈ˜[œÚ][Û’Qˆ\È]
+X[X[[Ý™HÈYØXÞHÛ—Ý\›—ÜÝ\ØÛÛ\]JHÙ\Â‚KËÈ›Ý]XÚHÝ\Y[žH™\Ý[Û\ˆ™Y›Ü™H\U˜[œÚ][Û‹ÛÈ›Â‚KËÈ[žHØ\È[ØØ]Y›Üˆ\ÈÝ\Y[žKˆ›ØÙ\ÜÓÛ‘[\‰ÜÈ[™Ú[™K[ÝÛ™Y‚KËÈXÝ[ÛˆØ\Ù\È™X]˜[œÚ][Û’QOL\È››Ý\ÈZ[›Ý[™	ÜÈ\Ü]Ú‚KËÈ]ˆ[™ÚÚ\Ú]HÙÈ˜]\ˆ[ˆ^XÝ][™È8 %ÙYB‚KËÈØÜËÜÜXÜËÝÛÜšÙ›ÝË[Û‹Y[\‹XXÝ[Û‹Y\Ü]ÚÜÜXË›Y[™H\ÚÂ‚KËÈ[‰ÜÈØÛÜH›ÝH›ÜˆÚHL‹QMH\Ü]Ú\ÈY™\œ™Y‚‚]˜\ˆ˜[œÚ][Û’Q[‚ZYˆ[Š[žRQÊHˆÂ‚B]˜[œÚ][Û’QH[žRQÖÌB‚_B‚\Ëœ›ØÙ\ÜÓÛ‘[\ŠÝ\ÚÒQÙ\ÜÚ[Û‹\™Ù]Ý\\ÚÑ\ØÜš\[Û‹˜[œÚ][Û’QÛÝ\˜ÙTÝ\
+B‚\™]\›ˆš[ŸB‚‹ËÈ™\ÛÛ™TÝ\[“[ÙH]\›Z[™\ÈÚ]\ˆ[ˆ[ÙHÚÝ[™HXÝ]™H›ÜˆHÝ\‚‹ËÈ™]\›œÈ˜[ÙH›Üˆ\ÜÝ›ÝYÚÙ\ÜÚ[ÛœËÝ\ÈÚ]Ý][˜X›WÜ[—Û[ÙKÜˆÚ[ˆHYÙ[‹ËÈÙ\Û‰ÝÝ\ÜPÔˆ[ˆ[ÙH\ÈÛ›HÛX\™YžH^XÚ]Û—Ù^]ÛÛ—Ý\›—ØÛÛ\]B‹ËÈ\ØX›WÜ[—Û[ÙHXÝ[ÛœË›Ý]]ÛX]XØ[HÚ[ˆ[\š[™ÈH›Û‹\[‹[[ÙHÝ\‚‹ËÈ\È™\Ù\™\È\Ù\‹Z[š]X]Y[ˆ[ÙHXÜ›ÜÜÈÛÜšÙ›ÝÈ˜[œÚ][ÛœË‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™TÝ\[“[ÙJÝÛÛ^ÛÛ^Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\\Ô\ÜÝ›ÝYÚ›ÛÛ
+H›ÛÛÂ‚Z\Ô[“[ÙHHÝ\’\ÓÛ‘[\XÝ[ÛŠÙ›[Ù[Ë“Û‘[\‘[˜X›T[“[ÙJB‚‚KËÈ[ˆ[ÙH™\]Z\™\ÈPÔÝ\Ü‚‚ZYˆ\Ô[“[ÙH	‰ˆ\Ëœ™\ÛÛ™TÙ\ÜÚ[Û“PÔÝ\Ü
+ÝÙ\ÜÚ[ÛŠHÂ‚B\Ë›ÙÙÙ\‹•Ø\›ŠœÚÚ\[™È[ˆ[ÙH›ÜˆÝ\ˆYÙ[Ù\È›ÝÝ\ÜPÔ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\’Q
+JB‚BZ\Ô[“[ÙHH˜[ÙB‚_B‚‚\™]\›ˆ\Ô[“[ÙBŸB‚‹ËÈ™\ÛÛ™TÝ\YÙ[›Ùš[H™]\›œÈHY™™XÝ]™HYÙ[›Ùš[HQ›ÜˆHÝ\‚‹ËÈ™\ÛÛ][ÛˆÜ™\ŽˆÝ\Ý™\œšYHOˆÛÜšÙ›ÝÈY˜][Oˆ[\H
+\ÙHÝ\œ™[Ù\ÜÚ[Û‰ÜÈ›Ùš[JK‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™TÝ\YÙ[›Ùš[JÝÛÛ^ÛÛ^Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+HÝš[™ÈÂ‚ZYˆÝ\OHš[Ý\”Ù\ÜÚ[Û•\™Ù]OHš[Â‚B\™]\›ˆˆ‚‚_B‚ZYˆÝ\YÙ[›Ùš[RQOHˆˆÂ‚B\™]\›ˆÝ\YÙ[›Ùš[RQ‚_B‚\™]\›ˆËÛÜšÙ›ÝÑY˜][›Ùš[JÝÝ\
+BŸB‚‹ËÈÛÜšÙ›ÝÑY˜][›Ùš[H™]\›œÈHY˜][YÙ[›Ùš[HÙˆHÝ\	ÜÂ‹ËÈÛÜšÙ›ÝËÜˆˆˆÚ[ˆ\™H\È›Û™HÜˆ]Ø[››Ý™H™XY‚™[˜È
+È
+”Ù\šXÙJHÛÜšÙ›ÝÑY˜][›Ùš[JÝÛÛ^ÛÛ^Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+HÝš[™ÈÂ‚ZYˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Ý\•ÛÜšÙ›ÝÒQOHˆˆÂ‚B\™]\›ˆˆ‚‚_B‚[Y]K\œˆHË™Ù]ÛÜšÙ›ÝÓY]JÝÝ\•ÛÜšÙ›ÝÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™\ÛÛ™HÛÜšÙ›ÝÈYÙ[›Ùš[K˜[[™È˜XÚÈÈ\ÚÈY˜][È‹‚BB^˜\”Ýš[™ÊÛÜšÙ›Ý×ÚY‹Ý\•ÛÜšÙ›ÝÒQ
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆˆ‚‚_B‚\™]\›ˆY]KYÙ[›Ùš[RQŸB‚‹ËÈÝ\›Ùš[R[œ]È™]\›œÈH\ÚÉÜÈš^Y\Ý\™\XÙ[Y[[™HÝ\	ÜÂ‹ËÈÝÛˆYÙ[›Ùš[Kˆ™\XÙY™\ÜÈÚ]\ˆH\ÚÈØ\œšY\ÈH™\XÙ[Y[‹ËÈ›ÜˆHÝ\][ÚXÚ[ˆ[\H™\XÙ[Y[Ý[Ù]\Ë‚™[˜È
+È
+”Ù\šXÙJHÝ\›Ùš[R[œ]Ê\ÚÈ
+›[Ù[Ë•\ÚËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+H
+™\XÙ[Y[Ýš[™Ë™\XÙY›ÛÛÝÛˆÝš[™ÊHÂ‚ZYˆ\ÚÈOHš[	‰ˆÝ\”Ù\ÜÚ[Û•\™Ù]OHš[	‰ˆ\ÚË•ÛÜšÙ›ÝÒQOHÝ\•ÛÜšÙ›ÝÒQÂ‚B\™\XÙ[Y[™\XÙYH\ÚË•ÛÜšÙ›ÝÐYÙ[Ý™\œšY\Ë”™\XÙ[Y[›ÜŠ\ÚË•ÛÜšÙ›ÝÒQÝ\’Q
+B‚_B‚\™]\›ˆ™\XÙ[Y[™\XÙYÝ\YÙ[›Ùš[RQŸB‚‹ËÈÛÛ\][™Ñ[žRÙY\ÐÝ\œ™[Ù\ÜÚ[Ûˆ™\ÜÈÚ]\ˆ[\š[™ÈHÛÛ\][™Â‹ËÈÝ\Ø\œšY\È›ÈYÙ[ÛÜšÈÙˆ]ÈÝÛ‹ˆÝXÚ[ˆ[žHÙY\ÈHÝ\œ™[‹ËÈÙ\ÜÚ[Ûˆ˜]\ˆ[ˆ›ÛÝÚ[™ÈHÛÜšÙ›ÝÈY˜][›Ùš[KÛÈÛÛ\][™ÈB‹ËÈ\ÚÈØ[››Ý™\XÙHHÛÛ™\œØ][Ûˆ]š[š\ÚYHÛÜšËˆHš[˜[]B‹ËÈÛÚÝ\˜Z[\™H™]\›œÈ[ˆ\œ›ÜˆÛÈ›Ý][™È™]™\ˆ™X]È[ˆ[šÛ›ÝÛ‚‹ËÈÛÛ\][™ÈÝ\\È[ˆÜ™[˜\žH›Ùš[K\›Ý]Y[žK‚™[˜È
+È
+”Ù\šXÙJHÛÛ\][™Ñ[žRÙY\ÐÝ\œ™[Ù\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\ŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆ\ÚÈOHš[Ý\OHš[\Ý\ÛÛ\]U\ÚÓÛ‘[\ˆ‚B\Ý\”Ù\ÜÚ[Û•\™Ù]OHš[Ý\YÙ[›Ùš[RQOHˆˆ[ŠÝ\‘]™[Ë“Û‘[\ŠHˆÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚ZYˆË™\XÙYÈHËœÝ\›Ùš[R[œ]Ê\ÚËÝ\
+NÈ™\XÙYÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚\™]\›ˆËÛÜšÙ›ÝÔÝ\ÛÛ\]\Õ\ÚÓÛ‘[\ŠÝÝ\
+BŸB‚‹ËÈÛÜšÙ›ÝÔÝ\ÛÛ\]\Õ\ÚÓÛ‘[\ˆ™\ÜÈÚ]\ˆÝ\\Èš[˜[[™ÛÛ\]\Â‹ËÈ]È\ÚÈÛˆ[žKˆ™XY˜Z[\™\È™]\›ˆ[ˆ\œ›Üˆ[œÝXYÙˆ[ˆ[šÛ›ÝÛ‚‹ËÈ™\Ý[‚™[˜È
+È
+”Ù\šXÙJHÛÜšÙ›ÝÔÝ\ÛÛ\]\Õ\ÚÓÛ‘[\Š‚XÝÛÛ^ÛÛ^Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\ŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆÝ\OHš[\Ý\ÛÛ\]U\ÚÓÛ‘[\ˆÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚ZYˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Â‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™ŠÛÜšÙ›ÝÈÝ\Ù]\ˆ[˜]˜Z[X›HÚ[HÚXÚÚ[™ÈÛÛ\][™ÈÝ\	\H‹Ý\’Q
+B‚_B‚[™^Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]™^Ý\žTÜÚ][ÛŠÝÝ\•ÛÜšÙ›ÝÒQÝ\”ÜÚ][ÛŠB‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™Š›ØY™^ÛÜšÙ›ÝÈÝ\›ÜˆÛÛ\][™ÈÚXÚÎˆ	]È‹\œŠB‚_B‚\™]\›ˆÙ›[Ù[ËÛÛ\]\Õ\ÚÓÛ‘[\ŠÝ\™^Ý\
+Kš[ŸB‚‹ËÈ™\ÛÛ™TÝ\YÙ[›Ùš[Q›Ü•\ÚÈ\Y\ÈH\ÚÉÜÈš^Y\Ý\ÝXœÝ]][Û‚‹ËÈ™Y›Ü™HHÜ™[˜\žHÛÜšÙ›ÝÈ›Ùš[H™\ÛÛ][Û‹ˆ^XÚ]Ù\ÜÚ[Ûˆ\™Ù]Â‹ËÈ™[XZ[ˆ]]Üš]]]™H[™\™Y›Ü™H™]™\ˆÛÛœÝ[\ÈX\‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™TÝ\YÙ[›Ùš[Q›Ü•\ÚÊÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+HÝš[™ÈÂ‚ZYˆ\ÚÈOHš[	‰ˆÝ\OHš[	‰ˆÝ\”Ù\ÜÚ[Û•\™Ù]OHš[	‰ˆ\ÚË•ÛÜšÙ›ÝÒQOHÝ\•ÛÜšÙ›ÝÒQÂ‚BZYˆ™\XÙ[Y[ÚÈH\ÚË•ÛÜšÙ›ÝÐYÙ[Ý™\œšY\Ë”™\XÙ[Y[›ÜŠ\ÚË•ÛÜšÙ›ÝÒQÝ\’Q
+NÈÚÈÂ‚BB\™]\›ˆ™\XÙ[Y[‚B_B‚_B‚\™]\›ˆËœ™\ÛÛ™TÝ\YÙ[›Ùš[JÝÝ\
+BŸB‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™TÝ\YÙ[›Ùš[Q›Ü•\ÚÒQ
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+H
+Ýš[™Ë\œ›ÜŠHÂ‚]\ÚË\œˆHË›ØY\ÚÑ›Ü•ÛÜšÙ›ÝÔ›Ùš[JÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆˆ‹\œ‚‚_B‚\™]\›ˆËœ™\ÛÛ™TÝ\YÙ[›Ùš[Q›Ü•\ÚÊÝ\ÚËÝ\
+Kš[ŸB‚‹ËÈØY\ÚÑ›Ü•ÛÜšÙ›ÝÔ›Ùš[HØYÈH\ÚÈÚÜÙHš^Y\Ý\™\XÙ[Y[ÈX^B‹ËÈY™™XÝÛÜšÙ›ÝÈ›Ùš[H™\ÛÛ][Û‹ˆ[ˆ[\H\ÚÈQÙY\ÈH›Ùš[K[Û›B‹ËÈ™\ÛÛ][Ûˆ]‚™[˜È
+È
+”Ù\šXÙJHØY\ÚÑ›Ü•ÛÜšÙ›ÝÔ›Ùš[JÝÛÛ^ÛÛ^\ÚÒQÝš[™ÊH
+
+›[Ù[Ë•\ÚË\œ›ÜŠHÂ‚ZYˆ\ÚÒQOHˆˆÂ‚B\™]\›ˆš[š[‚_B‚ZYˆËœ™\ÈOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š\ÚÈ™\ÜÚ]ÜžH[˜]˜Z[X›HÚ[H™\ÛÛš[™ÈÛÜšÙ›ÝÈ›Ùš[H›Üˆ\ÚÈ	\H‹\ÚÒQ
+B‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š›ØY\ÚÈ	\HÚ[H™\ÛÛš[™ÈÛÜšÙ›ÝÈ›Ùš[Nˆ	]È‹\ÚÒQ\œŠB‚_B‚ZYˆ\ÚÈOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š\ÚÈ	\H›Ý›Ý[™Ú[H™\ÛÛš[™ÈÛÜšÙ›ÝÈ›Ùš[H‹\ÚÒQ
+B‚_B‚\™]\›ˆ\ÚËš[ŸB‚‹ËÈ™\ÛÛ™UÛÜšÙ›ÝÑ[žT›Ùš[H™\ÛÛ™\ÈH›Ùš[HH\ÚÈ[žH]\Ý›ÛÝË‚‹ËÈHÛÛ\][™È[žHÚ]Ý]YÙ[ÛÜšÈ™\ÛÛ™\È›Û™HÛÈHÝ\œ™[Ù\ÜÚ[Û‚‹ËÈÝ^\ÈHÝ\	ÜÈ™XÚ\Y[‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™UÛÜšÙ›ÝÑ[žT›Ùš[JÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+H
+Ýš[™Ë\œ›ÜŠHÂ‚]\ÚË\œˆHË›ØY\ÚÑ›Ü•ÛÜšÙ›ÝÔ›Ùš[JÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆˆ‹\œ‚‚_B‚\™]\›ˆËœ™\ÛÛ™UÛÜšÙ›ÝÔÝ\›Ùš[Q›Ü•\ÚÊÝ\ÚËÝ\
+BŸB‚‹ËÈ™\ÛÛ™UÛÜšÙ›ÝÔÝ\›Ùš[Q›Ü•\ÚÈ™\ÛÛ™\ÈH›Ùš[HHÝ\^XÝÈ›Ü‚‹ËÈ\È\ÚËˆHÛÛ\][™È[žHÚ]Ý]YÙ[ÛÜšÈ[\ÜÙ\È›È›Ùš[B‹ËÈÛÛœÝ˜Z[ÛÈ]™\žH[žH[™š[X\žK\Ù[XÝ[Ûˆ™XY\ˆYÜ™Y\ÈÛˆB‹ËÈ\Ý[˜][Û‹‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™UÛÜšÙ›ÝÔÝ\›Ùš[Q›Ü•\ÚÊ‚XÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\ŠH
+Ýš[™Ë\œ›ÜŠHÂ‚ZÙY\Ý\œ™[\œˆHË˜ÛÛ\][™Ñ[žRÙY\ÐÝ\œ™[Ù\ÜÚ[ÛŠÝ\ÚËÝ\
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆˆ‹\œ‚‚_B‚ZYˆÙY\Ý\œ™[Â‚B\™]\›ˆˆ‹š[‚_B‚\™]\›ˆËœ™\ÛÛ™TÝ\YÙ[›Ùš[Q›Ü•\ÚÊÝ\ÚËÝ\
+Kš[ŸB‚‹ËÈ™\ÛÛ™TÝ\›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞH™]\›œÈH\Ý[˜][ÛˆÝ\	ÜÈÙ\ÜÚ[Û‚‹ËÈÝ\™Z]š[Ü‹ˆ[˜[YÜˆXœÙ[˜[Y\È\ÙHHØY™H™]\ÙHY˜][‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™TÝ\›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞJÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+H[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞHÂ‚ZYˆÝ\OHš[Â‚B\™]\›ˆ[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞT™]\ÙB‚_B‚\™]\›ˆ[Ù[Ë“›Ü›X[^™UÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞJÝš[™ÊÝ\”›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞJJBŸB‚‹ËÈÚÝ[ÙY\Ý\œ™[ÛÜšÙ›ÝÔÝ\Ù\ÜÚ[Ûˆ™\ÜÈÚ]\ˆ›Ùš[K[Û›H›Ý][™Â‹ËÈØ[ˆÙY\HÝ\œ™[Ù\ÜÚ[ÛˆÚ]Ý]\Z[™È™\XÙ[Y[ÛXÞK‚™[˜ÈÚÝ[ÙY\Ý\œ™[ÛÜšÙ›ÝÔÝ\Ù\ÜÚ[ÛŠ‚YY™™XÝ]™T›Ùš[HÝš[™Ë‚XÝ\œ™[›Ùš[HÝš[™Ë‚\Ý\ÛXÞH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞKŠH›ÛÛÂ‚\™]\›ˆY™™XÝ]™T›Ùš[HOHˆˆ‚BJY™™XÝ]™T›Ùš[HOHÝ\œ™[›Ùš[H	‰ˆÝ\ÛXÞHOH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞT™]\ÙJBŸB‚‹ËÈ™\ÛÛ™TÝ\›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞH™]\›œÈHÛÝ\˜ÙHÝ\	ÜÈÙ\ÜÚ[Ûˆ[™‹ËÈ™Z]š[Ü‹ˆ[˜[YÜˆXœÙ[˜[Y\È\ÙHHÛÛ™\œØ][Û‹\™\Ù\š[™È\šÈY˜][‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™TÝ\›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞJÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+H[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞHÂ‚ZYˆÝ\OHš[Â‚B\™]\›ˆ[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞT\šÂ‚_B‚\™]\›ˆ[Ù[Ë“›Ü›X[^™UÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞJÝš[™ÊÝ\”›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞJJBŸB‚‹ËÈYÔÙ\ÜÚ[Û\ÕÛÜšÙ›ÝÔÝÚ]ÚY™XÛÜ™È]HÙ\ÜÚ[Û‰ÜÈ›Ùš[HØ[YHœ›ÛHB‹ËÈÛÜšÙ›ÝÈÝ\Ý™\œšYH˜]\ˆ[ˆ\™XÝ\Ù\ˆÙ[XÝ[Û‹ˆ\Ù\ÈH]ÛZXÂ‹ËÈÙ]Ù\ÜÚ[Û“Y]Y]RÙ^H
+œÛÛ—ÜÙ]
+HÛÈÝ\ˆY]Y]HÙ^\È\™H™\Ù\™Y‚™[˜È
+È
+”Ù\šXÙJHYÔÙ\ÜÚ[Û\ÕÛÜšÙ›ÝÔÝÚ]ÚY
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ÊHÂ‚\Ëœ\œÚ\ÝÛÜšÙ›ÝÔÝÚ]ÚYÊÝÙ\ÜÚ[Û’QYJBŸB‚‹ËÈYÔÙ\ÜÚ[Û\ÕÛÜšÙ›ÝÔÝÚ]ÚY›Ü”Û˜\ÚÝ™XÛÜ™ÈÛÜšÙ›ÝÈÝÛ™\œÚ\\Ú[™ÈB‹ËÈY]Y]HØœÙ\™YžHHØ[\‹ˆHÛÜšÙ›ÝÈ[žHØ[ˆ[ˆ\Þ[˜Ú›Û›Ý\ÛB‹ËÈÚ]HÝ[HÙ\ÜÚ[ÛˆÛ˜\ÚÝÛÈ]]\Ý›ÝÛX\ˆHÛÛ™\œØ][Û˜[‹ËÈ›ÛÝË]\X\šÙ\ˆÜš][ˆY\ˆ]Û˜\ÚÝØ\ÈØYY‚™[˜È
+È
+”Ù\šXÙJHYÔÙ\ÜÚ[Û\ÕÛÜšÙ›ÝÔÝÚ]ÚY›Ü”Û˜\ÚÝ
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠHÂ‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\™]\›‚‚_B‚\Ëœ\œÚ\ÝÛÜšÙ›ÝÔÝÚ]ÚYÊÝÙ\ÜÚ[Û‹’Q[Ù[Ë’\ÐÛÛ\][Û‘›ÛÝÕ\Ù\ÜÚ[ÛŠÙ\ÜÚ[Û‹“Y]Y]JJBŸB‚™[˜È
+È
+”Ù\šXÙJH\œÚ\ÝÛÜšÙ›ÝÔÝÚ]ÚYÊÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ËÛX\ÛÛ\][Û‘›ÛÝÕ\›ÛÛ
+HÂ‚ZYˆ\œˆHËœ™\Ë”Ù]Ù\ÜÚ[Û“Y]Y]RÙ^JÝÙ\ÜÚ[Û’Q[Ù[Ë”Ù\ÜÚ[Û“Y]RÙ^PÜ™X]YžK[Ù[Ë”Ù\ÜÚ[ÛÜ™X]YžUÛÜšÙ›ÝÔÝÚ]Ú
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\œÚ\ÝÛÜšÙ›ÝË\ÝÚ]ÚYÈ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚_B‚ZYˆXÛX\ÛÛ\][Û‘›ÛÝÕ\Â‚B\™]\›‚‚_B‚KËÈHÛÜšÙ›ÝÈÝ\^XÚ]HZÚ[™ÈÝÛ™\œÚ\Ùˆ\ÈÙ\ÜÚ[Ûˆ\ÈHÛ›B‚KËÈ]]ÛX\œÈÛÛ™\œØ][Û˜[[Û›H›ÛÝË]\ÝÛ™\œÚ\ˆÜ™[˜\žHÙ[™Ë‚KËÈYÙHXÝ]˜][Û‹[™]]ÛX]XÈ›Ùš[HÛÚÝ\]\ÝX]™HHX\šÙ\ˆÙ]‚‚ZYˆ\œˆHËœ™\Ë”Ù]Ù\ÜÚ[Û“Y]Y]RÙ^JÝÙ\ÜÚ[Û’Q[Ù[Ë”Ù\ÜÚ[Û“Y]RÙ^PÛÛ\][Û‘›ÛÝÕ\š[
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆÛÛ\]YXÛÛ™\œØ][Ûˆ›ÛÝË]\X\šÙ\ˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚‹ËÈÝÚ]ÚÙ\ÜÚ[Û‘›Ü”Ý\XÝ]˜]\ÈHÙ\ÜÚ[Ûˆ›ÜˆH™]ÈYÙ[›Ùš[K‚‹ËÈYˆH›Û\›Z[˜[Ù\ÜÚ[ÛˆÛˆ\È\ÚÈ[™XYH\Ù\ÈH\™Ù]›Ùš[K]‹ËÈ\È™]\ÙY
+™K\›Û[ÝYÈš[X\žJKˆÝ\Ú\ÙHH™]ÈÙ\ÜÚ[Ûˆ\È™\\™Y8 %‹ËÈ[˜ÛY[™ÈÚ[ˆHÛ›HX]Ú[™ÈÙ\ÜÚ[Ûˆ\È\›Z[˜[
+ÓÓTUQRSQ‹ËÈÜˆÐSÑSQ
+NˆÛÜšÙ›ÝÈ™KY[žH™]™\ˆ™\Ý[Y\ÈH\›Z[˜[Ù\ÜÚ[Û‰ÜÈPÔ‹ËÈÛÛ™\œØ][Û‹™XØ]\ÙHš[Ü‹XÛÛ\][ÛˆÝ]H[ˆ]ÛÛ™\œØ][ÛˆØ[‚‹ËÈZ\ÛXYHYÙ[[È™\^Z[™ÈÝ[H›Ý][™È[[
+ÙYB‹ËÈš[™™]\ØX›TÙ\ÜÚ[Û‘›Ü”›Ùš[JKˆ[ˆ›ÝØ\Ù\ÈH™]š[Ý\ÈÙ\ÜÚ[Ûˆ\Â‹ËÈÝÜY[™Z]\ˆX\šÙYÓÓTUQÜˆ\šÙYXØÛÜ™[™ÈÈHÛÝ\˜ÙB‹ËÈÝ\	ÜÈ[™ÛXÞK‚™[˜È
+È
+”Ù\šXÙJHÝÚ]ÚÙ\ÜÚ[Û‘›Ü”Ý\
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÝ\œ™[Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹™]ÐYÙ[›Ùš[RQÝš[™ÊH
+
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹\œ›ÜŠHÂ‚\™]\›ˆËœÝÚ]ÚÙ\ÜÚ[Û‘›Ü”Ý\Ú]ÛXÚY\Ê‚BXÝ‚B]\ÚÒQ‚BXÝ\œ™[Ù\ÜÚ[Û‹‚B[™]ÐYÙ[›Ùš[RQ‚B[[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞT™]\ÙK‚B[[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞPÛÛ\]K‚JBŸB‚™[˜È
+È
+”Ù\šXÙJHÝÚ]ÚÙ\ÜÚ[Û‘›Ü”Ý\Ú]ÛXÚY\Ê‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚XÝ\œ™[Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚[™]ÐYÙ[›Ùš[RQÝš[™Ë‚\Ý\ÛXÞH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞK‚Y[™ÛXÞH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞKŠH
+
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹\œ›ÜŠHÂ‚\™]\›ˆËœÝÚ]ÚÙ\ÜÚ[Û‘›Ü”Ý\Ú]ÛXÚY\Ð[™Ø[™Y]J‚BXÝ\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹™]ÐYÙ[›Ùš[RQÝ\ÛXÞK[™ÛXÞKš[‚JBŸB‚™[˜È
+È
+”Ù\šXÙJHÝÚ]ÚÙ\ÜÚ[Û‘›Ü”Ý\Ú]ÛXÚY\Ð[™Ø[™Y]J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚XÝ\œ™[Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚[™]ÐYÙ[›Ùš[RQÝš[™Ë‚\Ý\ÛXÞH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞK‚Y[™ÛXÞH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞK‚]˜[Y]Y^\Ý[™È
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹ŠH
+
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹\œ›ÜŠHÂ‚\™]\›ˆËœÝÚ]ÚÙ\ÜÚ[Û‘›Ü”Ý\Ú]ÛXÚY\Ð[™Ø[™Y]P[™›Ý]J‚BXÝ\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹™]ÐYÙ[›Ùš[RQÝ\ÛXÞK[™ÛXÞK˜[Y]Y^\Ý[™Ëš[‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™UÛÜšÙ›ÝÔÙ\ÜÚ[Û”ÝÚ]Ú^\Ý[™Ê‚XÝÛÛ^ÛÛ^‚]\ÚÒQ™]ÐYÙ[›Ùš[RQÝš[™Ë‚XÝ\œ™[Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\Ý\ÛXÞH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞK‚]˜[Y]Y^\Ý[™È
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹ŠH
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛˆÂ‚ZYˆÝ\ÛXÞHOH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞT™]\ÙHÂ‚B\™]\›ˆš[‚_B‚ZYˆ˜[Y]Y^\Ý[™ÈOHš[Â‚B\™]\›ˆ˜[Y]Y^\Ý[™Â‚_B‚Y^\Ý[™Ë\œˆHË™š[™™]\ØX›TÙ\ÜÚ[Û‘›Ü”›Ùš[JÝ\ÚÒQ™]ÐYÙ[›Ùš[RQÝ\œ™[Ù\ÜÚ[Û‹’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛÚÈ\™]\ØX›HÙ\ÜÚ[Û‹˜[[™È›ÝYÚÈÜ™X]H™]È‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™Ê˜YÙ[Ü›Ùš[WÚY‹™]ÐYÙ[›Ùš[RQ
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[‚_B‚\™]\›ˆ^\Ý[™ÂŸB‚™[˜È
+È
+”Ù\šXÙJHÝÚ]ÚÙ\ÜÚ[Û‘›Ü”Ý\Ú]ÛXÚY\Ð[™Ø[™Y]P[™›Ý]J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚XÝ\œ™[Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚[™]ÐYÙ[›Ùš[RQÝš[™Ë‚\Ý\ÛXÞH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞK‚Y[™ÛXÞH[Ù[Ë•ÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞK‚]˜[Y]Y^\Ý[™È
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚]ÛÜšÙ›ÝÔ›Ý]H
+›[Ù[Ë•ÛÜšÙ›ÝÔÙ\ÜÚ[Û”›Ý]KŠH
+™\Ý[
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹ÝÚ]Ú\œˆ\œ›ÜŠHÂ‚\Ý\ÛXÞHH[Ù[Ë“›Ü›X[^™UÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û”Ý\ÛXÞJÝš[™ÊÝ\ÛXÞJJB‚Y[™ÛXÞHH[Ù[Ë“›Ü›X[^™UÛÜšÙ›ÝÔ›Ùš[TÙ\ÜÚ[Û‘[™ÛXÞJÝš[™Ê[™ÛXÞJJB‚\Ë›ÙÙÙ\‹’[™›ÊœÝÚ]Ú[™ÈÙ\ÜÚ[Ûˆ›ÜˆÛÜšÙ›ÝÈÝ\YÙ[›Ùš[HÚ[™ÙH‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™Ê˜Ý\œ™[ÜÙ\ÜÚ[Ûˆ‹Ý\œ™[Ù\ÜÚ[Û‹’Q
+K‚B^˜\”Ýš[™Ê˜Ý\œ™[Ü›Ùš[H‹Ý\œ™[Ù\ÜÚ[Û‹YÙ[›Ùš[RQ
+K‚B^˜\”Ýš[™Ê›™]×Ü›Ùš[H‹™]ÐYÙ[›Ùš[RQ
+K‚B^˜\”Ýš[™Êœ›Ùš[WÜÙ\ÜÚ[Û—ÜÝ\ÜÛXÞH‹Ýš[™ÊÝ\ÛXÞJJK‚B^˜\”Ýš[™Êœ›Ùš[WÜÙ\ÜÚ[Û—Ù[™ÜÛXÞH‹Ýš[™Ê[™ÛXÞJJJB‚Y^\Ý[™ÈHËœ™\ÛÛ™UÛÜšÙ›ÝÔÙ\ÜÚ[Û”ÝÚ]Ú^\Ý[™Ê‚BXÝ\ÚÒQ™]ÐYÙ[›Ùš[RQÝ\œ™[Ù\ÜÚ[Û‹Ý\ÛXÞK˜[Y]Y^\Ý[™Ë‚JB‚]\™Ù]Ù\ÜÚ[ÛˆHÝ\œ™[Ù\ÜÚ[Û‚‚ZYˆ^\Ý[™ÈOHš[Â‚B]\™Ù]Ù\ÜÚ[ÛˆH^\Ý[™Â‚_B‚‚KËÈ˜[Y]HX[˜YÙYXÜ™Y[X[™\ÜÚ]ÜžHš[™[™ÜÈ™Y›Ü™H]]][™ÈZ]\‚‚KËÈÙ\ÜÚ[Û‰ÜÈÝÛ™\œÚ\ˆ™]\Ú[™ÈÜˆ™\XÚ[™ÈHÝ\œ™[Ù\ÜÚ[ÛˆÛ›HÂ‚KËÈ\ØÛÝ™\ˆ]][˜Ú]H™\ÜÚ]ÜžHš[™[™È\È\œ™\\˜X›HÛÝ[X]™B‚KËÈH\ÚÈÝXÚÈÛˆHÛÛYYÙ\ÜÚ[ÛˆÚ]›È™XÛÝ™\žH]˜XÚÈÈHÛ™B‚KËÈ]Ø\ÈÝ[ÛÜšÚ[™Ë‚‚Y•\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š™˜Z[YÈÙ]\ÚÈ›ÜˆÙ\ÜÚ[ÛˆÝÚ]Ú™Y›YÚˆ	]È‹\œŠB‚_B‚ZYˆ•\ÚÈOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š\ÚÈ	\È›Ý›Ý[™›ÜˆÙ\ÜÚ[ÛˆÝÚ]Ú™Y›YÚ‹\ÚÒQ
+B‚_B‚ZYˆ\œˆHË™^XÝ]Ü‹”™Y›YÚX[˜YÙYÚ]Ü™Y[X[Ê‚BXÝ•\ÚË•ÛÜšÜÜXÙRQ\ÚÒQ\™Ù]Ù\ÜÚ[Û‹‘^XÝ]Ü’Q\™Ù]Ù\ÜÚ[Û‹‘^XÝ]Ü”›Ùš[RQ‚JNÈ\œˆOHš[Â‚B\™]\›ˆš[\œ‚‚_B‚‚KËÈÚYÛ˜[ÈHœ›Û[™]H\ÚÈ\È™\\š[™ÈH™]ÈYÙ[ˆB‚KËÈ\›Z[˜[\ÚÈÙY\È]ÈÝ]NÈÛ›H[ˆXÝ]™H\ÚÈÚÝÜÈ™\\˜][Û‹‚‚KËÈHÜš]H\ÈÛÛ™][Û˜[ÛÈHÛÛ\][ÛˆÛÛ[Z]Y\š[™È™Y›YÚ\Â‚KËÈ™]™\ˆÝ™\Üš][ˆžHHÝ[HÝ]H™XYX›Ý™K‚‚\š[Ü•\ÚÔÝ]HH•\ÚË”Ý]B‚\ØÚY[[™ÕÜš][ˆH˜[ÙB‚ZYˆ[[Ù[Ë’\Õ\›Z[˜[\ÚÔÝ]Jš[Ü•\ÚÔÝ]JHÂ‚B]\]Y\œˆHË\ÚÔ™\Ë•\]U\ÚÔÝ]RYÝ\œ™[[Š‚BBXÝ\ÚÒQŒK•\ÚÔÝ]TØÚY[[™Ë×]ŒK•\ÚÔÝ]^Üš[Ü•\ÚÔÝ]_K‚BJB‚BZYˆ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÙ]\ÚÈÐÒQSS‘È\š[™ÈYÙ[ÝÚ]Ú‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B_H[ÙHÂ‚BB\ØÚY[[™ÕÜš][ˆH\]Y‚B_B‚_B‚YY™\ˆ[˜Ê
+HÂ‚BZYˆÝÚ]Ú\œˆOHš[	‰ˆØÚY[[™ÕÜš][ˆÂ‚BB\Ëœ™\ÝÜ™U\ÚÔÝ]PY\•ÛÜšÙ›ÝÔÝÚ]Ú˜Z[\™JÝ\ÚÒQš[Ü•\ÚÔÝ]JB‚B_B‚_J
+B‚‚ZYˆ^\Ý[™ÈOHš[Â‚B]˜\ˆ™]\ÙY
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‚‚B]˜\ˆ\œˆ\œ›Ü‚‚BZYˆÛÜšÙ›ÝÔ›Ý]HOHš[Â‚BB\›Ý]HH
+ÛÜšÙ›ÝÔ›Ý]B‚BB\›Ý]K‘\Ý[˜][Û’QH^\Ý[™Ë’Q‚BB\›Ý]K”\ÙHHÛÜšÙ›ÝÔÙ\ÜÚ[Û”›Ý]T™\\™Y‚BBZYˆ\œˆHËœ\œÚ\ÝÛÜšÙ›ÝÔÙ\ÜÚ[Û”›Ý]JÝ\ÚÒQ›Ý]JNÈ\œˆOHš[Â‚BBB\™]\›ˆš[\œ‚‚BB_B‚BB\™]\ÙY\œˆHËœ™]\ÙTÙ\ÜÚ[Û‘›Ü”Ý\Ú][™ÛXÞJÝ\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹^\Ý[™Ë[™ÛXÞK	œ›Ý]JB‚B_H[ÙHÂ‚BB\™]\ÙY\œˆHËœ™]\ÙTÙ\ÜÚ[Û‘›Ü”Ý\Ú][™ÛXÞJÝ\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹^\Ý[™Ë[™ÛXÞJB‚B_B‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆ™]\ÙYš[‚B_B‚BZYˆY\œ›ÜœË’\Ê\œ‹\œ”™]\ØX›TÙ\ÜÚ[Û“›ÓÛ™Ù\XÝ]™JHÂ‚BB\™]\›ˆš[\œ‚‚B_B‚B\Ë›ÙÙÙ\‹’[™›Êœ™]\ØX›HÙ\ÜÚ[Ûˆ™XØ[YH\›Z[˜[™Y›Ü™HÛÜšÙ›ÝÈ›Û[Ý[ÛŽÈÜ™X][™Èœ™\ÚÙ\ÜÚ[Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹^\Ý[™Ë’Q
+K‚BB^˜\”Ýš[™Ê˜YÙ[Ü›Ùš[WÚY‹™]ÐYÙ[›Ùš[RQ
+JB‚_B‚‚\™]\›ˆË˜Ü™X]S™]ÔÙ\ÜÚ[Û‘›Ü”Ý\Ú][™ÛXÞP[™›Ý]J‚BXÝ\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹™]ÐYÙ[›Ùš[RQ[™ÛXÞKÛÜšÙ›ÝÔ›Ý]K‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH™\ÝÜ™U\ÚÔÝ]PY\•ÛÜšÙ›ÝÔÝÚ]Ú˜Z[\™JÝÛÛ^ÛÛ^\ÚÒQÝš[™Ëš[Ü”Ý]HŒK•\ÚÔÝ]JHÂ‚\™\ÝÜ™PÝØ[˜Ù[HÛÛ^•Ú][Y[Ý]
+ÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+KJ[YK”ÙXÛÛ™
+B‚YY™\ˆØ[˜Ù[
+
+B‚]\]Y\œˆHË\ÚÔ™\Ë•\]U\ÚÔÝ]RYÝ\œ™[[Š‚B\™\ÝÜ™PÝ\ÚÒQš[Ü”Ý]K×]ŒK•\ÚÔÝ]^ÝŒK•\ÚÔÝ]TØÚY[[™ßK‚JB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™\ÝÜ™H\ÚÈÝ]HY\ˆÛÜšÙ›ÝÈÙ\ÜÚ[ÛˆÝÚ]Ú‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ\]YÂ‚B\ËœX›\Ú\ÚÕ\]YžRQ
+™\ÝÜ™vï½»¶‰žËkºwµç]\\Â‹ËÈÝ\\œÙYYÚ[ˆH˜[œÚ][ÛˆYÙ\ˆY˜[˜ÙYÚXÚ[È˜Ø[YH˜XÚÈ‚‹ËÈ\\œ›ÛH›™]™\ˆ[Ý™Y‹ˆ[ˆ[œ™XYX›HYÙ\ˆÙY\ÈH[Ý™KÛÈ[‚‹ËÈ[˜Ù\Z[ˆÚXÚÈ™]™\ˆ›ÜÈH[Ý™H]ÛÝ[Ý\Ú\ÙH\K‚™[˜È
+È
+”Ù\šXÙJH[™[™Ó[Ý™TÝ\\œÙYY
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝ\œ™[Ý\QÝš[™Ë‚[[Ý™H
+›Y\ÜØYÙ\]Y]YK”[™[™Ó[Ý™KŠH›ÛÛÂ‚ZYˆ[Ý™K‘œ›ÛTÝ\QOHˆˆÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆÝ\œ™[Ý\QOH[Ý™K‘œ›ÛTÝ\QÂ‚B\™]\›ˆYB‚_B‚ZYˆ[Ý™K‘œ›ÛU˜[œÚ][Û’QOHÂ‚B\™]\›ˆ˜[ÙB‚_B‚\™XY\‹ÚÈHËœ™\ËŠÛÜšÙ›ÝÔÝ\˜[œÚ][Û”™XY\ŠB‚ZYˆ[ÚÈÂ‚B\™]\›ˆ˜[ÙB‚_B‚[]\Ý\œˆH™XY\‹‘Ù]]\Ý\ÚÔÝ\˜[œÚ][Û’Q
+Ý\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™XY]\ÝÝ\˜[œÚ][Ûˆ›Üˆ[™[™È[Ý™NÈÙY\[™È[Ý™H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™Ê›[Ý™WÚY‹[Ý™K“[Ý™RQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙB‚_B‚\™]\›ˆ]\ÝOH[Ý™K‘œ›ÛU˜[œÚ][Û’QŸB‚‹ËÈ\ØØ\™[™[™Ó[Ý™H™[[Ý™\ÈH[™[™È[Ý™H]]\Ý›Ý\KÙÙ]\ˆÚ]‹ËÈ]ÈÛÜœ™[]Y[™[Ù™ˆ›Û\ˆHÛÛ\\™KX[™Y[]HX]™\ÈH›ÝÈ]B‹ËÈÛÛ˜Ý\œ™[ZÙHÜˆ™\XÙHÝØ\YÝ]È]È™]ÈÝÛ™\‹‚™[˜È
+È
+”Ù\šXÙJH\ØØ\™[™[™Ó[Ý™J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚[[Ý™H
+›Y\ÜØYÙ\]Y]YK”[™[™Ó[Ý™K‚\™XÛÜ™Y\ÜØYÙ\]Y]YK”[™[™Ó[Ý™T™XÛÜ™‚\™X\ÛÛˆÝš[™ËŠHÂ‚[ÙÑšY[ÈH\[™
+[™[™Ó[Ý™SÙÑšY[ÊÙ\ÜÚ[Û’Q[Ý™K[Ý™K“[Ý™RQ
+K˜\”Ýš[™Êœ™X\ÛÛˆ‹™X\ÛÛŠJB‚ZYˆ\Ë›Y\ÜØYÙT]Y]YK”Ý\ÜÐ]ÛZXÑY™\œ™Y[Ý™U˜[œÚ][ÛŠ
+HÂ‚BZYˆ\Ëœ™[[Ý™T[™[™Ó[Ý™R[™Ù™”›Û\
+ÝÙ\ÜÚ[Û’Q\ÚÒQ[Ý™K“[Ý™RQ
+HÂ‚BB\™]\›‚‚B_B‚B\™[[Ý™Y[]Q\œˆHË›Y\ÜØYÙT]Y]YK‘[]T[™[™Ó[Ý™RY“X]Ú
+Ý™XÛÜ™ˆŠB‚BZYˆ[]Q\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\ØØ\™[™[™È[Ý™H‹\[™
+ÙÑšY[Ë˜\‘\œ›ÜŠ[]Q\œŠJK‹‹ŠB‚BB\™]\›‚‚B_B‚BZYˆ™[[Ý™YÂ‚BB\Ë›ÙÙÙ\‹’[™›Ê™\ØØ\™Y[™[™È[Ý™H‹ÙÑšY[Ë‹‹ŠB‚B_B‚B\™]\›‚‚_B‚ZY[]HHY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^Â‚BU\ÚÒQˆ\ÚÒQÙ\ÜÚ[Û’QˆÙ\ÜÚ[Û’QÙ\ÜÚ[Û’[˜Ø\›˜][Û’Qˆ[Ý™K”Ù\ÜÚ[Û’[˜Ø\›˜][Û’Q‚_B‚Y[žRQ\ÝYHËœ[™[™Ó[Ý™R[™Ù™”›Û\Q›Ü”Ù\ÜÚ[ÛŠÝY[]K[Ý™K“[Ý™RQ
+B‚ZYˆ[\ÝYÂ‚B\™]\›‚‚_B‚\™[[Ý™Y[]Q\œˆHË›Y\ÜØYÙT]Y]YK‘[]T[™[™Ó[Ý™RY“X]Ú
+Ý™XÛÜ™[žRQ
+B‚ZYˆ[]Q\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\ØØ\™[™[™È[Ý™H‹\[™
+ÙÑšY[Ë˜\‘\œ›ÜŠ[]Q\œŠJK‹‹ŠB‚B\™]\›‚‚_B‚ZYˆ\™[[Ý™YÂ‚B\™]\›‚‚_B‚\Ë›ÙÙÙ\‹’[™›Ê™\ØØ\™Y[™[™È[Ý™H‹ÙÑšY[Ë‹‹ŠB‚ZYˆ[žRQOHˆˆÂ‚B\ËœX›\Ú]Y]YTÝ]\Ñ]™[›Ü’Y[]JÝY[]JB‚_BŸB‚™[˜È
+È
+”Ù\šXÙJHÛÛœÝ[YU[™™[˜ÙY[™[™Ó[Ý™J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚\™XÛÜ™Y\ÜØYÙ\]Y]YK”[™[™Ó[Ý™T™XÛÜ™ŠHÂ‚\™[[Ý™Y\œˆHË›Y\ÜØYÙT]Y]YK‘[]T[™[™Ó[Ý™RY“X]Ú
+Ý™XÛÜ™ˆŠB‚ZYˆ\œˆOHš[™[[Ý™YÂ‚B\™]\›‚‚_B‚\ÝXØÙ\ÜÛÜ‹^\ÝË\œˆHË›Y\ÜØYÙT]Y]YK‘Ù][™[™Ó[Ý™UÚ]\œ›ÜŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Y^\ÝÈÂ‚B\™]\›‚‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[\ÚÈOHš[\ÚË•ÛÜšÙ›ÝÔÝ\QOHÝXØÙ\ÜÛÜ‹•ÛÜšÙ›ÝÔÝ\QÂ‚B\™]\›‚‚_B‚\ÝXØÙ\ÜÛÜ”™XÛÜ™HY\ÜØYÙ\]Y]YK”[™[™Ó[Ý™T™XÛÜ™ÔÙ\ÜÚ[Û’QˆÙ\ÜÚ[Û’Q[Ý™Nˆ
+œÝXØÙ\ÜÛÜŸB‚[[Ý™RQH›Ü›X[^™Y[™[™Ó[Ý™RQ
+Ù\ÜÚ[Û’QÝXØÙ\ÜÛÜŠB‚ZYˆ\œˆHËÛÜšÙ›ÝÔÝÜ™K›X\šÑY™\œ™Y[Ý™P\YY[™™[˜ÙY
+Ý\ÚÒQ[Ý™RQ
+NÈ\œˆOHš[	‰‚‚BHY\œ›ÜœË’\Ê\œ‹\œ‘Y™\œ™Y[Ý™P[™XYP\YY
+HÂ‚B\™]\›‚‚_B‚WËÈHË›Y\ÜØYÙT]Y]YK‘[]T[™[™Ó[Ý™RY“X]Ú
+ÝÝXØÙ\ÜÛÜ”™XÛÜ™ˆŠBŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÔÝ\^]›Ü‘Y™\œ™Y[Ý™J‚XÝÛÛ^ÛÛ^‚ZY[]HY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Yœ›ÛTÝ\QÝš[™ËŠHÂ‚XÝ\œ™[\œˆHË›Y\ÜØYÙT]Y]YK”™\ÛÛ™TÙ\ÜÚ[Û’Y[]JÝY[]K•\ÚÒQY[]K”Ù\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Ý\œ™[OHY[]HÙ\ÜÚ[Û‹”]Y]YR[˜Ø\›˜][Û’QOHY[]K”Ù\ÜÚ[Û’[˜Ø\›˜][Û’QÂ‚B\™]\›‚‚_B‚\Ëœ›ØÙ\ÜÔÝ\^]
+ÝY[]K•\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\Q
+BŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÔÝ\^][™[\‘›Ü‘Y™\œ™Y[Ý™J‚XÝÛÛ^ÛÛ^‚ZY[]HY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Yœ›ÛTÝ\QÔÝ\Q\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚Y[žSÜ[ÛœÈ
+ÛÜšÙ›ÝÛ[Ý™K‘[žSÜ[ÛœË‚]˜[œÚ][Û’Q[ŠHÂ‚XÝ\œ™[\œˆHË›Y\ÜØYÙT]Y]YK”™\ÛÛ™TÙ\ÜÚ[Û’Y[]JÝY[]K•\ÚÒQY[]K”Ù\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Ý\œ™[OHY[]HÙ\ÜÚ[Û‹”]Y]YR[˜Ø\›˜][Û’QOHY[]K”Ù\ÜÚ[Û’[˜Ø\›˜][Û’QÂ‚B\™]\›‚‚_B‚Yœ›ÛTÝ\\œˆHË›ØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝœ›ÛTÝ\Q™Y™\œ™Y[Ý™HÛÝ\˜ÙHŠB‚ZYˆ\œˆOHš[Â‚B\™]\›‚‚_B‚\Ëœ›ØÙ\ÜÓÛ‘^]
+ÝY[]K•\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\
+B‚‚XÝ\œ™[\œˆHË›Y\ÜØYÙT]Y]YK”™\ÛÛ™TÙ\ÜÚ[Û’Y[]JÝY[]K•\ÚÒQY[]K”Ù\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Ý\œ™[OHY[]HÂ‚B\™]\›‚‚_B‚Yœ™\Ú\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝY[]K”Ù\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[œ™\ÚOHš[œ™\Ú”]Y]YR[˜Ø\›˜][Û’QOHY[]K”Ù\ÜÚ[Û’[˜Ø\›˜][Û’QÂ‚B\™]\›‚‚_B‚]\™Ù]Ý\\œˆHË›ØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝÔÝ\Q™Y™\œ™Y[Ý™H\™Ù]ŠB‚ZYˆ\œˆOHš[Â‚B\™]\›‚‚_B‚KËÈÝ™\›^HÛ™K\ÚÝ[Ý™HÜ[ÛœÈÛÈH˜[œÚY[ÛÜHÙˆH\™Ù]Ý\ÛÂ‚KËÈHÜ™[˜\žHÛ—Ù[\ˆ]\Y\ÈH™\Ù][™\[™Y[œÝXÝ[ÛœÎÂ‚KËÈH\˜X›HÝ\\È™]™\ˆ]]]Y‚‚Y[žTÝ\H\™Ù]Ý\‚ZYˆ[žSÜ[ÛœÈOHš[Â‚BY[žTÝ\HÛÜšÙ›ÝÛ[Ý™K“Ý™\›^TÝ\
+\™Ù]Ý\[žSÜ[ÛœÊB‚_B‚\Ëœ›ØÙ\ÜÓÛ‘[\ŠÝY[]K•\ÚÒQœ™\Ú[žTÝ\\ÚÑ\ØÜš\[Û‹˜[œÚ][Û’Qœ›ÛTÝ\
+BŸB‚™[˜È
+È
+”Ù\šXÙJH™[[Ý™T[™[™Ó[Ý™R[™Ù™”›Û\›Ü”Ù\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚ZY[]HY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚[[Ý™RQÝš[™ËŠH›ÛÛÂ‚ZYˆË›Y\ÜØYÙT]Y]YHOHš[Â‚B\™]\›ˆYB‚_B‚Y[žRQ\ÝYHËœ[™[™Ó[Ý™R[™Ù™”›Û\Q›Ü”Ù\ÜÚ[ÛŠÝY[]K[Ý™RQ
+B‚ZYˆ[\ÝYÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ[žRQOHˆˆÂ‚B\™]\›ˆYB‚_B‚WË™[[Ý™Y\œˆHË›Y\ÜØYÙT]Y]YK•ZÙT]Y]YY[žQ›Ü”Ù\ÜÚ[ÛŠÝY[]K[žRQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ™[[Ý™YÂ‚B\ËœX›\Ú]Y]YTÝ]\Ñ]™[›Ü’Y[]JÝY[]JB‚_B‚\™]\›ˆYBŸB‚™[˜È
+È
+”Ù\šXÙJH[™[™Ó[Ý™R[™Ù™”›Û\Q›Ü”Ù\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚ZY[]HY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚[[Ý™RQÝš[™ËŠH
+Ýš[™Ë›ÛÛ
+HÂ‚Y[šY\ËË\œˆHË›Y\ÜØYÙT]Y]YK”Û˜\ÚÝÙ\ÜÚ[Û‘›Ü’Y[]JÝY[]JB‚ZYˆ\œˆOHš[Â‚B\™]\›ˆˆ‹˜[ÙB‚_B‚Y›ÜˆË[žHH˜[™ÙH[šY\ÈÂ‚BZYˆ[žK•\ÚÒQOHY[]K•\ÚÒQ[žK”]Y]YYžHOHY\ÜØYÙ\]Y]YK”]Y]YYžS[Ý™U\ÚÈÂ‚BBXÛÛ[YB‚B_B‚BY[žS[Ý™RQÈH[žK“Y]Y]VÛY\ÜØYÙ\]Y]YK“Y]Y]QY™\œ™Y[Ý™RQKŠÝš[™ÊB‚BZYˆ[žS[Ý™RQOH[Ý™RQ	‰ˆ
+[žS[Ý™RQOHˆˆ\Ýš[™ÜË’\Ô™Yš^
+[Ý™RQ›YØXÞKHŠJHÂ‚BBXÛÛ[YB‚B_B‚B\™]\›ˆ[žK’QYB‚_B‚\™]\›ˆˆ‹YBŸB‚™[˜ÈYØXÞT[™[™Ó[Ý™RQ
+Ù\ÜÚ[Û’QÝš[™Ë[Ý™H
+›Y\ÜØYÙ\]Y]YK”[™[™Ó[Ý™JHÝš[™ÈÂ‚ZY[]HH›]”Üš[Š‰\×	\×	\×	\×	Y	\×	\×	\È‹‚B\Ù\ÜÚ[Û’Q[Ý™K•\ÚÒQ[Ý™K•ÛÜšÙ›ÝÒQ[Ý™K•ÛÜšÙ›ÝÔÝ\Q[Ý™K”ÜÚ][Û‹‚B[[Ý™K”]Y]YY]•UÊ
+K‘›Ü›X]
+[YK”‘ÌÌÌÎS˜[›ÊK[Ý™KXÝÜ‹[Ý™K”Ù[™\”Ù\ÜÚ[Û’Q
+B‚\Ý[HHÚLM‹”Ý[LMŠ×Xž]JY[]JJB‚\™]\›ˆ›]”Üš[Š›YØXÞKI^‹Ý[VÎ—JBŸB‚‹ËÈ™[[Ý™T[™[™Ó[Ý™R[™Ù™”›Û\™\ÜÈÚ]\ˆÛX[\\ÈÛÛ\]KˆH˜[ÙB‹ËÈ™\Ý[YX[œÈ]Y]YHÝÜ˜YÙH˜Z[Y[™H\˜X›HØ[\ˆ]\Ý™\Ù\™H[›ÝYÚ‹ËÈÛÜœ™[][ÛˆÝ]HÈ™]žK‚™[˜È
+È
+”Ù\šXÙJH™[[Ý™T[™[™Ó[Ý™R[™Ù™”›Û\
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Û’Q\ÚÒQ[Ý™RQÝš[™ÊH›ÛÛÂ‚ZYˆË›Y\ÜØYÙT]Y]YHOHš[Â‚B\™]\›ˆYB‚_B‚Y[žRQ\ÝYHËœ[™[™Ó[Ý™R[™Ù™”›Û\Q
+ÝÙ\ÜÚ[Û’Q\ÚÒQ[Ý™RQ
+B‚ZYˆ[\ÝYÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ[žRQOHˆˆÂ‚B\™]\›ˆYB‚_B‚WË™[[Ý™Y\œˆHË›Y\ÜØYÙT]Y]YK•ZÙT]Y]YY[žJÝÙ\ÜÚ[Û’Q[žRQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™[[Ý™H[™[™Ë[[Ý™H[™[Ù™ˆ›Û\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ™[[Ý™YÂ‚B\Ëœ[™[™Ó[Ý™R[™Ù™”›Û\™[[Ý™Y
+ÝÙ\ÜÚ[Û’Q\ÚÒQ[Ý™RQ[žRQ
+B‚_B‚\™]\›ˆYBŸB‚™[˜È
+È
+”Ù\šXÙJH[™[™Ó[Ý™R[™Ù™”›Û\Q
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Û’Q\ÚÒQ[Ý™RQÝš[™ÊH
+Ýš[™Ë›ÛÛ
+HÂ‚Y[šY\ËË\œˆHË›Y\ÜØYÙT]Y]YK”Û˜\ÚÝÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\Ý[™[™Ë[[Ý™H[™[Ù™ˆ›Û\È‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆˆ‹˜[ÙB‚_B‚Y›ÜˆË[žHH˜[™ÙH[šY\ÈÂ‚BZYˆ[žK•\ÚÒQOH\ÚÒQ[žK”]Y]YYžHOHY\ÜØYÙ\]Y]YK”]Y]YYžS[Ý™U\ÚÈÂ‚BBXÛÛ[YB‚B_B‚BY[žS[Ý™RQÈH[žK“Y]Y]VÛY\ÜØYÙ\]Y]YK“Y]Y]QY™\œ™Y[Ý™RQKŠÝš[™ÊB‚B[X]Ú\ÈH[žS[Ý™RQOH[Ý™RQ‚BZYˆ[žS[Ý™RQOHˆˆ	‰ˆÝš[™ÜË’\Ô™Yš^
+[Ý™RQ›YØXÞKHŠHÂ‚BB[X]Ú\ÈHYB‚B_B‚BZYˆ[X]Ú\ÈÂ‚BBXÛÛ[YB‚B_B‚B\™]\›ˆ[žK’QYB‚_B‚\™]\›ˆˆ‹YBŸB‚™[˜È
+È
+”Ù\šXÙJH[™[™Ó[Ý™R[™Ù™”›Û\™[[Ý™Y
+‚XÝÛÛ^ÛÛ^‚\Ù\ÜÚ[Û’Q\ÚÒQ[Ý™RQ[žRQÝš[™ËŠHÂ‚ZYˆ[žRQOHˆˆÂ‚B\™]\›‚‚_B‚\ËœX›\Ú]Y]YTÝ]\Ñ]™[
+ÝÙ\ÜÚ[Û’Q
+B‚\Ë›ÙÙÙ\‹•Ø\›Š™›ÜY[™[™Ë[[Ý™H[™[Ù™ˆ›Û\‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\”Ýš[™Ê›[Ý™WÚY‹[Ý™RQ
+JBŸB‚™[˜È
+È
+”Ù\šXÙJHÞ[˜Õ\ÚÔÝ]Q›Ü”[™[™Ó[Ý™JÝÛÛ^ÛÛ^\ÚÒQœ›ÛTÝ\QÔÝ\QÝš[™ÊHÂ‚ZYˆËÛÜšÙ›ÝÔÝ\\Õ\›Z[˜[
+ÝÔÝ\Q
+HÂ‚B\Ë›X\šÕ\ÚÐÛÛ\]Y›Ü•\›Z[˜[Ý\
+Ý\ÚÒQÔÝ\Q
+B‚B\™]\›‚‚_B‚ZYˆœ›ÛTÝ\QOHÔÝ\Q\ËÛÜšÙ›ÝÔÝ\\Õ\›Z[˜[
+Ýœ›ÛTÝ\Q
+HÂ‚B\™]\›‚‚_B‚‚\Ë\ÚÔ[[YTÝ]S]K“ØÚÊ
+B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë\ÚÔ[[YTÝ]S]K•[›ØÚÊ
+B‚B\Ë›ÙÙÙ\‹•Ø\›Šœ[™[™È[Ý™HÝ]HÞ[˜Îˆ˜Z[YÈØY\ÚÈ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ\ÚË•ÛÜšÙ›ÝÔÝ\QOHÔÝ\Q\ÚË”Ý]HOHŒK•\ÚÔÝ]PÛÛ\]YÂ‚B\Ë\ÚÔ[[YTÝ]S]K•[›ØÚÊ
+B‚B\™]\›‚‚_B‚‚[ÛÝ]HH\ÚË”Ý]B‚]\ÚË”Ý]HHŒK•\ÚÔÝ]UÑÂ‚]\ÚË•\]Y]H[YK“›ÝÊ
+K•UÊ
+B‚ZYˆ\œˆHËœ™\Ë•\]U\ÚÔ™\Ù\š[™ÑY™\œ™Y][˜Ú
+Ý\ÚÊNÈ\œˆOHš[Â‚B\Ë\ÚÔ[[YTÝ]S]K•[›ØÚÊ
+B‚B\Ë›ÙÙÙ\‹•Ø\›Šœ[™[™È[Ý™HÝ]HÞ[˜Îˆ˜Z[YÈ™[Ü[ˆÛÛ\]Y\ÚÈ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚\Ë\ÚÔ[[YTÝ]S]K•[›ØÚÊ
+B‚\ËœX›\Ú\ÚÕ\]Y
+Ý\ÚÊB‚\ËœX›\Ú\ÚÔÝ]PÚ[™ÙY
+Ý\ÚËÛÝ]JBŸB‚‹ËÈ˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[ÛˆXÜ]Z\™\ÈÙ\ÜÚ[Û’Q	ÜÈØ[˜Ù[[‘›YÚ‹ËÈÝX\™[™ZÙ\ÊÙ\Ü]Ú\ÈH™^]Y]YYY\ÜØYÙK›ØÚÚ[™È[[[žB‹ËÈÛÛ˜Ý\œ™[Ø[˜Ù[Ú[\œ\Ù˜Z[ˆ›ÜˆHØ[YHÙ\ÜÚ[Ûˆš[š\Ú\Èš\œÝ8 %‹ËÈÙYHHÙ\šXÙK˜Ø[˜Ù[[‘›YÚšY[ØÈÛÛ[Y[›ÜˆÚH]™\žB‹ËÈZÙKX[™Y\Ü]ÚXÚ\Ú[Ûˆ]\ÝÙ\šX[^™H›ÝYÚ\ÈÛ™HÝX\™˜]\‚‹ËÈ[ˆš\ÚÈÛÈØ[\œÈ˜XÚ[™ÈÈÝX[HØ[YH[žKˆ›ØÚÚ[™È
+›Ý‹ËÈÚÚ\[™ÈÛˆÛÛ[[ÛŠHX]\œÈ\™H™XØ]\ÙK[›ZÙB‹ËÈ[™PYÙ[™XYKÚ[™PYÙ[›ÛÝ™XYIÜÈÝÛˆZÙKYXÚ\Ú[Ûˆ
+Ú\™HHÜÚ[™Â‹ËÈÚYHØ[ˆ™[HÛˆHÚ[›š[™ÈÚYIÜÈZÙKX[™Y\Ü]ÚÜˆH]\™H\›‰ÜÂ‹ËÈÝÛˆYÙ[œ™XYKÈ]™[X[H™]žJKØ[\œÈÙˆ\È[˜Ý[Ûˆ8 %‹ËÈÛÜšÙ›ÝÈÛ—Ù[\ˆœ˜[˜Ú\ËX[X[˜Z[ˆ™\]Y\ÝËÒH]]ÛX][Ûˆ8 %]™B‹ËÈ›ÈÝ\ˆ]\™HšYÙÙ\ˆ]ÛÝ[™]žHHÚÚ\Y˜Z[ŽÈÚÚ\[™ÈÛ‚‹ËÈÛÛ[[Ûˆ\™HÛÝ[Ý˜[™[ˆ[™XYK\]Y]YYY\ÜØYÙK‚‹ËÂ‹ËÈØ[\œÈ]\Ý[œÝ\™HHÙ\ÜÚ[Ûˆ\È™XYH›Üˆ[œ]
+˜™Y›Ü™JˆØ[[™È\Â‹ËÈ8 %^XÝH\È™Y›Ü™H\ÈØ\ÈÝX\™Y8 %]]\Ý›Ý]™H[™XYHÛZ[YY‹ËÈHÝX\™[\Ù[™\ÎÈ\ÙH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙY‹ËÈ[œÝXYÚ[ˆHÝX\™\È[™XYH[
+K™Ëˆ[œÚYB‹ËÈØ[˜Ù[[™ZÙQ›Ü”Y\“Y\ÜØYÙK[™PYÙ[™XYKÜˆ\T[™[™Ó[Ý™JK‚‹ËÂ‹ËÈ™[ØYÈHÙ\ÜÚ[Ûˆ[™™KXÛÛ™š\›\È›Û\Xš[]H
+˜Y\ŠˆXÜ]Z\š[™ÈB‹ËÈÝX\™˜]\ˆ[ˆ\Ý[™ÈHØ[\‰ÜÈÝÛˆX\›Y\ˆÚXÚÎˆØ[\œÈZÙB‹ËÈ›ØÙ\ÜÓÛ‘[\ˆ\XØ[HØ[Ù]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ][™[ˆ\Â‹ËÈ[˜Ý[ÛˆÚ]Ý]Û[™ÈHÝX\™XÜ›ÜÜÈ›ÝÛÈHÛÛ˜Ý\œ™[‹ËÈØ[˜Ù[Ú[\œ\›ÜˆHØ[YHÙ\ÜÚ[ÛˆÛÝ[[™[ˆ™]ÙY[ˆ[™\Â‹ËÈØ[ÛÝ[Ý\Ú\ÙH›[™HZÙHHY\ÜØYÙH›ÜˆHÙ\ÜÚ[Ûˆ]\›™Y‹ËÈÝ]È›ÈÛ™Ù\ˆ™HYK‚\H]Y]YQ˜Z[“Ý]ÛÛYHZ[‚˜ÛÛœÝ
+‚\]Y]YQ˜Z[”ÚÚ\Y]Y]YQ˜Z[“Ý]ÛÛYHH[ÝB‚\]Y]YQ˜Z[‘\Ü]ÚY‚\]Y]YQ˜Z[”]\ÙY‚\]Y]YQ˜Z[•\ÚÐYZ\ÜÚ[Û”™XY˜Z[YŠB‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[ÛŠÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ÊH›ÛÛÂ‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“Ý]ÛÛYJÝÙ\ÜÚ[Û’Q
+HOH]Y]YQ˜Z[‘\Ü]ÚYŸB‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“Ý]ÛÛYJÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ÊH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚[ØÚË™[X\ÙHHË˜XÜ]Z\™PØ[˜Ù[[‘›YÚÝX\™
+Ù\ÜÚ[Û’Q
+B‚YY™\ˆ™[X\ÙJ
+B‚ZYˆ\œˆHØÚË“ØÚÐÛÛ^
+Ý
+NÈ\œˆOHš[Â‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚YY™\ˆØÚË•[›ØÚÊ
+B‚ZYˆËš\ÐØ[˜Ù[[‘›YÚ
+Ù\ÜÚ[Û’Q
+HÂ‚B\Ë›ÙÙÙ\‹‘XYÊœÚÚ\[™È˜Z[ˆÚ[HØ[˜Ù[][Ûˆ\È[ˆ›ÙÜ™\ÜÈ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+JB‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™[ØYÙ\ÜÚ[Ûˆ™Y›Ü™H˜Z[ˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆ\œˆHË˜ÚXÚÔÙ\ÜÚ[Û”™XÛÝ™\žP›ØÚÊÝÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹’[™›ÊœÚÚ\[™È]Y]YH˜Z[ˆÚ[HÙ\ÜÚ[Ûˆ™XÛÝ™\žH\È™\]Z\™Y‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆ\œˆHË˜ÚXÚÔÙ\ÜÚ[Û”›Û\X›JÙ\ÜÚ[Û‹•\ÚÒQÙ\ÜÚ[Û’QÙ\ÜÚ[Û‹”Ý]JNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘XYÊœÚÚ\[™È˜Z[ŽˆÙ\ÜÚ[Ûˆ\È›Ý›Û\X›HÛ˜ÙHHÝX\™\È[‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÝ]ÛÛYJÝÙ\ÜÚ[Û’Q
+BŸB‚‹ËÈ˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û•Ú]\ÚÐYZ\ÜÚ[Ûˆ\ÈH[œ]Y]YK\ÚYB‹ËÈ˜Z[‹ˆ]™XÚXÚÜÈÒTYZ\ÜÚ[ÛˆY\ˆZÚ[™ÈHÙ\ÜÚ[ÛˆÝX\™[™\™XÝB‹ËÈ™Y›Ü™H™\Ù\š[™ÈH]Y]YHXYÛÈHÝ[H™KY[œ]Y]YH\ÚÈÛ˜\ÚÝØ[››Ý‹ËÈž\\ÜÈHÛÜšÙ›ÝÈØ\XÚ]HØZ]‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û•Ú]\ÚÐYZ\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™ËŠH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û•Ú]\ÚÐYZ\ÜÚ[Û[™Y[]J‚BXÝ\ÚÒQÙ\ÜÚ[Û’Qš[‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û•Ú]\ÚÐYZ\ÜÚ[Û[™Y[]J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚ZY[]H
+›Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]KŠH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚[ØÚË™[X\ÙHHË˜XÜ]Z\™PØ[˜Ù[[‘›YÚÝX\™
+Ù\ÜÚ[Û’Q
+B‚YY™\ˆ™[X\ÙJ
+B‚[ØÚË“ØÚÊ
+B‚YY™\ˆØÚË•[›ØÚÊ
+B‚ZYˆËš\ÐØ[˜Ù[[‘›YÚ
+Ù\ÜÚ[Û’Q
+HÂ‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™[ØYÙ\ÜÚ[Ûˆ™Y›Ü™HYZ\ÜÚ[Û‹YØ]Y˜Z[ˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆÙ\ÜÚ[Û‹•\ÚÒQOH\ÚÒQÂ‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆY[]HOHš[	‰ˆÙ\ÜÚ[Û‹”]Y]YR[˜Ø\›˜][Û’QOHY[]K”Ù\ÜÚ[Û’[˜Ø\›˜][Û’QÂ‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆ\œˆHË˜ÚXÚÔÙ\ÜÚ[Û”™XÛÝ™\žP›ØÚÊÝÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹’[™›ÊœÚÚ\[™ÈYZ\ÜÚ[Û‹YØ]Y]Y]YH˜Z[ˆÚ[HÙ\ÜÚ[Ûˆ™XÛÝ™\žH\È™\]Z\™Y‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆ\œˆHË˜ÚXÚÔÙ\ÜÚ[Û”›Û\X›JÙ\ÜÚ[Û‹•\ÚÒQÙ\ÜÚ[Û’QÙ\ÜÚ[Û‹”Ý]JNÈ\œˆOHš[Â‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚KËÈ]Y]YU\Ù\”›Û\Ø[ˆ˜XÙHH]™HÛ\šYšXØ][Ûˆ™]ÙY[ˆ]È[œ]Y]YK\ÚYB‚KËÈÚXÚÜÈ[™\ÈÝX\™Y˜Z[‹ˆ™K\™XYHÛ\šYšXØ][ÛˆÝÛ™\œÚ\Ú[B‚KËÈHÝX\™\È[ÛÈH\™[]Y\Ý[ÛˆÜˆ[X[ˆÛ\šYšXØ][ÛˆÝ[ÝÛœÂ‚KËÈH\›ˆÚ[ˆH]Y]YHXY\È™\Ù\™Yˆ]XÚY[™\È\™H[ÝÙYžB‚KËÈÙ\ÜÚ[Û’\Ó]™PÛ\šYšXØ][Ûˆ[™Ø[ˆ\™Y›Ü™HXZÙH›ÙÜ™\ÜÈ\™K‚‚ZYˆËœÙ\ÜÚ[Û’\Ó]™PÛ\šYšXØ][ÛŠÝÙ\ÜÚ[Û’Q
+H‚B\ËœÙ\ÜÚ[Û’\Ó]™T[™[™Ô\›Z\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+HÂ‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]\ÚÐYZ\ÜÚ[Û[™Y[]J‚BXÝ\ÚÒQÙ\ÜÚ[Û’QY[]Kš[‚JBŸB‚‹ËÈ˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYZÙ\ÈH™^]Y]YY‹ËÈY\ÜØYÙH[™\Ü]Ú\È]›Üˆ^XÝ][Û‹ˆØ[\œÈ]\Ý[œÝ\™HHÙ\ÜÚ[Û‚‹ËÈ\È™XYH›Üˆ[œ]š\œÝS‘]\Ý[™XYHÛÙ\ÜÚ[Û’Q	ÜÂ‹ËÈØ[˜Ù[[‘›YÚØÚÈ8 %\È™Z]\ˆXÜ]Z\™\È›Üˆ™[X\Ù\È]ˆ\ÙHB‹ËÈX›XÈ˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Ûˆ[œÝXYÚ[ˆHÝX\™\Â‹ËÈ›Ý[™XYH[‚‹ËÂ‹ËÈ˜XÚÜÈÙ™ˆÚ]Ý]ZÚ[™È[ž][™ÈÚ[ˆ[žH]Y]YY\Ü]Ú\ÈÝ[Ù][™Â‹ËÈ›Üˆ\ÈÙ\ÜÚ[Û‹ˆ\ÈÛÝ™\œÈHY™™\™[\Ü]Ú[™XYH[™YÙ™‹‹ËÈÜˆ[ˆYZ]YX][›Ý^Y]Y\Ü]ÚYÝY\‹ˆÙ[™›ÝÈ\Ù\ÈH\ÙK\ÜXÚYšXÂ‹ËÈ[\œÈÈÝ\\œÙYHÛ›HH[™[™È]]ÛX]XÈ’Q“È™\Ù\˜][Û‹‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙY
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ÊH›ÛÛÂ‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÝ]ÛÛYJÝÙ\ÜÚ[Û’Q
+HOH]Y]YQ˜Z[‘\Ü]ÚYŸB‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÝ]ÛÛYJÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ÊH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]\ÚÐYZ\ÜÚ[ÛŠÝˆ‹Ù\ÜÚ[Û’Q
+BŸB‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]\ÚÐYZ\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™ËŠH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]\ÚÐYZ\ÜÚ[Û[™Y[]J‚BXÝ\ÚÒQÙ\ÜÚ[Û’Qš[š[‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™T]Y]YQ˜Z[’Y[]J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚ZY[]H
+›Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]KŠH
+Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K›ÛÛ
+HÂ‚ZYˆY[]HOHš[Â‚BZYˆY[]K•\ÚÒQOH\ÚÒQY[]K”Ù\ÜÚ[Û’QOHÙ\ÜÚ[Û’QÂ‚BB\™]\›ˆY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK˜[ÙB‚B_B‚B\™]\›ˆ
+šY[]KYB‚_B‚\]Y]YRY[]K\œˆHË›Y\ÜØYÙT]Y]YK”™\ÛÛ™TÙ\ÜÚ[Û’Y[]JÝ\ÚÒQÙ\ÜÚ[Û’Q
+B‚\™]\›ˆ]Y]YRY[]K\œˆOHš[ŸB‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™T]Y]YQ˜Z[•\ÚÒQ
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™ËŠH
+Ýš[™Ë›ÛÛ
+HÂ‚ZYˆ\ÚÒQOHˆˆÂ‚B\™]\›ˆ\ÚÒQYB‚_B‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Ù\ÜÚ[ÛˆOHš[Â‚B\™]\›ˆˆ‹˜[ÙB‚_B‚\™]\›ˆÙ\ÜÚ[Û‹•\ÚÒQYBŸB‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]\ÚÐYZ\ÜÚ[Û[™Y[]J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚ZY[]H
+›Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚XÛÛ\][Û‘Y™™XÝ
+›[Ù[ËYÙ[[]™\žQY™™XÝŠH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]\ÚÐYZ\ÜÚ[Û’Y[]P[™^XÝ][ÛŠ‚BXÝ\ÚÒQÙ\ÜÚ[Û’QY[]KÛÛ\][Û‘Y™™XÝˆ‹‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]™\]Z\™Y^XÝ][ÛŠ‚XÝÛÛ^ÛÛ^‚\Ù\ÜÚ[Û’Q™\]Z\™Y^XÝ][Û’QÝš[™ËŠH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚\™]\›ˆË™˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]\ÚÐYZ\ÜÚ[Û’Y[]P[™^XÝ][ÛŠ‚BXÝˆ‹Ù\ÜÚ[Û’Qš[š[™\]Z\™Y^XÝ][Û’Q‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[Û“ØÚÙYÚ]\ÚÐYZ\ÜÚ[Û’Y[]P[™^XÝ][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚ZY[]H
+›Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚XÛÛ\][Û‘Y™™XÝ
+›[Ù[ËYÙ[[]™\žQY™™XÝ‚\™\]Z\™Y^XÝ][Û’QÝš[™ËŠH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚ZYˆË˜Z[[\XØ][Û›ØÚÜÔ]Y]YJÝÙ\ÜÚ[Û’Q
+HË›Ü[ÛÙUØZÙ]\ÒÛ]Y]YJÝÙ\ÜÚ[Û’Q
+HÂ‚B\™]\›ˆ]Y]YQ˜Z[”]\ÙY‚_B‚‚ZYˆË›Y\ÜØYÙT]Y]YHOHš[Ëš\ÐØ[˜Ù[[‘›YÚ
+Ù\ÜÚ[Û’Q
+H‚B\Ëš\Ô]Y]YY\Ü]Ú[‘›YÚ
+Ù\ÜÚ[Û’Q
+HËš\ÔÝY\’[‘›YÚ
+Ù\ÜÚ[Û’Q
+HÂ‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆËœÙ\ÜÚ[Û’\Ó]™T[™[™Ô\›Z\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+HÂ‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚\™\ÛÛ™Y\ÚÒQ]Y]YRY[]KÝ]ÛÛYK™XYHHËœ™\\™T]Y]YQ˜Z[‘\Ü]ÚY[]J‚BXÝ\ÚÒQÙ\ÜÚ[Û’QY[]K‚JB‚ZYˆ\™XYHÂ‚B\™]\›ˆÝ]ÛÛYB‚_B‚\™]\›ˆËœ™\Ù\™P[™\Ü]Ú]Y]YYY\ÜØYÙJ‚BXÝ™\ÛÛ™Y\ÚÒQÙ\ÜÚ[Û’Q]Y]YRY[]KÛÛ\][Û‘Y™™XÝ™\]Z\™Y^XÝ][Û’Q‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH™\\™T]Y]YQ˜Z[‘\Ü]ÚY[]J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚ZY[]H
+›Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]KŠH
+Ýš[™ËY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K]Y]YQ˜Z[“Ý]ÛÛYK›ÛÛ
+HÂ‚\™\ÛÛ™Y\ÚÒQÚÈHËœ™\ÛÛ™T]Y]YQ˜Z[•\ÚÒQ
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚ZYˆ[ÚÈÂ‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[”ÚÚ\Y˜[ÙB‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ™\ÛÛ™Y\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™[ØY\ÚÈ™Y›Ü™HYZ\ÜÚ[Û‹YØ]Y]Y]YH™\Ù\˜][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹™\ÛÛ™Y\ÚÒQ
+K˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[•\ÚÐYZ\ÜÚ[Û”™XY˜Z[Y˜[ÙB‚_B‚ZYˆ\ÚÈOHš[
+]\ÚË•ÒTYZ]Y	‰ˆ\ÚË”]Y]YY›Ü”Ý\QOHˆŠHÂ‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[”ÚÚ\Y˜[ÙB‚_B‚ZYˆX[˜YÙYÛÛ™\œØ][Û›ØÚÜÔ]Y]YQ\Ü]Ú
+\ÚÊHÂ‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[”]\ÙY˜[ÙB‚_B‚ZYˆ\œˆHË˜ÚXÚÔÙ\ÜÚ[Û”™XÛÝ™\žP›ØÚÊÝÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹’[™›ÊœÚÚ\[™ÈYZ\ÜÚ[Û‹YØ]Y]Y]YH™\Ù\˜][ÛˆÚ[HÙ\ÜÚ[Ûˆ™XÛÝ™\žH\È™\]Z\™Y‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[”ÚÚ\Y˜[ÙB‚_B‚ZYˆËœ]Y]YQ˜Z[›ØÚÙYžQ[˜[ZXÔ›Ý]JÝÙ\ÜÚ[Û’Q
+HÂ‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[”ÚÚ\Y˜[ÙB‚_B‚ZYˆËœ]Y]YQ˜Z[›ØÚÙYžQš^Y›Ùš[JÝÙ\ÜÚ[Û’Q
+HÂ‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[”]\ÙY˜[ÙB‚_B‚\]Y]YRY[]KÚÈHËœ™\ÛÛ™T]Y]YQ˜Z[’Y[]JÝ™\ÛÛ™Y\ÚÒQÙ\ÜÚ[Û’QY[]JB‚ZYˆ[ÚÈÂ‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[”ÚÚ\Y˜[ÙB‚_B‚ZYˆËœ™\Ý[YP][\ÝÜ™J
+KšÛÒ[š]X[›Û\›Ü”Ù\ÜÚ[ÛŠÙ\ÜÚ[Û’Q
+HÂ‚B\™]\›ˆˆ‹Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]^ßK]Y]YQ˜Z[”ÚÚ\Y˜[ÙB‚_B‚\™]\›ˆ™\ÛÛ™Y\ÚÒQ]Y]YRY[]K]Y]YQ˜Z[”ÚÚ\YYBŸB‚™[˜È
+È
+”Ù\šXÙJH™\Ù\™P[™\Ü]Ú]Y]YYY\ÜØYÙJ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚\]Y]YRY[]HY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚XÛÛ\][Û‘Y™™XÝ
+›[Ù[ËYÙ[[]™\žQY™™XÝ‚\™\]Z\™Y^XÝ][Û’QÝš[™ËŠH]Y]YQ˜Z[“Ý]ÛÛYHÂ‚\]Y]YY\ÙËÚË]]Ô[‹\œˆHË›Y\ÜØYÙT]Y]YK”™\Ù\™T]Y]YYÚ]]]Ô[‘›Ü”Ù\ÜÚ[ÛŠÝ]Y]YRY[]JB‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚_B‚ZYˆX]]Ô[ˆÂ‚B\™]\›ˆ]Y]YQ˜Z[”]\ÙY‚_B‚ZYˆÚÈ	‰ˆ]Y]YY\ÙÈOHš[	‰ˆÛÛ\][Û‘Y™™XÝOHš[Â‚BZ\Ò[œ][œ]\œˆHËœ]Y]YYY\ÜØYÙR\Ñ\Ü]Ú[œ]
+Ý]Y]YY\ÙÊB‚BZYˆ\Ò[œ]	‰ˆ[œ]\œˆOHš[Â‚BB\Ù]PÝHÚ]Ù]Y[]™\žTÙ\ÜÚ[Û”Ý]QÝX\™[
+Ý
+B‚BBZYˆ\œˆHËœÙ]T]Y]YY[]™\žT™YXÙ\ÜÛÜŠÙ]PÝ\ÚÒQÙ\ÜÚ[Û’QÛÛ\][Û‘Y™™XÝ
+NÈ\œˆOHš[Â‚BBB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÙ]H[]™\žH™Y›Ü™H]Y]YYÝXØÙ\ÜÛÜˆ‹‚BBBB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚BBB\Ëœ™\]Y]YSY\ÜØYÙQ›Ü”™\Ù\˜][ÛŠÝ	œ]Y]YY\Ü]Ú™\Ù\˜][ÛžÚY[]Nˆ]Y]YRY[]_K]Y]YY\ÙË]Y]YY\ÙË”]Y]YYžJB‚BBB\™]\›ˆ]Y]YQ˜Z[”ÚÚ\Y‚BB_B‚B_B‚_B‚ZYˆË™\Ü]ÚZÙ[”]Y]YYY\ÜØYÙQ›Ü”Ù\ÜÚ[Û•Ú]™\]Z\™Y^XÝ][ÛŠ‚BXÝ]Y]YRY[]K]Y]YY\ÙËÚË™\]Z\™Y^XÝ][Û’Q‚JHÂ‚B\™]\›ˆ]Y]YQ˜Z[‘\Ü]ÚY‚_B‚\™]\›ˆ]Y]YQ˜Z[”ÚÚ\YŸB‚™[˜ÈX[˜YÙYÛÛ™\œØ][Û›ØÚÜÔ]Y]YQ\Ü]Ú
+\ÚÈ
+›[Ù[Ë•\ÚÊH›ÛÛÂ‚ZYˆ\ÚÈOHš[\ÚË“Y]Y]HOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚\™]Z[™YÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^SX[˜YÙY™]Z[™YKŠ›ÛÛ
+B‚ZYˆ\™]Z[™YÂ‚B\™]\›ˆ˜[ÙB‚_B‚\]\ÙY]\ÙYÒÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^SX[˜YÙYÛÛ™\œØ][Û”]\ÙYKŠ›ÛÛ
+B‚Y]XÚYÈH\ÚË“Y]Y]VÛ[Ù[Ë“Y]RÙ^SX[˜YÙYÛÛ™\œØ][Û‘]XÚYKŠ›ÛÛ
+B‚\™]\›ˆ\]\ÙYÒÈ]\ÙY]XÚYŸB‚‹ËÈ\Ü]ÚZÙ[”]Y]YYY\ÜØYÙQ›Ü”Ù\ÜÚ[Ûˆ˜[Y]\ÈHØ\\™YÙ\ÜÚ[Û‚‹ËÈY[]KX›\Ú\ÈÝ]\Ë[™\Ü]Ú\ÈHZÙ[ˆ]Y]YH[žK‚™[˜È
+È
+”Ù\šXÙJH\Ü]ÚZÙ[”]Y]YYY\ÜØYÙQ›Ü”Ù\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚ZY[]HY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚\]Y]YY\ÙÈ
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK‚[ÚÈ›ÛÛŠH›ÛÛÂ‚\™]\›ˆË™\Ü]ÚZÙ[”]Y]YYY\ÜØYÙQ›Ü”Ù\ÜÚ[Û•Ú]™\]Z\™Y^XÝ][ÛŠÝY[]K]Y]YY\ÙËÚËˆŠBŸB‚™[˜È
+È
+”Ù\šXÙJH\Ü]ÚZÙ[”]Y]YYY\ÜØYÙQ›Ü”Ù\ÜÚ[Û•Ú]™\]Z\™Y^XÝ][ÛŠ‚XÝÛÛ^ÛÛ^‚ZY[]HY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚\]Y]YY\ÙÈ
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK‚[ÚÈ›ÛÛ‚\™\]Z\™Y^XÝ][Û’QÝš[™ËŠH›ÛÛÂ‚ZYˆ[ÚÈ]Y]YY\ÙÈOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆY[]K”Ù\ÜÚ[Û’[˜Ø\›˜][Û’QOHˆˆÂ‚BXÝ\œ™[\œˆHË›Y\ÜØYÙT]Y]YK”™\ÛÛ™TÙ\ÜÚ[Û’Y[]JÝY[]K•\ÚÒQY[]K”Ù\ÜÚ[Û’Q
+B‚BZYˆ\œˆOHš[Ý\œ™[OHY[]HÂ‚BB\Ë™\ØØ\™Y™XÞXÛT™\Ù\˜][Û‘›Ü”™\XÙYÙ\ÜÚ[ÛŠÝ]Y]YY\ÙËY[]JB‚BB\™]\›ˆ˜[ÙB‚B_B‚_B‚\ËœX›\Ú]Y]YTÝ]\Ñ]™[›Ü’Y[]JÝY[]JB‚Z\Ò[œ][œ]\œˆHËœ]Y]YYY\ÜØYÙR\Ñ\Ü]Ú[œ]
+Ý]Y]YY\ÙÊB‚ZYˆ[œ]\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ[œÜXÝ]Y]YYY\ÜØYÙH[œ]È™]Z[š[™È™\Ù\˜][Ûˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Y[]K”Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™Êœ]Y]YWÚY‹]Y]YY\ÙË’Q
+K‚BB^˜\‘\œ›ÜŠ[œ]\œŠJB‚BZYˆY[]K”Ù\ÜÚ[Û’[˜Ø\›˜][Û’QOHˆˆÂ‚BB\Ëœ™\]Y]YSY\ÜØYÙQ›Ü”™\Ù\˜][ÛŠÝ	œ]Y]YY\Ü]Ú™\Ù\˜][ÛžÚY[]NˆY[]_K]Y]YY\ÙË]Y]YY\ÙË”]Y]YYžJB‚B_H[ÙHÂ‚BB\Ëœ™\]Y]YSY\ÜØYÙJÝ]Y]YY\ÙË]Y]YY\ÙË”]Y]YYžJB‚B_B‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆZ\Ò[œ]Â‚B\Ë›ÙÙÙ\‹•Ø\›ŠœÚÚ\[™È[\H]Y]YYY\ÜØYÙHY\ˆ˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Y[]K”Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™Êœ]Y]YWÚY‹]Y]YY\ÙË’Q
+JB‚BZYˆ]Y]YY\ÙË’\Ñ\˜X›SY™XÞXÛJ
+HÂ‚BB\Ë˜XÚÛ›ÝÛYÙSY™XÞXÛT]Y]YQ[žJÝY[]K”Ù\ÜÚ[Û’Q]Y]YY\ÙÊB‚B_B‚B\™]\›ˆ˜[ÙB‚_B‚KËÈ™\Ù\™H[žRQ™Y›Ü™H[™[™ÈÙ™ˆÈH\Þ[˜ÈÛÜ›Ý][™KˆHÛÜšÙ\‚‚KËÈ˜[œÚ][ÛœÈ\È™\Ù\˜][ÛˆÈXØÙ\Y[™\ˆHØ[YHÝX\™\ÙYžB‚KËÈÙ[™›ÝÈ™Y›Ü™H]\™›Ü›\È[žHš\ÚX›H›Û\ÚYHY™™XÝË‚‚]˜\ˆ™\Ù\˜][Ûˆ
+œ]Y]YY\Ü]Ú™\Ù\˜][Û‚‚ZYˆY[]K”Ù\ÜÚ[Û’[˜Ø\›˜][Û’QOHˆˆÂ‚B\™\Ù\˜][ÛˆHË›X\šÔ]Y]YY\Ü]Ú[‘›YÚÚ]Y[]SØÚÙY
+ÝY[]K]Y]YY\ÙË’Q]Y]YY\ÙÊB‚_H[ÙHÂ‚B\™\Ù\˜][ÛˆHË›X\šÔ]Y]YY\Ü]Ú[‘›YÚÚ]ÛÝ\˜ÙSØÚÙY
+ÝY[]K”Ù\ÜÚ[Û’Q]Y]YY\ÙË’Q]Y]YY\ÙÊB‚_B‚ZYˆ™\Ù\˜][ÛˆOHš[Â‚B\™\Ù\˜][Û‹œ™\]Z\™Y^XÝ][Û’QH™\]Z\™Y^XÝ][Û’Q‚_B‚ZYˆË˜YÙ[X[˜YÙ\ˆOHš[	‰ˆË˜YÙ[X[˜YÙ\‹’\Ô\ÜÝ›ÝYÚÙ\ÜÚ[ÛŠÝY[]K”Ù\ÜÚ[Û’Q
+HÂ‚BYÛÈË™^XÝ]T]Y]YY\ÜÝ›ÝYÚY\ÜØYÙUÚ]™\Ù\˜][ÛŠY[]K]Y]YY\ÙË™\Ù\˜][ÛŠB‚B\™]\›ˆYB‚_B‚YÛÈË™^XÝ]T]Y]YYY\ÜØYÙUÚ]™\Ù\˜][ÛŠY[]K”Ù\ÜÚ[Û’Q]Y]YY\ÙË™\Ù\˜][ÛŠB‚\™]\›ˆYBŸB‚‹ËÈ\Ü]ÚZÙ[”]Y]YYY\ÜØYÙHÙY\ÈHÛÝ\˜ÙK\Ù\ÜÚ[Ûˆ™\Ù\˜][Ûˆ]\ÙYžB‹ËÈÛ\ˆ]Y]YHØ[\œÈ[™›ØÝ\ÙY\ÝËˆ™]ÈY™XÞXÛHÛÙHÚÝ[\ÜÈB‹ËÈØ\\™YÙ\ÜÚ[ÛˆY[]HÈ\Ü]ÚZÙ[”]Y]YYY\ÜØYÙQ›Ü”Ù\ÜÚ[Û‹‚™[˜È
+È
+”Ù\šXÙJH\Ü]ÚZÙ[”]Y]YYY\ÜØYÙJ‚XÝÛÛ^ÛÛ^‚\Ù\ÜÚ[Û’QÝš[™Ë‚\]Y]YY\ÙÈ
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK‚[ÚÈ›ÛÛŠH›ÛÛÂ‚ZYˆ[ÚÈ]Y]YY\ÙÈOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ]Y]YY\ÙË•\ÚÒQOHˆˆÂ‚BZYˆY[]K\œˆHË›Y\ÜØYÙT]Y]YK”™\ÛÛ™TÙ\ÜÚ[Û’Y[]JÝ]Y]YY\ÙË•\ÚÒQÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[Â‚BB\™]\›ˆË™\Ü]ÚZÙ[”]Y]YYY\ÜØYÙQ›Ü”Ù\ÜÚ[ÛŠÝY[]K]Y]YY\ÙËÚÊB‚B_B‚_B‚\ËœX›\Ú]Y]YTÝ]\Ñ]™[
+ÝÙ\ÜÚ[Û’Q
+B‚Z\Ò[œ][œ]\œˆHËœ]Y]YYY\ÜØYÙR\Ñ\Ü]Ú[œ]
+Ý]Y]YY\ÙÊB‚ZYˆ[œ]\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ[œÜXÝ]Y]YYY\ÜØYÙH[œ]È™]Z[š[™È™\Ù\˜][Ûˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™Êœ]Y]YWÚY‹]Y]YY\ÙË’Q
+K‚BB^˜\‘\œ›ÜŠ[œ]\œŠJB‚B\Ëœ™\]Y]YSY\ÜØYÙJÝ]Y]YY\ÙË]Y]YY\ÙË”]Y]YYžJB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆZ\Ò[œ]Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™\ØØ\™[™È[\H]Y]YYY\ÜØYÙHY\ˆ˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™Êœ]Y]YWÚY‹]Y]YY\ÙË’Q
+JB‚BZYˆ]Y]YY\ÙË’\Ñ\˜X›SY™XÞXÛJ
+HÂ‚BB\Ë˜XÚÛ›ÝÛYÙSY™XÞXÛT]Y]YQ[žJÝÙ\ÜÚ[Û’Q]Y]YY\ÙÊB‚B_B‚B\™]\›ˆ˜[ÙB‚_B‚\™\Ù\˜][ÛˆHË›X\šÔ]Y]YY\Ü]Ú[‘›YÚÚ]ÛÝ\˜ÙSØÚÙY
+ÝÙ\ÜÚ[Û’Q]Y]YY\ÙË’Q]Y]YY\ÙÊB‚YÛÈË™^XÝ]T]Y]YYY\ÜØYÙUÚ]™\Ù\˜][ÛŠÙ\ÜÚ[Û’Q]Y]YY\ÙË™\Ù\˜][ÛŠB‚\™]\›ˆYBŸB‚\H\ÜÝ›ÝYÚ[›š[™Ô™\\™\ˆ[\™˜XÙHÂ‚T™\\™T\ÜÝ›ÝYÚ[›š[™ÊÙ\ÜÚ[Û’QÝš[™ÊH
+[˜Ê
+K\œ›ÜŠBŸB‚‹ËÈ[]™\”\ÜÝ›ÝYÚ›Û\Üš]\ÈH›Û\ÈHÝ[ˆ[™X\šÜÈHÙ\ÜÚ[Ûˆ\È[›š[™Ë‚‹ËÈ\Ù\ÈH\‹XYÙ[[”\ÜÝ›ÝYÚÝ[Ú[šÜÈÛÈÛ]YIÜÈ[\‹XÚ[šÈÝX›Z][^H\Â‹ËÈÛ›Ü™Y\™HÛÈ
+]Y]YYÈÛÜšÙ›ÝËX]]Ë\Ý\]
+NÈÝ\ˆYÙ[ÈÝ^HÛˆHÚ[™ÛB‹ËÈ]ÛZXÈÜš]KˆÛÛ™šYÈ™\ÛÛ][Ûˆ\È™\]Z\™Yˆ[ˆ[šÛ›ÝÛˆYÙ[ÛÛ˜XÝ]\Ý›Ý˜[‹ËÈ˜XÚÈÈÛ™H[™œ˜[YYÜš]K™XØ]\ÙHHÛ™È›Û\Ø[ˆ™HÚ[[H[˜Ø]Y‚‹ËÂ‹ËÈØ[\œÈ][™XYHÛH\‹\Ù\ÜÚ[ÛˆØ[˜Ù[][ÛˆÝX\™]\Ý\ÙB‹ËÈ™\\™T\ÜÝ›ÝYÚ[›š[™È
+ÈÜš]T\ÜÝ›ÝYÚ›Û\[œÝXY
+ÙYH[™PYÙ[™XYJNÈ\Â‹ËÈ[˜Ý[ÛˆX›\Ú\ÈYÙ[œ[›š[™ÈÞ[˜Ú›Û›Ý\ÛH[™Ú[™KY[\ˆHÝX\™šXHH]™[‹ËÈÝXœØÜšX™\‹ˆ™[XZ[š[™ÈØ[\œÎˆ]]ÔÝ\\ÜÝ›ÝYÚ›Û\
+ÛÜšÙ›ÝÈ]]Ë\Ý\
+H[™B‹ËÈYØXÞH›Û‹\™\\™\ˆ˜[˜XÚÈ[ˆ[™PYÙ[™XYK‚™[˜È
+È
+”Ù\šXÙJH[]™\”\ÜÝ›ÝYÚ›Û\
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÛÛ[Ýš[™ÊH\œ›ÜˆÂ‚KËÈX\šÈ•S“’S‘È™Y›Ü™H[žHÜš]\ÈÛÈÛÛ˜Ý\œ™[›Û\\ÚÈÈ]Y]YY[Y\ÜØYÙB‚KËÈ[]™\žH\È›ØÚÙYžHÚXÚÔÙ\ÜÚ[Û”›Û\X›H\š[™ÈH[\‹XÚ[šÂ‚KËÈÝX›Z][^HÚ[™ÝÈ
+ML\È›ÜˆÛ]YJKˆX\šÈ\œ›Üˆ\È›Û‹Y˜][‚‚ZYˆ\œˆHË˜YÙ[X[˜YÙ\‹“X\šÔ\ÜÝ›ÝYÚ[›š[™ÊÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈX\šÈ\ÜÝ›ÝYÚ\È[›š[™È™Y›Ü™H›Û\‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚_B‚\™]\›ˆËÜš]T\ÜÝ›ÝYÚ›Û\
+ÝÙ\ÜÚ[Û’QÛÛ[
+BŸB‚‹ËÈÜš]T\ÜÝ›ÝYÚ›Û\Üš]\ÈH›Û\ÈHÝ[ˆÚ]Ý]Ú[™Ú[™È[[YB‹ËÈÝ]KˆH™XYKY]™[]\Ù\È\ÈY\ˆ™\\š[™ÈH[›š[™ÈÝ]HÛÈ]‹ËÈØ[ˆX›\ÚHØ\\™Y]™[Y\ˆ™[X\Ú[™ÈHÙ\ÜÚ[ÛˆÝX\™‚™[˜È
+È
+”Ù\šXÙJHÜš]T\ÜÝ›ÝYÚ›Û\
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÛÛ[Ýš[™ÊH\œ›ÜˆÂ‚\Ù™Ñ\œˆHË˜YÙ[X[˜YÙ\‹”™\ÛÛ™T\ÜÝ›ÝYÚÛÛ™šYÊÝÙ\ÜÚ[Û’Q
+B‚ZYˆÙ™Ñ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™\ÛÛ™H\ÜÝ›ÝYÚÛÛ™šYÎÈ™Y\Ú[™È[œØY™H›Û\Üš]H‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\‘\œ›ÜŠÙ™Ñ\œŠJB‚B\™]\›ˆ›]‘\œ›Ü™Šœ™\ÛÛ™H\ÜÝ›ÝYÚÛÛ™šYÎˆ	]È‹Ù™Ñ\œŠB‚_B‚Y›ÜˆËÚ[šÈH˜[™ÙHYÙ[Ë”[”\ÜÝ›ÝYÚÝ[Ú[šÜÊÛÛ[
+HÂ‚BZYˆÚ[šË‘[^P™Y›Ü™HˆÂ‚BB][Y\ˆH[YK“™]Õ[Y\ŠÚ[šË‘[^P™Y›Ü™JB‚BB\Ù[XÝÂ‚BBXØ\ÙHXÝ‘Û™J
+N‚‚BBBZYˆ][Y\‹”ÝÜ
+
+HÂ‚BBBB\Ù[XÝÂ‚BBBBXØ\ÙH][Y\‹Î‚‚BBBBYY˜][‚‚BBBB_B‚BBB_B‚BBB\™]\›ˆÝ‘\œŠ
+B‚BBXØ\ÙH][Y\‹Î‚‚BB_B‚B_B‚BZYˆ\œˆHË˜YÙ[X[˜YÙ\‹•Üš]T\ÜÝ›ÝYÚÝ[ŠÝÙ\ÜÚ[Û’QÚ[šË‘]JNÈ\œˆOHš[Â‚BB\™]\›ˆ›]‘\œ›Ü™ŠÜš]HÈ\ÜÝ›ÝYÚÝ[Žˆ	]È‹\œŠB‚B_B‚_B‚\™]\›ˆš[ŸB‚‹ËÈ]]ÔÝ\\ÜÝ›ÝYÚ›Û\Üš]\ÈHÛÜšÙ›ÝÈ›Û\ÈHHÝ[ˆÙˆB‹ËÈ\ÜÝ›ÝYÚÙ\ÜÚ[Ûˆ[™X\šÜÈ]\È[›š[™ËˆRHYÙ[È™XYÝ[ˆ[™KXžK[[™NÂ‹ËÈHYH[Y[Ý]š\™\ÈÚ[ˆÝ]]ÝÜËšYÙÙ\š[™È\›ˆÛÛ\]K‚™[˜È
+È
+”Ù\šXÙJH]]ÔÝ\\ÜÝ›ÝYÚ›Û\
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\Ý\˜[YK›Û\Ýš[™ËŠH\œ›ÜˆÂ‚ZYˆ\œˆHË™[]™\”\ÜÝ›ÝYÚ›Û\
+ÝÙ\ÜÚ[Û‹’Q›Û\
+NÈ\œˆOHš[Â‚B\™]\›ˆ\œ‚‚_B‚\Ë›ÙÙÙ\‹’[™›Ê˜]]Ë\Ý\ˆÜ›ÝH›Û\È\ÜÝ›ÝYÚÝ[ˆ‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚B^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJJB‚\™]\›ˆš[ŸB‚‹ËÈY]RÙ^U\Ù\“Y\ÜØYÙT™XÛÜ™YX\šÜÈH]Y]YYÛÜšÙ›ÝÈ]]Ë\Ý\Y\ÜØYÙB‹ËÈÚÜÙHÚ]Z\ÝÜžH\Ù\ˆ›ÝÈØ\È[™XYH[œÙ\YžH™XÛÜ™]]ÔÝ\Y\ÜØYÙB‹ËÈ™Y›Ü™HH›Û\Ø\È]Y]YYˆ^XÝ]T]Y]YYY\ÜØYÙH™XYÈ\È›YÈÈÚÚ\‹ËÈ]ÈÝÛˆÜ™X]U\Ù\“Y\ÜØYÙH[™]›ÚYH\XØ]HØœÙ\™YÚ[ˆ›Û\\ÚÂ‹ËÈ˜Z[Y˜[œÚY[H[™H]Y]YHØ\È]\ˆ˜Z[™YšXH›ÛÝÜ™XYK‚˜ÛÛœÝY]RÙ^U\Ù\“Y\ÜØYÙT™XÛÜ™YH\Ù\—ÛY\ÜØYÙWÜ™XÛÜ™Y‚‚‹ËÈY]RÙ^UÛÜšÙ›ÝÑ\Ü]Ú[œ]™\Ù[™XÛÜ™È]HÜšYÚ[˜[ÛÜšÙ›ÝÂ‹ËÈ\Ü]ÚYY™™XÝ]™H[œ][˜ÛY[™È[ÙKYÙ[™\˜]Y[œÝXÝ[ÛœËˆ]\Â‹ËÈÜš][ˆÚ]H˜]È]Y]YH›Ü›HÛÈH™XÛÝ™\žH˜Z[ˆÙ\È›Ý™YYÈ[™™\‚‹ËÈXÝ[Û˜Xš[]Hœ›ÛH]]X›HÙ\ÜÚ[ÛˆY]Y]K‚˜ÛÛœÝY]RÙ^UÛÜšÙ›ÝÑ\Ü]Ú[œ]™\Ù[HÛÜšÙ›Ý×Ù\Ü]ÚÚ[œ]Ü™\Ù[‚‚‹ËÈY]RÙ^UÛÜšÙ›ÝÐÛÛ™šYÓ[ÙH™\Ù\™\ÈH[ÙH]ÛÛšX]YY™™XÝ]™B‹ËÈ[œ]ÈHY™\œ™YÛÜšÙ›ÝÈ][˜ÚˆH]Y]YHÙY\ÈH›Û\˜]È[™B‹ËÈ[ÙH\ÈY]Y]HÛÈ™XÛÝ™\žHØ[ˆ\HH˜[œÙ›Ü›H^XÝHÛ˜ÙK‚˜ÛÛœÝY]RÙ^UÛÜšÙ›ÝÐÛÛ™šYÓ[ÙHHÛÜšÙ›Ý×ØÛÛ™šY×Û[ÙH‚‚‹ËÈY]RÙ^UÛÜšÙ›ÝÐ]]ÔÝ\Y[YšY\ÈH]Y]YH[žHÚÜÙH›Û\Ø\ÈÛÛ\ÜÙY‹ËÈžHÛÜšÙ›ÝÈ[žH[™]\Ý™H™K\™\ÛÛ™YÛ˜ÙHÚ[ˆH]Y]YH˜Z[œË‚˜ÛÛœÝY]RÙ^UÛÜšÙ›ÝÐ]]ÔÝ\HÛÜšÙ›Ý×Ø]]×ÜÝ\‚‚‹ËÈY]RÙ^U\›”Ý\[™XYT›ØÙ\ÜÙYX\šÜÈH]Y]YY›Û\ÚÜÙHÛ—Ý\›—ÜÝ\‹ËÈÛÚÈ[™XYH˜[ˆÞ[˜Ú›Û›Ý\ÛH™Y›Ü™H]Y]Z[™È
+ÙYB‹ËÈ\ÚËÚ[™\œËœ]Y]YT›Û\Y”[[YU[˜]˜Z[X›KÚXÚ]Y]Y\ÈY\‚‹ËÈÜÐYY\ÜØYÙH[™XYHØ[Y›ØÙ\ÜÓÛ•\›”Ý\›ÜˆHØ[YH\Ù\ˆY\ÜØYÙJK‚‹ËÈ^XÝ]T]Y]YYY\ÜØYÙUÚ]™\Ù\˜][Ûˆ™XYÈ\È›YÈÈÚÚ\]ÈÝÛ‚‹ËÈ›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™HØ[[™]›ÚYš\š[™ÈÛ—Ý\›—ÜÝ\ÚXÙH›Ü‚‹ËÈÛ™H›Û\‚˜ÛÛœÝY]RÙ^U\›”Ý\[™XYT›ØÙ\ÜÙYH\›—ÜÝ\Ø[™XYWÜ›ØÙ\ÜÙY‚‚‹ËÈY]RÙ^R[š]X[\ÚÐœšYY‘\Ü]Ú[™[™ÈX\šÜÈH]Y]YY\Ù\ˆ›Û\]ÜÝ‹ËÈH]ÛZXÈ[š]X[]\ÚËXœšYYˆYZ\ÜÚ[Ûˆ˜XÙKˆ]È[œ]Y]YH]]\ÝØZ]›Ü‚‹ËÈHYZ]YØ[™Y]HÈ][˜Ú™Y›Ü™H][\[™ÈH˜\Ý\]˜Z[‹‚˜ÛÛœÝY]RÙ^R[š]X[\ÚÐœšYY‘\Ü]Ú[™[™ÈHš[š]X[Ý\Ú×ØœšYY—Ù\Ü]ÚÜ[™[™È‚‚™[˜È\›”Ý\[™XYT›ØÙ\ÜÙY
+Y]Y]HX\ÜÝš[™×Z[\™˜XÙ^ßJH›ÛÛÂ‚\›ØÙ\ÜÙYÈHY]Y]VÓY]RÙ^U\›”Ý\[™XYT›ØÙ\ÜÙYKŠ›ÛÛ
+B‚\™]\›ˆ›ØÙ\ÜÙYŸB‚\HÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[ˆÝXÝÂ‚TÝ\QÝš[™Â‚TÝ\˜[YHÝš[™Â‚TÝ\ÛÛÜˆÝš[™ÂŸB‚™[˜ÈÛÜšÙ›ÝÓÜšYÚ[‘œ›ÛTÝ\
+Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+HÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[ˆÂ‚ZYˆÝ\OHš[Â‚B\™]\›ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[žßB‚_B‚\™]\›ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[žÂ‚BTÝ\QˆÝ\’Q‚BTÝ\˜[YNˆÝ\“˜[YK‚BTÝ\ÛÛÜŽˆÝ\ÛÛÜ‹‚_BŸB‚™[˜ÈÛÜšÙ›ÝÓY\ÜØYÙSY]Y]J[“[ÙH›ÛÛÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‹™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙJHX\ÜÝš[™×Z[\™˜XÙ^ßHÂ‚[Y]HH™]Õ\Ù\“Y\ÜØYÙSY]J
+K‚‚BUÚ][“[ÙJ[“[ÙJK‚‚BUÚ]]]ÔÝ\
+YJK‚‚BUÚ]ÛÜšÙ›ÝÔÝ\
+ÜšYÚ[‹”Ý\QÜšYÚ[‹”Ý\˜[YKÜšYÚ[‹”Ý\ÛÛÜŠK‚‚BUÚ][]T™Y™\™[˜Ù\Ê™Y™\™[˜Ù\ÊK‚‚BUÓX\
+
+B‚ZYˆY]HOHš[Â‚B[Y]HHXZÙJX\ÜÝš[™×Z[\™˜XÙ^ßJB‚_B‚[Y]VÛY]RÙ^UÛÜšÙ›ÝÐ]]ÔÝ\HHYB‚\™]\›ˆY]BŸB‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™P]]ÔÝ\›Û\ÛÛ^
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹ŠH
+›ÛÛ
+›[Ù[Ë•\ÚË›ÛÛ›ÛÛ\œ›ÜŠHÂ‚Z\ÓÙ™šXÙU\ÚË\œˆHË›ÛÚÝ\Ù™šXÙU\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙKš[˜[ÙK˜[ÙK›]‘\œ›Ü™Šœ™\ÛÛ™HPÔ[ÙH›ÜˆÛÜšÙ›ÝÈ]]Ë\Ý\ˆ	]È‹\œŠB‚_B‚ZYˆ\ÓÙ™šXÙU\ÚÈÂ‚B\™]\›ˆYKš[˜[ÙK˜[ÙKš[‚_B‚‚]\ÚÑ›Ü”›Û\\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙKš[˜[ÙK˜[ÙK›]‘\œ›Ü™Š›ØY\ÚÈ›Üˆ]]Ü[Ý›Û\ˆ	]È‹\œŠB‚_B‚XÛÛ™šYÓ[ÙKÈHÙ\ÜÚ[Û‹“Y]Y]VÈ˜ÛÛ™šY×Û[ÙH—KŠ›ÛÛ
+B‚Z[˜ÛYPØ[˜\ÑÝZY[˜ÙHH˜[ÙB‚ZYˆ\Ù\ÜÚ[Û‹’\Ô\ÜÝ›ÝYÚ	‰ˆXÛÛ™šYÓ[ÙHÂ‚BZ[˜ÛYPØ[˜\ÑÝZY[˜ÙK\œˆHË\ÚÔÙ\ÜÚ[ÛØ[˜\ÑÝZY[˜ÙQ[˜X›Y
+Ý\ÚÒQÙ\ÜÚ[Û‹YJB‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆ˜[ÙKš[˜[ÙK˜[ÙK›]‘\œ›Ü™Šœ™\ÛÛ™HØ[˜\È›Û\Ø\Xš[]H›ÜˆÛÜšÙ›ÝÈ]]Ë\Ý\ˆ	]È‹\œŠB‚B_B‚_B‚ZYˆÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]YÂ‚B\™]\›ˆ˜[ÙK\ÚÑ›Ü”›Û\˜[ÙK[˜ÛYPØ[˜\ÑÝZY[˜ÙKš[‚_B‚‚ZYˆÛÛ™šYÓ[ÙHÂ‚B\™]\›ˆ˜[ÙK\ÚÑ›Ü”›Û\˜[ÙK[˜ÛYPØ[˜\ÑÝZY[˜ÙKš[‚_B‚]]SÝÛ™\‹\œˆHËÛZ[U\ÚÕ]TÙ\ÜÚ[ÛŠÝ\ÚÒQÙ\ÜÚ[Û‹’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙKš[˜[ÙK˜[ÙK›]‘\œ›Ü™Š˜ÛZ[H\ÚÈ]H›ÜˆÛÜšÙ›ÝÈ]]Ë\Ý\ˆ	]È‹\œŠB‚_B‚\™]\›ˆ˜[ÙK\ÚÑ›Ü”›Û\]SÝÛ™\‹[˜ÛYPØ[˜\ÑÝZY[˜ÙKš[ŸB‚‹ËÈ[™PÜ™X]Y]]ÔÝ\][˜Ú˜Z[\™H™\Ù\™\ÈHÛÜšÙ›ÝÈ›Û\Ú[ˆB‹ËÈÜ™X]Y\Ù\ÜÚ[Ûˆ][˜ÚÜÙ\ÈHÛÛ˜Ý\œ™[\Ý\˜XÙKˆH›Û\Ø\È[™XYB‹ËÈ™XÛÜ™Y[ˆÚ]\ÝÜžKÛÈ]Y]YZ[™È]\ÈHÛ›HØ^HÈ[]™\ˆ]Y\‚‹ËÈHÙ\ÜÚ[Ûˆ™XÛÛY\È™XYKˆYˆ]Y]YZ[™È\È›Ý\XØX›HÜˆ˜Z[Ë™\ÝÜ™B‹ËÈH[™[Ù™ˆY\ÜØYÙH]Ø\ÈZÙ[ˆ™Y›Ü™HH›Û\Ø\ÈY\™ÙY‚™[˜È
+È
+”Ù\šXÙJH[™PÜ™X]Y]]ÔÝ\][˜Ú˜Z[\™J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝ\˜[YK›Û\Ýš[™Ë‚[][˜Ú\œˆ\œ›Ü‹‚\[“[ÙKÚÝ[]Y]YRY\ÞK\Ù\“Y\ÜØYÙT™XÛÜ™Y›ÛÛ‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚[ÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‹‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚]ZÙ[“\ÙÈ
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK‚Z[™Ù™•^Ýš[™Ë‚Z[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ›ÛÛŠHÂ‚\]Y]YPÝHÝ‚ZYˆ[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚÂ‚B\]Y]YPÝHÚ][š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ]Y]YJÝ
+B‚_B‚\›Û\]Y]YYH˜[ÙB‚ZYˆ\Ñš^Y›Ùš[TÝ\Ü[™Y\œ›ÜŠ][˜Ú\œŠH
+ÚÝ[]Y]YRY\ÞH	‰ˆ
+\ÐYÙ[[™XYT[›š[™Ñ\œ›ÜŠ][˜Ú\œŠH‚BZ\ÔÙ\ÜÚ[Û\ÞQ\œ›ÜŠ][˜Ú\œŠH\Õ˜[œÚY[›Û\\œ›ÜŠ][˜Ú\œŠJJHÂ‚BZYˆ]Y]YQ\œˆHËœ]Y]YP]]ÔÝ\›Û\
+‚BB\]Y]YPÝ\ÚÒQÙ\ÜÚ[Û’Q›Û\[“[ÙK‚BBX]XÚY[ËÜšYÚ[‹\Ù\“Y\ÜØYÙT™XÛÜ™Y™Y™\™[˜Ù\Ë[™Ù™•^‚BJNÈ]Y]YQ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ]Y]YH]]Ë\Ý\›Û\Y\ˆ][˜Ú˜Z[\™H‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BBB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BBB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚BBB^˜\‘\œ›ÜŠ]Y]YQ\œŠJB‚B_H[ÙHÂ‚BB\›Û\]Y]YYHYB‚B_B‚_B‚ZYˆ\›Û\]Y]YY	‰ˆZÙ[“\ÙÈOHš[Â‚B\Ëœ™\]Y]YSY\ÜØYÙJÝZÙ[“\ÙËZÙ[“\ÙË”]Y]YYžJB‚_BŸB‚‹ËÈ[™Ù™“Û˜ÙHÛZ[\ÈHÛÛ\][Û‹Z[™Ù™ˆØ\œžHÚÙ[ˆY™\ÜÙYÈÝ\‹ËÈ›ÝYÚHØ[\‰ÜÈÚ\™Y\‹\Ý\Y[žHÝ\[™Ù™“Û˜ÙKÛÈB‹ËÈ™\XÙ[Y[][˜ÚY\ˆ\È][\™]\Ù\ÈHØ[YH[™Ù™ˆ^ˆ\ÜÂ‹ËÈš[Ú[ˆHØ[\ˆ\È›Ý\ÙˆHÝ\Y[žH\Ü]Ú
+K™Ëˆ\ÝÂ‹ËÈ^\˜Ú\Ú[™È\È[˜Ý[Ûˆ\™XÝJH8 %™\ÛÛ™TÝ\[™Ù™•^™X]ÈHš[‹ËÈÛ˜ÙH\È›™]™\ˆÛZ[H‹‚™[˜È
+È
+”Ù\šXÙJH]]ÔÝ\Ý\›Û\
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚\ÚÝ[]Y]YRY\ÞH›ÛÛ‚Z[™Ù™“Û˜ÙH
+œÝ\[™Ù™“Û˜ÙKŠH\œ›ÜˆÂ‚\™]\›ˆË˜]]ÔÝ\Ý\›Û\Ú]›Û\ÛÛ^
+‚BXÝ\ÚÒQÙ\ÜÚ[Û‹Ý\›Û\[“[ÙKÚÝ[]Y]YRY\ÞK[™Ù™“Û˜ÙKˆ‹‚JBŸB‚\H]]ÔÝ\Ý\›Û\Ý]HÝXÝÂ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Â‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‚‚\Ù\ÜÚ[Û’QÝš[™Â‚\Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚\Ý\˜[YHÝš[™Â‚XØ[˜Ù[][Û‘™[˜ÙH
+œ›Û\Ø[˜Ù[][Û‘™[˜ÙB‚\›Û\Ýš[™Â‚XYÙ[›Û\Ýš[™Â‚YY™™XÝ]™PYÙ[›Û\Ýš[™Â‚\™XÛÜ™Y›Û\Ýš[™Â‚Y\Ü]Ú›Û\Ýš[™Â‚\[“[ÙH›ÛÛ‚\ÚÝ[]Y]YRY\ÞH›ÛÛ‚[ÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‚‚]ZÙ[“\ÙÈ
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙB‚\]Y]YY[™Ù™ˆÝš[™Â‚Z[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ›ÛÛ‚\]Y]YPÝÛÛ^ÛÛ^‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙB‚Z[™Ù™‘›Ü”]Y]YHÝš[™Â‚\›Û\™Y™\™[˜ÙPÛÛ^Ýš[™Â‚Y\Ü]Ú[œ]™\Ù[›ÛÛ‚]\Ù\“Y\ÜØYÙT™XÛÜ™Y›ÛÛ‚XÜ™X]YYZ\ÜÚ[Ûˆ
+ÛÜšÙ›ÝÔÝ\›Û\][\‚XÜ™X]Y[™Ù™”™\]Y]YHÞ[˜Ë“Û˜ÙBŸB‚™[˜È
+È
+”Ù\šXÙJH]]ÔÝ\Ý\›Û\Ú]›Û\ÛÛ^
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚\ÚÝ[]Y]YRY\ÞH›ÛÛ‚Z[™Ù™“Û˜ÙH
+œÝ\[™Ù™“Û˜ÙK‚\›Û\™Y™\™[˜ÙPÛÛ^Ýš[™ËŠH\œ›ÜˆÂ‚\Ý]KXÝ[Û˜X›K\œˆHËœ™\\™P]]ÔÝ\Ý\›Û\
+‚BXÝ\ÚÒQÙ\ÜÚ[Û‹Ý\›Û\[“[ÙKÚÝ[]Y]YRY\ÞK[™Ù™“Û˜ÙK›Û\™Y™\™[˜ÙPÛÛ^‚JB‚ZYˆ\œˆOHš[XXÝ[Û˜X›HÂ‚B\™]\›ˆ\œ‚‚_B‚\™]\›ˆË™\Ü]Ú]]ÔÝ\Ý\›Û\
+Ý]JBŸB‚™[˜È
+È
+”Ù\šXÙJH™\\™P]]ÔÝ\Ý\›Û\
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\›Û\Ýš[™Ë‚\[“[ÙKÚÝ[]Y]YRY\ÞH›ÛÛ‚Z[™Ù™“Û˜ÙH
+œÝ\[™Ù™“Û˜ÙK‚\›Û\™Y™\™[˜ÙPÛÛ^Ýš[™ËŠH
+
+˜]]ÔÝ\Ý\›Û\Ý]K›ÛÛ\œ›ÜŠHÂ‚\Ý]HH	˜]]ÔÝ\Ý\›Û\Ý]^Â‚BXÝˆÝ\ÚÒQˆ\ÚÒQÙ\ÜÚ[ÛŽˆÙ\ÜÚ[Û‹Ù\ÜÚ[Û’QˆÙ\ÜÚ[Û‹’QÝ\ˆÝ\›Û\ˆ›Û\‚B\[“[ÙNˆ[“[ÙKÚÝ[]Y]YRY\ÞNˆÚÝ[]Y]YRY\ÞK›Û\™Y™\™[˜ÙPÛÛ^ˆ›Û\™Y™\™[˜ÙPÛÛ^‚BXØ[˜Ù[][Û‘™[˜ÙNˆË˜Ø\\™P]]ÔÝ\Ø[˜Ù[][Û‘™[˜ÙJÝ\ÚÒQÙ\ÜÚ[Û‹’Q
+K‚B[ÜšYÚ[ŽˆÛÜšÙ›ÝÓÜšYÚ[‘œ›ÛTÝ\
+Ý\
+K‚_B‚\Ý]KœÝ\˜[YHHÝ]K›ÜšYÚ[‹”Ý\˜[YB‚\Ý]KZÙ[“\ÙËÝ]Kœ›Û\Ý]K˜]XÚY[ËÝ]Kœ™Y™\™[˜Ù\ËÝ]Kœ]Y]YY[™Ù™ˆB‚B\ËZÙP[™Y\™ÙR[™Ù™“Y\ÜØYÙJÝÝ]KœÙ\ÜÚ[Û’QÝ]Kœ›Û\
+B‚ZYˆÝ]KZÙ[“\ÙÈOHš[Â‚B]˜\ˆ[[\œˆ\œ›Ü‚‚B\Ý]K˜Ý[[\œˆHËœ™\\™T]Y]YYZ[[’[[
+Ý]K˜ÝÝ]KZÙ[“\ÙÊB‚BZYˆ[[\œˆOHš[Â‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚BB\™]\›ˆš[˜[ÙK[[\œ‚‚B_B‚_B‚\Ý]Kš[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚHÝ]KZÙ[“\ÙÈOHš[	‰‚‚BZ[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ]Y]YY
+Ý]KZÙ[“\ÙË“Y]Y]JB‚\Ý]Kœ]Y]YPÝHÝ]K˜Ý‚ZYˆÝ]Kš[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚÂ‚B\Ý]Kœ]Y]YPÝHÚ][š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ]Y]YJÝ]K˜Ý
+B‚_B‚\Ý]K˜YÙ[›Û\H\[™[]T™Y™\™[˜ÙPÛÛ^
+Ý]Kœ›Û\Ý]Kœ™Y™\™[˜Ù\ÊB‚\Ý]K™Y™™XÝ]™PYÙ[›Û\HË™Y™™XÝ]™T›Û\›Ü”Ù\ÜÚ[ÛŠÝ]KœÙ\ÜÚ[Û’QÝ]K˜YÙ[›Û\[“[ÙKÙ\ÜÚ[ÛŠB‚ZYˆÝš[™ÜË•š[TÜXÙJÝ]K™Y™™XÝ]™PYÙ[›Û\
+HOHˆˆ	‰ˆ[ŠÝ]K˜]XÚY[ÊHOH	‰‚‚B\Ý]Kœ]Y]YY[™Ù™ˆOHˆˆ	‰ˆÝ]KœÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]YÂ‚B\™]\›ˆÝ]K˜[ÙKš[‚_B‚‚Z[™Ù™•^HËœ™\ÛÛ™TÝ\[™Ù™•^
+Ý[™Ù™“Û˜ÙK\ÚÒQÝ\’QYJB‚ZYˆÝ]Kœ]Y]YY[™Ù™ˆOHˆˆÂ‚B\Ý]K˜YÙ[›Û\H\[™Ý\[™Ù™•Ô›Û\
+Ý]K˜YÙ[›Û\Ý]Kœ]Y]YY[™Ù™ŠB‚B\Ý]K™Y™™XÝ]™PYÙ[›Û\H\[™Ý\[™Ù™•Ô›Û\
+Ý]K™Y™™XÝ]™PYÙ[›Û\Ý]Kœ]Y]YY[™Ù™ŠB‚_B‚\Ý]K˜YÙ[›Û\H\[™Ý\[™Ù™•Ô›Û\
+Ý]K˜YÙ[›Û\[™Ù™•^
+B‚\Ý]K™Y™™XÝ]™PYÙ[›Û\H\[™Ý\[™Ù™•Ô›Û\
+Ý]K™Y™™XÝ]™PYÙ[›Û\[™Ù™•^
+B‚\Ý]Kš[™Ù™‘›Ü”]Y]YHH›Ú[”Ý\[™Ù™•^
+Ý]Kœ]Y]YY[™Ù™‹[™Ù™•^
+B‚‚]˜\ˆ\œˆ\œ›Ü‚‚\Ý]Kœ™XÛÜ™Y›Û\Ý]K™\Ü]Ú›Û\\œˆHË˜ÛÛ\ÜÙP]]ÔÝ\Ý\›Û\ÊÝ]JB‚ZYˆ\œˆOHš[Â‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆš[˜[ÙK\œ‚‚_B‚\Ý]K™\Ü]Ú[œ]™\Ù[HÝš[™ÜË•š[TÜXÙJÝ]Kœ™XÛÜ™Y›Û\
+HOHˆˆ‚B\Ýš[™ÜË•š[TÜXÙJÝ]K™\Ü]Ú›Û\
+HOHˆˆ[ŠÝ]K˜]XÚY[ÊHˆ‚\™]\›ˆÝ]KYKš[ŸB‚™[˜È
+È
+”Ù\šXÙJHÛÛ\ÜÙP]]ÔÝ\Ý\›Û\Ê‚\Ý]H
+˜]]ÔÝ\Ý\›Û\Ý]KŠH
+Ýš[™ËÝš[™Ë\œ›ÜŠHÂ‚\™XÛÜ™Y›Û\HÝ]K™Y™™XÝ]™PYÙ[›Û\‚Y\Ü]Ú›Û\HÝ]K˜YÙ[›Û\‚]]SÝÛ™\ˆH˜[ÙB‚Z\ÓÙ™šXÙU\ÚÈH˜[ÙB‚Z[˜ÛYPØ[˜\ÑÝZY[˜ÙHH˜[ÙB‚]˜\ˆ\ÚÑ›Ü”›Û\
+›[Ù[Ë•\ÚÂ‚[™YYÔ[[YPÛÛ^HÝ]KœÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]Y‚BJÝ]KœÝ\OHš[	‰ˆÝ]KœÝ\’\ÓÛ‘[\XÝ[ÛŠÙ›[Ù[Ë“Û‘[\”™\Ù]YÙ[ÛÛ^
+JB‚ZYˆ™YYÔ[[YPÛÛ^Â‚B]˜\ˆÛÛ^\œˆ\œ›Ü‚‚BZ\ÓÙ™šXÙU\ÚË\ÚÑ›Ü”›Û\]SÝÛ™\‹[˜ÛYPØ[˜\ÑÝZY[˜ÙKÛÛ^\œˆB‚BB\Ëœ™\ÛÛ™P]]ÔÝ\›Û\ÛÛ^
+Ý]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[ÛŠB‚BZYˆÛÛ^\œˆOHš[Â‚BB\™]\›ˆˆ‹ˆ‹ÛÛ^\œ‚‚B_B‚B\Ý]K˜ÝÛÛ^\œˆHËœ™\\™PZ[[”›Û\ÛÛ^
+Ý]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[ÛŠB‚BZYˆÛÛ^\œˆOHš[Â‚BB\™]\›ˆˆ‹ˆ‹ÛÛ^\œ‚‚B_B‚_B‚]˜\ˆ[™\]Y\Ý\™Ù]ÛÛ^Ýš[™Â‚ZYˆ™YYÔ[[YPÛÛ^Â‚B\™XÛÜ™Y›Û\[™\]Y\Ý\™Ù]ÛÛ^HË˜Y\ÚÔ[™\]Y\Ý\™Ù]ÛÛ^
+‚BB\Ý]K˜ÝÝ]K\ÚÒQ™XÛÜ™Y›Û\Ý]KœÙ\ÜÚ[Û‹’\Ô\ÜÝ›ÝYÚ‚BJB‚BY\Ü]Ú›Û\ÈHË˜Y\ÚÔ[™\]Y\Ý\™Ù]ÛÛ^
+‚BB\Ý]K˜ÝÝ]K\ÚÒQ\Ü]Ú›Û\Ý]KœÙ\ÜÚ[Û‹’\Ô\ÜÝ›ÝYÚ‚BJB‚_B‚\™XÛÜ™Y›Û\\Ü]Ú›Û\HËš[š™XÝ]]ÔÝ\[[YPÛÛ^
+‚B\Ý]K™XÛÜ™Y›Û\\Ü]Ú›Û\\ÓÙ™šXÙU\ÚË\ÚÑ›Ü”›Û\‚B]]SÝÛ™\‹[˜ÛYPØ[˜\ÑÝZY[˜ÙK[™\]Y\Ý\™Ù]ÛÛ^‚JB‚\™]\›ˆ™XÛÜ™Y›Û\\Ü]Ú›Û\š[ŸB‚™[˜È
+È
+”Ù\šXÙJH[š™XÝ]]ÔÝ\[[YPÛÛ^
+‚\Ý]H
+˜]]ÔÝ\Ý\›Û\Ý]K‚\™XÛÜ™Y›Û\\Ü]Ú›Û\Ýš[™Ë‚Z\ÓÙ™šXÙU\ÚÈ›ÛÛ‚]\ÚÑ›Ü”›Û\
+›[Ù[Ë•\ÚË‚]]SÝÛ™\‹[˜ÛYPØ[˜\ÑÝZY[˜ÙH›ÛÛ‚\[™\]Y\Ý\™Ù]ÛÛ^Ýš[™ËŠH
+Ýš[™ËÝš[™ÊHÂ‚ZYˆÝ]KœÝ\OHš[
+Ý]KœÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]Y	‰‚‚BH\Ý]KœÝ\’\ÓÛ‘[\XÝ[ÛŠÙ›[Ù[Ë“Û‘[\”™\Ù]YÙ[ÛÛ^
+JH‚B\Ý]KœÙ\ÜÚ[Û‹’\Ô\ÜÝ›ÝYÚ
+Ý]K˜YÙ[›Û\OHˆˆ	‰ˆ[ŠÝ]K˜]XÚY[ÊHOH
+HÂ‚B\™]\›ˆ™XÛÜ™Y›Û\\Ü]Ú›Û\‚_B‚XÛÛ™šYÓ[ÙKÈHÝ]KœÙ\ÜÚ[Û‹“Y]Y]VÈ˜ÛÛ™šY×Û[ÙH—KŠ›ÛÛ
+B‚\™\]Z\™\ÔÚYÛ˜[HÝ]KœÝ\OHš[	‰ˆÝ]KœÝ\]]ÐY˜[˜ÙT™\]Z\™\ÔÚYÛ˜[‚\™Y™\™[˜ÙPÛÛ^H[]T™Y™\™[˜ÙPÛÛ^
+Ý]Kœ™Y™\™[˜Ù\ÊB‚ZYˆ\ÓÙ™šXÙU\ÚÈÂ‚B[Ù™šXÙSÜ[ÛœÈHÞ\Ü›Û\“Ù™šXÙPÛÛ^Ü[ÛœÞÂ‚BBT™\]Z\™\ÐÛÛ\][Û”ÚYÛ˜[ˆ™\]Z\™\ÔÚYÛ˜[‚BBR[˜ÛYTÜÝY\ÜØYÙUÛÛˆËœÜÝY\ÜØYÙQÝZY[˜ÙJÝ]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q
+K‚BBPZ[[”XÚØYÙ\Îˆ™\\™YZ[[”XÚØYÙ\ÊÝ]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q
+K‚B_B‚B\™]\›ˆÞ\Ü›Û\’[š™XÝÙ™šXÙPÛÛ^Ú]XÚØYÙ\Ê‚BBB\Ý]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q™XÛÜ™Y›Û\Ù™šXÙSÜ[ÛœË‚BBB\™Y™\™[˜ÙPÛÛ^[™\]Y\Ý\™Ù]ÛÛ^Ý]Kœ›Û\™Y™\™[˜ÙPÛÛ^‚BBJK‚BB\Þ\Ü›Û\’[š™XÝÙ™šXÙPÛÛ^Ú]XÚØYÙ\Ê‚BBB\Ý]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q\Ü]Ú›Û\Ù™šXÙSÜ[ÛœË‚BBB\™Y™\™[˜ÙPÛÛ^[™\]Y\Ý\™Ù]ÛÛ^Ý]Kœ›Û\™Y™\™[˜ÙPÛÛ^‚BBJB‚_B‚[Ü[ÛœÈHÞ\Ü›Û\’Ø[™]ÛÛ^Ü[ÛœÞÂ‚BPZ[[”XÚØYÙ\Îˆ™\\™YZ[[”XÚØYÙ\ÊÝ]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q
+K‚BT™\]Z\™\ÐÛÛ\][Û”ÚYÛ˜[ˆ™\]Z\™\ÔÚYÛ˜[‚BR[˜ÛYPÛÛÜ™[˜]Ü•\ÚÐÛÛ›ÛÎˆXÛÛ™šYÓ[ÙK‚BR[˜ÛYU\ÚÕ]UÛÛˆXÛÛ™šYÓ[ÙH	‰ˆ]SÝÛ™\‹‚BR[˜ÛYPØ[˜\ÑÝZY[˜ÙNˆ[˜ÛYPØ[˜\ÑÝZY[˜ÙK‚BR[˜ÛYU\ÚÐÚ[™ÙT™\]Y\ÝÝZY[˜ÙNˆXÛÛ™šYÓ[ÙK‚BR[˜ÛYUÛÜšÝ™YPYÜ[ÛŽˆËÛÜšÝ™YPYÜ[Û‘ÝZY[˜ÙJÝ]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q
+K‚BP]]Ü[Ýˆ\ÚÑ›Ü”›Û\OHš[	‰ˆ\ÚÑ›Ü”›Û\]]Ü[Ý‚BR[˜ÛYU\Ù\”]Y\Ý[Û•ÛÛˆ\ÚÑ›Ü”›Û\OHš[]\ÚÑ›Ü”›Û\]]Ü[Ý‚BR[˜ÛYT\™[]Y\Ý[Û•ÛÛˆ\ÚÑ›Ü”›Û\OHš[	‰ˆ\ÚÑ›Ü”›Û\]]Ü[Ý	‰ˆ\ÚÑ›Ü”›Û\”\™[QOHˆ‹‚BR[˜ÛYTÜÝY\ÜØYÙUÛÛˆËœÜÝY\ÜØYÙQÝZY[˜ÙJÝ]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q
+K‚_B‚\™]\›ˆÞ\Ü›Û\’[š™XÝØ[™]ÛÛ^Ú]Ü[ÛœÊ‚BB\Ý]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q™XÛÜ™Y›Û\Ü[ÛœË‚BB\™Y™\™[˜ÙPÛÛ^[™\]Y\Ý\™Ù]ÛÛ^Ý]Kœ›Û\™Y™\™[˜ÙPÛÛ^‚BJK‚B\Þ\Ü›Û\’[š™XÝØ[™]ÛÛ^Ú]Ü[ÛœÊ‚BB\Ý]K\ÚÒQÝ]KœÙ\ÜÚ[Û’Q\Ü]Ú›Û\Ü[ÛœË‚BB\™Y™\™[˜ÙPÛÛ^[™\]Y\Ý\™Ù]ÛÛ^Ý]Kœ›Û\™Y™\™[˜ÙPÛÛ^‚BJBŸB‚™[˜È
+È
+”Ù\šXÙJH\Ü]Ú]]ÔÝ\Ý\›Û\
+Ý]H
+˜]]ÔÝ\Ý\›Û\Ý]JH\œ›ÜˆÂ‚ZYˆÝ]KœÚÝ[]Y]YRY\ÞHÂ‚B\]Y]YY\œˆHËœ]Y]YP]]ÔÝ\›Û\Y”[›š[™Ê‚BB\Ý]Kœ]Y]YPÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û‹Ý]Kœ›Û\Ý]Kœ[“[ÙK‚BB\Ý]K˜]XÚY[ËÝ]K›ÜšYÚ[‹˜[ÙKÝ]Kœ™Y™\™[˜Ù\ËÝ]Kš[™Ù™‘›Ü”]Y]YK‚BJB‚BZYˆ\œˆOHš[Â‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚BB\™]\›ˆ\œ‚‚B_B‚BZYˆ]Y]YYÂ‚BB\™]\›ˆš[‚B_B‚_B‚‚\Ý]K\Ù\“Y\ÜØYÙT™XÛÜ™YHËœ™XÛÜ™]]ÔÝ\Y\ÜØYÙJ‚B\Ý]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’QÝ]Kœ™XÛÜ™Y›Û\‚B\Ý]Kœ[“[ÙKÝ]K›ÜšYÚ[‹Ý]Kœ™Y™\™[˜Ù\ËÝ]K˜]XÚY[Ë‚JB‚ZYˆÝ]Kš[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ	‰ˆÝ]KœÙ\ÜÚ[Û‹’\Ô\ÜÝ›ÝYÚ	‰‚‚B\Ý]KœÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]YÂ‚B\Ë˜\›R[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ
+‚BB\Ý]K˜ÝÝ]KœÙ\ÜÚ[Û‹Ëš[š]X[Ü™X]T›Û\Ý\œ™[\›’Q
+Ý]K˜ÝÝ]KœÙ\ÜÚ[Û’Q
+K‚BJB‚_B‚ZYˆÝ]KœÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]YÂ‚B\™]\›ˆË›][˜ÚÜ™X]Y]]ÔÝ\Ý\›Û\
+Ý]JB‚_B‚\™]\›ˆËœ™]žP]]ÔÝ\Ý\›Û\
+Ý]JBŸB‚™[˜È
+È
+”Ù\šXÙJH][˜ÚÜ™X]Y]]ÔÝ\Ý\›Û\
+Ý]H
+˜]]ÔÝ\Ý\›Û\Ý]JH\œ›ÜˆÂ‚[ØÚË™[X\ÙHHË˜XÜ]Z\™PØ[˜Ù[[‘›YÚÝX\™
+Ý]KœÙ\ÜÚ[Û’Q
+B‚[ØÚË“ØÚÊ
+B‚Yœ™\Ú™[ØY\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝ]K˜ÝÝ]KœÙ\ÜÚ[Û’Q
+B‚ZYˆ™[ØY\œˆOHš[Â‚B[ØÚË•[›ØÚÊ
+B‚B\™[X\ÙJ
+B‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆ™[ØY\œ‚‚_B‚ZYˆœ™\ÚOHš[\Õ\›Z[˜[Ù\ÜÚ[Û”Ý]Jœ™\Ú”Ý]JHÂ‚B[ØÚË•[›ØÚÊ
+B‚B\™[X\ÙJ
+B‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆ™]ÕÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y\œ›ÜŠœ™\Ú
+B‚_B‚ZYˆœ™\Ú”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]YÂ‚B[ØÚË•[›ØÚÊ
+B‚B\™[X\ÙJ
+B‚B\™]\›ˆË˜ÛÛ[YP]]ÔÝ\Y\Ü™X]YÝ]SÜÝ
+Ý]Kœ™\Ú
+B‚_B‚]˜\ˆ™[X\ÙSÛ˜ÙHÞ[˜Ë“Û˜ÙB‚Z[™[X\ÙHH[˜Ê
+HÂ‚B\™[X\ÙSÛ˜ÙK‘Ê[˜Ê
+HÂ‚BB[ØÚË•[›ØÚÊ
+B‚BB\™[X\ÙJ
+B‚B_JB‚_B‚YY™\ˆ[™[X\ÙJ
+B‚‚\Ë›ÙÙÙ\‹’[™›Ê˜]]Ë\Ý\ˆÙ\ÜÚ[Ûˆ\ÈÔ‘PUQ][˜Ú[™ÈYÙ[šXHÝ\Ü™X]YÙ\ÜÚ[Ûˆ‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹Ý]K\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ý]KœÙ\ÜÚ[Û’Q
+K‚B^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý]KœÝ\˜[YJJB‚\]Y]YRY[]KÛÜšÙ›ÝÑ[žKÛÜšÙ›ÝÑ[žT™\]Z\™YØ\\™Q\œˆB‚B\Ë˜Ø\\™UÛÜšÙ›ÝÔÝ\›Û\YZ\ÜÚ[ÛŠÝ]K˜ÝÝ]K\ÚÒQœ™\Ú
+B‚ZYˆØ\\™Q\œˆOHš[Â‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆØ\\™Q\œ‚‚_B‚]ÛÜšÙ›ÝÐ][\H™]ÕÛÜšÙ›ÝÔÝ\›Û\][\Ú]YZ\ÜÚ[ÛŠ‚B\Ý]K\ÚÒQÝ]KœÙ\ÜÚ[Û’QÝ]K›ÜšYÚ[‹Ý]Kœ›Û\Ý]Kœ[“[ÙK‚B\Ý]K˜]XÚY[ËÝ]Kœ™Y™\™[˜Ù\ËÝ]Kš[™Ù™‘›Ü”]Y]YKÝ]K\Ù\“Y\ÜØYÙT™XÛÜ™Y‚B\Ý]K™\Ü]Ú[œ]™\Ù[]Y]YRY[]KÛÜšÙ›ÝÑ[žKÛÜšÙ›ÝÑ[žT™\]Z\™Y‚JB‚]ÛÜšÙ›ÝÐ][\ÛÜšÙ›ÝÑ[žT™\]Z\™YHÛÜšÙ›ÝÑ[žT™\]Z\™Y‚]ÛÜšÙ›ÝÐ][\˜Ø[˜Ù[][Û‘™[˜ÙHHÝ]K˜Ø[˜Ù[][Û‘™[˜ÙB‚\Ý]K˜Ü™X]YYZ\ÜÚ[ÛˆHÛÜšÙ›ÝÐ][\‚]ÛÜšÙ›ÝÐ][\˜ÛÛ™šYÓ[ÙKÈHœ™\Ú“Y]Y]VÈ˜ÛÛ™šY×Û[ÙH—KŠ›ÛÛ
+B‚[][˜ÚÝHÚ]ÛÜšÙ›ÝÔÝ\›Û\][\
+‚B]Ú]ÛÜšÙ›ÝÔ™\]Z\™YÙ\ÜÚ[Û”Ý]JÝ]K˜Ý[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]Y
+KÛÜšÙ›ÝÐ][\‚JB‚Y^XÝ][Û‹\œˆHËœÝ\Ü™X]YÙ\ÜÚ[Û•Ú]ÛÛ\ÜÙY›Û\
+‚B[][˜ÚÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’QÝ]KœÙ\ÜÚ[Û‹YÙ[›Ùš[RQ‚B\Ý]Kœ™XÛÜ™Y›Û\Ý]K˜YÙ[›Û\Ý]Kœ›Û\™Y™\™[˜ÙPÛÛ^‚B]YKÝ]Kœ[“[ÙKYKÝ]Kš[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚÝ]K˜]XÚY[ËÝ]Kœ™Y™\™[˜Ù\Ë˜[ÙK‚JB‚ZYˆ^XÝ][ÛˆOHš[Â‚B]ÛÜšÙ›ÝÐ][\œ™]\™J
+B‚_B‚ZYˆ\ÐÜ™X]YÝ]SÜÝ\œ›ÜŠ\œŠHÂ‚B]ÛÜšÙ›ÝÐ][\œ™]\™J
+B‚BZ[™[X\ÙJ
+B‚B[]\Ý™[ØY\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝ]K˜ÝÝ]KœÙ\ÜÚ[Û’Q
+B‚BZYˆ™[ØY\œˆOHš[Â‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚BB\™]\›ˆ™[ØY\œ‚‚B_B‚B\™]\›ˆË˜ÛÛ[YP]]ÔÝ\Y\Ü™X]YÝ]SÜÝ
+Ý]K]\Ý
+B‚_B‚ZYˆ\œˆOHš[Â‚B]ÛÜšÙ›ÝÐ][\œ™]\™J
+B‚BZYˆË˜]]ÔÝ\Ø[˜Ù[][Û‘™[˜ÙPÚ[™ÙY
+Ý]JHÂ‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚BB\™]\›ˆš[‚B_B‚B\Ëš[™PÜ™X]Y]]ÔÝ\][˜Ú˜Z[\™J‚BB\Ý]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’QÝ]KœÝ\˜[YKÝ]Kœ›Û\\œ‹‚BB\Ý]Kœ[“[ÙKÝ]KœÚÝ[]Y]YRY\ÞKÝ]K\Ù\“Y\ÜØYÙT™XÛÜ™Y‚BB\Ý]K˜]XÚY[ËÝ]K›ÜšYÚ[‹Ý]Kœ™Y™\™[˜Ù\ËÝ]KZÙ[“\ÙË‚BB\Ý]Kš[™Ù™‘›Ü”]Y]YKÝ]Kš[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ‚BJB‚_B‚\™]\›ˆ\œ‚ŸB‚™[˜È
+È
+”Ù\šXÙJH™]žP]]ÔÝ\Ý\›Û\
+Ý]H
+˜]]ÔÝ\Ý\›Û\Ý]JH\œ›ÜˆÂ‚XÛÛœÝX^™]žP][\ÈHB‚Y›Üˆ][\HNÈ][\HX^™]žP][\ÎÈ][\
+ÊÈÂ‚BWË\œˆHËœ›Û\\ÚÊ‚BB\Ý]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’QÝ]K™\Ü]Ú›Û\ˆ‹‚BB\Ý]Kœ[“[ÙKÝ]K˜]XÚY[Ë˜[ÙK][˜ÚÜšYÚ[]]ÛX]XË›Û\\ÚÓÜ[ÛœÞÂ‚BBB\™\]Z\™S›Û\›Z[˜[Ù\ÜÚ[ÛŽˆYK‚BBB\›Û\[™XYPÛÛ\ÜÙYˆYK‚BBBY˜[˜XÚÓ][˜Ú›Û\ˆÝ]Kœ™XÛÜ™Y›Û\‚BBBY˜[˜XÚÔ™]žT›Û\ˆÝ]K™\Ü]Ú›Û\‚BBB\›Û\™Y™\™[˜ÙPÛÛ^ˆÝ]Kœ›Û\™Y™\™[˜ÙPÛÛ^‚BBBX™Y›Ü™Q\Ü]Úˆ]]ÔÝ\Ý\›Û\YZ\ÜÚ[Û‘œ›ÛPÛÛ^
+Ý]K˜Ý
+K‚BBBX™Y›Ü™T›ÝšY\YZ\ÜÚ[ÛŽˆ]]ÔÝ\Ý\›Û\YZ\ÜÚ[Û‘œ›ÛPÛÛ^
+Ý]K˜Ý
+K‚BBBY^XÝYÙ\ÜÚ[Û’Y[]NˆÜ™X]Y]]ÔÝ\Ù\ÜÚ[Û’Y[]JÝ]JK‚BBBXØ[˜Ù[][Û‘™[˜ÙNˆÜ™X]Y]]ÔÝ\Ø[˜Ù[][Û‘™[˜ÙJÝ]JK‚BB_K‚BJB‚B\ÝÜ™\Ý[HËš[™P]]ÔÝ\›Û\][\\œ›ÜŠÝ]K\œŠB‚BZYˆÝÜÂ‚BB\™]\›ˆ™\Ý[‚B_B‚BZYˆ][\OHX^™]žP][\ÈÂ‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚BB\™]\›ˆ\œ‚‚B_B‚BY[^HH[YK‘\˜][ÛŠL
+ŠO
+][\LJJJH
+ˆ[YK“Z[\ÙXÛÛ™‚B\Ù[XÝÂ‚BXØ\ÙH\Ý]K˜Ý‘Û™J
+N‚‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚BB\™]\›ˆ›]‘\œ›Ü™Š˜]]Ë\Ý\ÛÛ^Ø[˜Ù[Yˆ	]È‹Ý]K˜Ý‘\œŠ
+JB‚BXØ\ÙH][YKY\Š[^JN‚‚B_B‚_B‚\™]\›ˆš[ŸB‚™[˜È
+È
+”Ù\šXÙJH[™P]]ÔÝ\›Û\][\\œ›ÜŠ‚\Ý]H
+˜]]ÔÝ\Ý\›Û\Ý]K‚Y\œˆ\œ›Ü‹ŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆ\œˆOHš[Â‚B\™]\›ˆYKš[‚_B‚ZYˆË˜]]ÔÝ\Ø[˜Ù[][Û‘™[˜ÙPÚ[™ÙY
+Ý]JHÂ‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆYKš[‚_B‚ZYˆ\ÐÜ™X]Y]]ÔÝ\ÛÛ[X][Û”Ý\\œÙYY
+Ý]K˜Ý\œŠHÂ‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆYKš[‚_B‚ZYˆ\œ›ÜœË’\Ê\œ‹\œ•ÛÜšÙ›ÝÐ]]ÔÝ\Ù\ÜÚ[Û•\›Z[˜[^™Y
+HÂ‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆYK\œ‚‚_B‚ZYˆ\Ñš^Y›Ùš[TÝ\Ü[™Y\œ›ÜŠ\œŠHÂ‚B\™]\›ˆYKËœ]Y]YSÜ”™\ÝÜ™P]]ÔÝ\›Û\
+Ý]JB‚_B‚ZYˆ™Y\Ø[ÚÈH\ÔÙX[LÔ™Y\Ø[
+\œŠNÈÚÈÂ‚BZYˆ\™Y\Ø[™Y™\œ™YÂ‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B_B‚B\™]\›ˆYK\œ‚‚_B‚ZYˆ\œ›ÜœË’\Ê\œ‹^XÝ]Ü‹‘\œ‘^XÝ][Û“›Ý›Ý[™
+HÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š˜]]Ë\Ý\ˆ›Û\\ÚÈ]Z\ÜÚ[™È^XÝ][ÛŽÈ˜[[™È˜XÚÈÈœ™\Ú][˜Ú‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹Ý]K\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ý]KœÙ\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý]KœÝ\˜[YJJB‚BY˜[˜XÚÑ\œˆHË™˜[˜XÚÑœ™\Ú][˜ÚÛ“Z\ÜÚ[™Ñ^XÝ][ÛŠ‚BB\Ý]K˜ÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’QÝ]Kœ™XÛÜ™Y›Û\YK‚BB\Ý]K™\Ü]Ú›Û\Ý]Kœ[“[ÙKÝ]Kœ›Û\™Y™\™[˜ÙPÛÛ^‚BB\Ý]Kš[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚÝ]KZÙ[“\ÙËÝ]K˜]XÚY[ËÝ]Kœ™Y™\™[˜Ù\Ë˜[ÙK‚BJB‚BZYˆË˜]]ÔÝ\Ø[˜Ù[][Û‘™[˜ÙPÚ[™ÙY
+Ý]JHÂ‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚BB\™]\›ˆYKš[‚B_B‚B\™]\›ˆYK˜[˜XÚÑ\œ‚‚_B‚ZYˆ\ÐYÙ[[™XYT[›š[™Ñ\œ›ÜŠ\œŠH	‰ˆÝ]KœÚÝ[]Y]YRY\ÞHÂ‚B\™]\›ˆYKËœ]Y]YSÜ”™\ÝÜ™P]]ÔÝ\›Û\
+Ý]JB‚_B‚ZYˆZ\ÔÙ\ÜÚ[Û\ÞQ\œ›ÜŠ\œŠH	‰ˆZ\Õ˜[œÚY[›Û\\œ›ÜŠ\œŠH	‰ˆZ\ÔÙ\ÜÚ[Û”™\Ù][”›ÙÜ™\ÜÑ\œ›ÜŠ\œŠHÂ‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆYK\œ‚‚_B‚ZYˆÝ]KœÚÝ[]Y]YRY\ÞHÂ‚B\™]\›ˆYKËœ]Y]YSÜ”™\ÝÜ™P]]ÔÝ\›Û\
+Ý]JB‚_B‚\™]\›ˆ˜[ÙK\œ‚ŸB‚™[˜È
+È
+”Ù\šXÙJH]Y]YSÜ”™\ÝÜ™P]]ÔÝ\›Û\
+Ý]H
+˜]]ÔÝ\Ý\›Û\Ý]JH\œ›ÜˆÂ‚ZYˆ]]ÔÝ\Ý\›Û\YZ\ÜÚ[Û‘œ›ÛPÛÛ^
+Ý]Kœ]Y]YPÝ
+HOHš[Â‚BY\œˆHËœ]Y]YPÜ™X]Y]]ÔÝ\ÛÛ[X][ÛŠÝ]JB‚BZYˆ\œˆOHš[Â‚BB\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚BBZYˆ\ÐÜ™X]Y]]ÔÝ\ÛÛ[X][Û”Ý\\œÙYY
+Ý]K˜Ý\œŠHÂ‚BBB\™]\›ˆš[‚BB_B‚B_B‚B\™]\›ˆ\œ‚‚_B‚ZYˆ\œˆHËœ]Y]YP]]ÔÝ\›Û\
+‚B\Ý]Kœ]Y]YPÝÝ]K\ÚÒQÝ]KœÙ\ÜÚ[Û’QÝ]Kœ›Û\Ý]Kœ[“[ÙK‚B\Ý]K˜]XÚY[ËÝ]K›ÜšYÚ[‹Ý]K\Ù\“Y\ÜØYÙT™XÛÜ™YÝ]Kœ™Y™\™[˜Ù\ËÝ]Kš[™Ù™‘›Ü”]Y]YK‚JNÈ\œˆOHš[Â‚B\Ëœ™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]JB‚B\™]\›ˆ\œ‚‚_B‚\™]\›ˆš[ŸB‚™[˜È
+È
+”Ù\šXÙJH™\]Y]YP]]ÔÝ\Ý\Y\ÜØYÙJÝ]H
+˜]]ÔÝ\Ý\›Û\Ý]JHÂ‚\™\]Y]YHH[˜Ê
+HÂ‚BZYˆÝ]KZÙ[“\ÙÈOHš[Â‚BB\Ëœ™\]Y]YSY\ÜØYÙJÝ]K˜ÝÝ]KZÙ[“\ÙËÝ]KZÙ[“\ÙË”]Y]YYžJB‚B_B‚_B‚ZYˆ]]ÔÝ\Ý\›Û\YZ\ÜÚ[Û‘œ›ÛPÛÛ^
+Ý]K˜Ý
+HOHš[Â‚B\Ý]K˜Ü™X]Y[™Ù™”™\]Y]YK‘Ê™\]Y]YJB‚B\™]\›‚‚_B‚\™\]Y]YJ
+BŸB‚‹ËÈ˜[˜XÚÑœ™\Ú][˜ÚÛ“Z\ÜÚ[™Ñ^XÝ][Ûˆ™XÛÝ™\œÈœ›ÛHH›Û\\ÚÈ]™]\›™Y‹ËÈ\œ‘^XÝ][Û“›Ý›Ý[™8 %HÙ\ÜÚ[Û‰ÜÈÝÜ™YYÙ[^XÝ][Û’QÚ[È][‚‹ËÈ^XÝ][ÛˆHY™XÞXÛHX[˜YÙ\ˆÙ\Û‰Ý]™KÛÈH™\Ý[YH]\ÈXY‚‹ËÈÛX\ˆHÝ[HQ›\Ý]HÈÔ‘PUQ[™™[][˜ÚÚ]›Û\‚‹ËÈ›Û\[™XYPÛÛ\ÜÙY›Ý]\ÈH™[][˜Ú›ÝYÚHÛÛ\ÜÙY\›Û\ÙX[B‹ËÈ
+Ý\Ü™X]YÙ\ÜÚ[Û•Ú]ÛÛ\ÜÙY›Û\Ú]™]žT›Û\\È]È˜]È\Ü]Ú‹ËÈ˜[YJH[œÝXYÙˆHX›XÈÝ\Ü™X]YÙ\ÜÚ[Û‹ÛÈHØ[\ˆ][™XYB‹ËÈÛÛ\ÜÙY›Û\]Ù[ˆ
+K™Ëˆ\[™[™ÈHÛZ[YYÝ\[™Ù™ŠH\È›Ý‹ËÈ™XÛÛ\ÜÙYœ›ÛHH\Ý[˜][ÛˆÝ\	ÜÈÝÛˆ[\]H8 %ÚXÚ\ØØ\™Â‹ËÈ]™\ž][™È]Ø\È\ÜÙYÚ[ˆ][\]HXÚÜÈÞÝ\Ú×Ü›Û\_KˆØ[\œÂ‹ËÈ]]™H›ÝÛÛ\ÜÙYH›Û\\ÜÈ›Û\[™XYPÛÛ\ÜÙYY˜[ÙH[™[‚‹ËÈ[\H™]žT›Û\ˆÛˆ\\ˆ˜Z[\™KH]Y]YYY\ÜØYÙH\È™\ÝÜ™YÛÈB‹ËÈX[X[™]žH™XÛÝ™\œÈ]‚™[˜È
+È
+”Ù\šXÙJH˜[˜XÚÑœ™\Ú][˜ÚÛ“Z\ÜÚ[™Ñ^XÝ][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’Q›Û\Ýš[™Ë‚\›Û\[™XYPÛÛ\ÜÙY›ÛÛ‚\™]žT›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚\›Û\™Y™\™[˜ÙPÛÛ^Ýš[™Ë‚Z[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ›ÛÛ‚]ZÙ[“\ÙÈ
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚\›Û\™Y™\™[˜Ù\Ô™\\™Y›ÛÛŠH\œ›ÜˆÂ‚\™]\›ˆË™˜[˜XÚÑœ™\Ú][˜ÚÛ“Z\ÜÚ[™Ñ^XÝ][Û•Ú]Y™XÞXÛSÝÛ™\œÚ\
+‚BXÝ\ÚÒQÙ\ÜÚ[Û’Q›Û\›Û\[™XYPÛÛ\ÜÙY™]žT›Û\[“[ÙK‚B\›Û\™Y™\™[˜ÙPÛÛ^[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚZÙ[“\ÙË]XÚY[Ë‚B\™Y™\™[˜Ù\Ë›Û\™Y™\™[˜Ù\Ô™\\™Y˜[ÙK‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH˜[˜XÚÑœ™\Ú][˜ÚÛ“Z\ÜÚ[™Ñ^XÝ][Û•Ú]Y™XÞXÛSÝÛ™\œÚ\
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’Q›Û\Ýš[™Ë‚\›Û\[™XYPÛÛ\ÜÙY›ÛÛ‚\™]žT›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚\›Û\™Y™\™[˜ÙPÛÛ^Ýš[™Ë‚Z[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ›ÛÛ‚]ZÙ[“\ÙÈ
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚\›Û\™Y™\™[˜Ù\Ô™\\™Y›ÛÛ‚[Y™XÞXÛSØÚÒ[›ÛÛŠH\œ›ÜˆÂ‚\™\]Y]YHH[˜Ê
+HÂ‚BZYˆ™\ÝÜ™P]]ÔÝ\Ý\›Û\[™Ù™ŠÝ
+HÂ‚BB\™]\›‚‚B_B‚BZYˆZÙ[“\ÙÈOHš[Â‚BB\Ëœ™\]Y]YSY\ÜØYÙJÝZÙ[“\ÙËZÙ[“\ÙË”]Y]YYžJB‚B_B‚_B‚‚Yœ™\Ú\œˆHËœ™\Ù]Ù\ÜÚ[Û‘›Ü‘œ™\Ú˜[˜XÚÕÚ]YZ\ÜÚ[ÛŠÝ\ÚÒQÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\™\]Y]YJ
+B‚B\™]\›ˆ\œ‚‚_B‚‚]˜\ˆ][˜Ú\œˆ\œ›Ü‚‚[][˜ÚÝHÚ]ÛÜšÙ›ÝÔ™\]Z\™YÙ\ÜÚ[Û”Ý]JÝ[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]Y
+B‚ZYˆ›Û\[™XYPÛÛ\ÜÙYÂ‚BWË][˜Ú\œˆHËœÝ\Ü™X]YÙ\ÜÚ[Û•Ú]ÛÛ\ÜÙY›Û\[™Y™XÞXÛSÝÛ™\œÚ\
+‚BB[][˜ÚÝ\ÚÒQÙ\ÜÚ[Û’Qœ™\ÚYÙ[›Ùš[RQ‚BB\›Û\™]žT›Û\›Û\™Y™\™[˜ÙPÛÛ^‚BB]YK[“[ÙKYK[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ]XÚY[Ë™Y™\™[˜Ù\Ë‚BB\›Û\™Y™\™[˜Ù\Ô™\\™YY™XÞXÛSØÚÒ[‚BJB‚_H[ÙHÂ‚BWË][˜Ú\œˆHËœÝ\Ü™X]YÙ\ÜÚ[Û•Ú]Y™XÞXÛSÝÛ™\œÚ\
+‚BB[][˜ÚÝ\ÚÒQÙ\ÜÚ[Û’Qœ™\ÚYÙ[›Ùš[RQ‚BB\›Û\YK[“[ÙKYK]XÚY[Ë™Y™\™[˜Ù\Ë›Û\™Y™\™[˜ÙPÛÛ^Y™XÞXÛSØÚÒ[‚BJB‚_B‚ZYˆ][˜Ú\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ˜]]Ë\Ý\˜[˜XÚÎˆœ™\Ú][˜Ú˜Z[Y‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ][˜Ú\œŠJB‚B\™\]Y]YJ
+B‚B\™]\›ˆ][˜Ú\œ‚‚_B‚\™]\›ˆš[ŸB‚™[˜È
+È
+”Ù\šXÙJHÝ\Ü™X]YÙ\ÜÚ[Û•Ú]Y™XÞXÛSÝÛ™\œÚ\
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QYÙ[›Ùš[RQ›Û\Ýš[™Ë‚\ÚÚ\Y\ÜØYÙT™XÛÜ™[“[ÙK]]ÔÝ\›ÛÛ‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚\›Û\™Y™\™[˜ÙPÛÛ^Ýš[™Ë‚[Y™XÞXÛSØÚÒ[›ÛÛŠH
+
+™^XÝ]Ü‹•\ÚÑ^XÝ][Û‹\œ›ÜŠHÂ‚\™]\›ˆËœÝ\Ü™X]YÙ\ÜÚ[ÛŠ‚BXÝ\ÚÒQÙ\ÜÚ[Û’QYÙ[›Ùš[RQ›Û\‚B\ÚÚ\Y\ÜØYÙT™XÛÜ™[“[ÙK]]ÔÝ\]XÚY[Ë™Y™\™[˜Ù\Ë›Û\™Y™\™[˜ÙPÛÛ^‚B\Ý\Ü™X]YÙ\ÜÚ[Û“Ü[ÛœÞÛY™XÞXÛSØÚÒ[ˆY™XÞXÛSØÚÒ[K‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH™\Ù]Ù\ÜÚ[Û‘›Ü‘œ™\Ú˜[˜XÚÊ‚XÝÛÛ^ÛÛ^‚\Ù\ÜÚ[Û’QÝš[™ËŠH
+
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹\œ›ÜŠHÂ‚\Ë\ÚÔ[[YTÝ]S]K“ØÚÊ
+B‚YY™\ˆË\ÚÔ[[YTÝ]S]K•[›ØÚÊ
+B‚‚Yœ™\Ú\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ˜]]Ë\Ý\˜[˜XÚÎˆ˜Z[YÈØYÙ\ÜÚ[Ûˆ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[\œ‚‚_B‚ZYˆœ™\ÚOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š˜]]Ë\Ý\˜[˜XÚÎˆÙ\ÜÚ[Ûˆ	\H\Èš[‹Ù\ÜÚ[Û’Q
+B‚_B‚ZYˆ\Õ\›Z[˜[Ù\ÜÚ[Û”Ý]Jœ™\Ú”Ý]JHÂ‚B\™]\›ˆš[	™^XÝ]Ü‹”Ù\ÜÚ[Û”Ý]TÝ\\œÙYY\œ›ÜžÂ‚BBTÙ\ÜÚ[Û’Qˆœ™\Ú’Q‚BBTÝ]Nˆœ™\Ú”Ý]K‚B_B‚_B‚‚\™\Ù]H
+™œ™\Ú‚\™\Ù]”Ý]HH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]Y‚\™\Ù]•\]Y]H[YK“›ÝÊ
+K•UÊ
+B‚ZYˆ\œˆHËœ\œÚ\Ý[\ÚÔÙ\ÜÚ[Û’YÝ\œ™[
+Ý	œ™\Ù]œ™\Ú”Ý]JNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ˜]]Ë\Ý\˜[˜XÚÎˆ˜Z[YÈ™\Ù]Ù\ÜÚ[Ûˆ›Üˆœ™\Ú][˜Ú‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆš[\œ‚‚_B‚‚KËÈ›ÜH^XÝ]Üœ×Ü[›š[™È›ÝÈÛ›HY\ˆHÝX\™YÝ]H™\Ù]Ú[œË‚‚KËÈH™^Ý\Ü™X]YÙ\ÜÚ[ÛˆZÙ\ÈH[][˜ÚYÙ[][™Ü™X]\ÈB‚KËÈœ™\Ú›ÝÈšXHY™XÞXÛKœ\œÚ\Ý^XÝ]Ü”[›š[™Ë‚‚ZYˆ[\œˆHËœ™\Ë‘[]Q^XÝ]Ü”[›š[™ÐžTÙ\ÜÚ[Û’Q
+ÝÙ\ÜÚ[Û’Q
+NÈ[\œˆOHš[	‰‚‚BHY\œ›ÜœË’\Ê[\œ‹[Ù[Ë‘\œ‘^XÝ]Ü”[›š[™Ó›Ý›Ý[™
+HÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š˜]]Ë\Ý\˜[˜XÚÎˆ˜Z[YÈÛX\ˆ^XÝ]Üœ×Ü[›š[™È›Üˆœ™\Ú][˜Ú‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ[\œŠJB‚_B‚\™]\›ˆ	œ™\Ù]š[ŸB‚‹ËÈZÙP[™Y\™ÙR[™Ù™“Y\ÜØYÙH˜Z[œÈ[ˆ]]Ë\[‹Y[˜X›Y[™[Ù™ˆY\ÜØYÙH›Ü‚‹ËÈHÙ\ÜÚ[Ûˆ
+Ù]žH[™S[Ý™U\ÚÈšXH[Ý™WÝ\Ú×ÚØ[™]ˆÜˆžB‹ËÈ˜Z[”]Y]YYY\ÜØYÙQ›Ü”›Û\X›TÙ\ÜÚ[ÛŠH[™Y\™Ù\È]ÈÛÛ[
+È]XÚY[Â‹ËÈ[ÈH]]Ë\Ý\›Û\ˆ]\ÙY]Y]Y\ÈÙY\H[™[Ù™ˆ\šÙYˆ™]\›œÂ‹ËÈHÜšYÚ[˜[]Y]YYY\ÜØYÙH
+ÛÈ\›Z[˜[˜Z[\™H]ÈØ[ˆ™K\]Y]YH]šXB‹ËÈ™\]Y]YSY\ÜØYÙJKY\™ÙY›Û\ÛÛ™\Y]XÚY[Ë[™ÝXÝ\˜[B‹ËÈ›Ü›X[^™Y™Y™\™[˜Ù\Ë‚™[˜È
+È
+”Ù\šXÙJHZÙP[™Y\™ÙR[™Ù™“Y\ÜØYÙJÝÛÛ^ÛÛ^Ù\ÜÚ[Û’Q˜\ÙT›Û\Ýš[™ÊH
+
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙKÝš[™Ë×]ŒK“Y\ÜØYÙP]XÚY[×]ŒK‘[]T™Y™\™[˜ÙKÝš[™ÊHÂ‚ZYˆË›Y\ÜØYÙT]Y]YHOHš[Â‚B\™]\›ˆš[˜\ÙT›Û\š[š[ˆ‚‚_B‚[\ÙËÚÈHË›Y\ÜØYÙT]Y]YK•ZÙT]Y]YYY]]Ô[ŠÝÙ\ÜÚ[Û’Q
+B‚\]Y]YY[™Ù™ˆHˆ‚‚ZYˆ\ÙÈOHš[Â‚B\]Y]YY[™Ù™ˆHÝ\[™Ù™‘œ›ÛT]Y]YYY]Y]J\ÙË“Y]Y]JB‚_B‚ZYˆ[ÚÈ\ÙÈOHš[Â‚B\™]\›ˆš[˜\ÙT›Û\š[š[ˆ‚‚_B‚ZYˆ\ÙËÛÛ[OHˆˆ	‰ˆ[Š\ÙË]XÚY[ÊHOH	‰ˆ]Y]YY[™Ù™ˆOHˆˆÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š™\ØØ\™[™È[\H[™[Ù™ˆ]Y]YH[žH‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™Êœ]Y]YWÚY‹\ÙË’Q
+JB‚B\™]\›ˆš[˜\ÙT›Û\š[š[ˆ‚‚_B‚\›Û\H˜\ÙT›Û\‚ZYˆ\ÙËÛÛ[OHˆˆÂ‚B\›Û\H˜\ÙT›Û\
+È——ˆˆ
+È\ÙËÛÛ[‚_B‚]˜\ˆ]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚ZYˆ[Š\ÙË]XÚY[ÊHˆÂ‚BX]XÚY[ÈHXZÙJ×]ŒK“Y\ÜØYÙP]XÚY[[Š\ÙË]XÚY[ÊJB‚BY›ÜˆËHH˜[™ÙH\ÙË]XÚY[ÈÂ‚BBX]XÚY[ÈH\[™
+]XÚY[ËŒK“Y\ÜØYÙP]XÚY[Â‚BBBU\NˆK•\K‚BBBPÛÛ[Y[QˆKÛÛ[Y[Q]XÚY[QˆK]XÚY[Q‚BBBQ]NˆK‘]K‚BBBSZ[YU\NˆK“Z[YU\K‚BBBS˜[YNˆK“˜[YK‚BBBTÚ^™Pž]\ÎˆK”Ú^™Pž]\Ë‚BBBQ[]™\žS[ÙNˆK‘[]™\žS[ÙK‚BB_JB‚B_B‚_B‚\ËœX›\Ú]Y]YTÝ]\Ñ]™[
+ÝÙ\ÜÚ[Û’Q
+B‚\™Y™\™[˜Ù\ÈH[]\™YœË“›Ü›X[^™T\œÚ\ÝY
+\ÙË“Y]Y]VÛY\ÜØYÙ\]Y]YK“Y]Y]Q[]T™Y™\™[˜Ù\×JB‚\™]\›ˆ\ÙË›Û\]XÚY[Ë™Y™\™[˜Ù\Ë]Y]YY[™Ù™‚ŸB‚‹ËÈ™XÛÜ™]]ÔÝ\Y\ÜØYÙHÜ™X]\ÈH\Ù\ˆY\ÜØYÙH›ÜˆHÛÜšÙ›ÝÈ]]Ë\Ý\›Û\‹ËÈÛÈ]\X\œÈ[ˆHÚ]\ÝÜžKˆH›Û\ÛÛ[[˜ÛY\ÈÞ\Ý[KZ[š™XÝY‹ËÈYÜÈÚXÚ\™HÝš\YÚ[ˆ\Ü^YYÈ\Ù\œÈšXHÐTJ
+K‚‹ËÈ™]\›œÈYHÚ[ˆHÚ]›ÝÈØ\ÈÝXØÙ\ÜÙ[H[œÙ\Y˜[ÙHÝ\Ú\ÙB‹ËÈ
+Y\ÜØYÙPÜ™X]Üˆš[›È›Û\Üˆ]XÚY[ÜˆˆÜš]H˜Z[\™JKˆØ[\œÂ‹ËÈ]]Y]YHH›Û\Y\ˆ\ÈØ[]\Ý\ÜÈH™]\›ˆ˜[YHÂ‹ËÈ]Y]YP]]ÔÝ\›Û\\È\Ù\“Y\ÜØYÙT™XÛÜ™YÛÈH˜Z[ˆÚYHÛ›HÚÚ\Â‹ËÈÜ™X]U\Ù\“Y\ÜØYÙHÚ[ˆHÜš]HXÝX[HÝXØÙYYY‚™[˜È
+È
+”Ù\šXÙJH™XÛÜ™]]ÔÝ\Y\ÜØYÙJ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’Q›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚[ÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‹‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[ŠH›ÛÛÂ‚ZYˆË›Y\ÜØYÙPÜ™X]ÜˆOHš[
+›Û\OHˆˆ	‰ˆ[Š]XÚY[ÊHOH
+HÂ‚B\™]\›ˆ˜[ÙB‚_B‚]\›’QHË™Ù]XÝ]™U\›’Q
+Ù\ÜÚ[Û’Q
+B‚ZYˆ\›’QOHˆˆÂ‚B\ËœÝ\\›‘›Ü”Ù\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚B]\›’QHË™Ù]XÝ]™U\›’Q
+Ù\ÜÚ[Û’Q
+B‚_B‚KËÈ]]×ÜÝ\YÜÈ\ÈÙYY›Û\\È]]ÛX][Û‹[ÜšYÚ[˜]YÛÈB‚KËÈÚ]XˆÛX[\š[\ˆ
+\Õ\Ù\]]Ü™YY\ÜØYÙJHÚÚ\È]8 %Ú]Ý]‚KËÈ\ÈYËHÛÜšÙ›ÝÈ]]Ë\Ý\š\™YÛˆH‹]Ø]Ú\ÚÈXZÙ\ÈB‚KËÈ\ÚÈÛÚÈ\Ù\‹X]]Ü™Y[™HÛX[\ÛÜ™\Ù\™\È]ÛˆY\™ÙK‚KËÈ™KXÜ™X][™ÈH^XÝ[]\HÛX[\ÜÛXÞHÛÜšÈš^\Ë‚‚KËÈÛÜšÙ›Ý×Ø]]×ÜÝ\\ÈHÜšYÚ[˜[YÈ\È[˜Ý[ÛˆÙ]È™\Ù\™Y‚KËÈ›Üˆ[žHÛÛœÝ[Y\ˆ™XY[™È]\™XÝK‚‚[Y]SX\HÛÜšÙ›ÝÓY\ÜØYÙSY]Y]J[“[ÙKÜšYÚ[‹™Y™\™[˜Ù\ÊB‚ZYˆ[Š]XÚY[ÊHˆÂ‚B[Y]SX\È˜]XÚY[È—HH]XÚY[Â‚_B‚ZYˆ\œˆHË›Y\ÜØYÙPÜ™X]Ü‹Ü™X]U\Ù\“Y\ÜØYÙJÝ\ÚÒQ›Û\Ù\ÜÚ[Û’Q\›’QY]SX\
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈÜ™X]H]]Ë\Ý\\Ù\ˆY\ÜØYÙH‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙB‚_B‚\™]\›ˆYBŸB‚‹ËÈ]Y]YP]]ÔÝ\›Û\Y”[›š[™È]Y]Y\ÈHÛÜšÙ›ÝÈ]]Ë\Ý\›Û\Û›B‹ËÈÚ[ˆHÙ\ÜÚ[Ûˆ\ÈÝ\œ™[H•S“’S‘ËÔÕT•S‘Ë™]\›š[™È]Y]YY]YHÛ‚‹ËÈÝXØÙ\ÜËˆØ[\œÈ]\Ý[œÝ\™HÙ\ÜÚ[Û‹”Ý]H\Èœ™\Ú8 %HÝ[H•S“’S‘È›YÂ‹ËÈ
+›È[‹Y›YÚ\›ŠHÛÝ[]Y]YHH›Û\]›Ý[™È˜Z[œËˆ›ØÙ\ÜÓÛ‘[\‚‹ËÈ[œÈ›\Ý[T[›š[™ÕÕØZ][™È™Y›Ü™H™XXÚ[™È\È]È\Q[™Ú[™U˜[œÚ][Û‚‹ËÈ›\ÈHØ[YHØ^H[›[™Kˆ™]ÈØ[Ú]\È]\ÝÈHØ[YK‚™[˜È
+È
+”Ù\šXÙJH]Y]YP]]ÔÝ\›Û\Y”[›š[™Ê‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚[ÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‹‚]\Ù\“Y\ÜØYÙT™XÛÜ™Y›ÛÛ‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚Z[™Ù™•^Ýš[™ËŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]T[›š[™È	‰ˆÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]TÝ\[™ÈÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚ZYˆ\œˆHËœ]Y]YP]]ÔÝ\›Û\
+Ý\ÚÒQÙ\ÜÚ[Û‹’Q›Û\[“[ÙK]XÚY[ËÜšYÚ[‹\Ù\“Y\ÜØYÙT™XÛÜ™Y™Y™\™[˜Ù\Ë[™Ù™•^
+NÈ\œˆOHš[Â‚B\™]\›ˆ˜[ÙK\œ‚‚_B‚\™]\›ˆYKš[ŸB‚™[˜ÈÔ]Y]YY]XÚY[Ê]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[
+H×[Y\ÜØYÙ\]Y]YK“Y\ÜØYÙP]XÚY[Â‚ZYˆ[Š]XÚY[ÊHOHÂ‚B\™]\›ˆš[‚_B‚\]Y]YYHXZÙJ×[Y\ÜØYÙ\]Y]YK“Y\ÜØYÙP]XÚY[[Š]XÚY[ÊJB‚Y›ÜˆË]XÚY[H˜[™ÙH]XÚY[ÈÂ‚B\]Y]YYH\[™
+]Y]YYY\ÜØYÙ\]Y]YK“Y\ÜØYÙP]XÚY[Â‚BBU\Nˆ]XÚY[•\K‚BBPÛÛ[Y[Qˆ]XÚY[ÛÛ[Y[Q]XÚY[Qˆ]XÚY[]XÚY[Q‚BBQ]Nˆ]XÚY[‘]K‚BBSZ[YU\Nˆ]XÚY[“Z[YU\K‚BBS˜[YNˆ]XÚY[“˜[YK‚BBTÚ^™Pž]\Îˆ]XÚY[”Ú^™Pž]\Ë‚BBQ[]™\žS[ÙNˆ]XÚY[‘[]™\žS[ÙK‚B_JB‚_B‚\™]\›ˆ]Y]YYŸB‚‹ËÈ]Y]YP]]ÔÝ\›Û\\œÚ\ÝÈHÛÜšÙ›ÝÈ]]Ë\Ý\›Û\›Üˆ]\ˆ˜Z[‹‚‹ËÈ\Ù\“Y\ÜØYÙT™XÛÜ™Y]\Ý™HH™]\›ˆ˜[YHÙˆ™XÛÜ™]]ÔÝ\Y\ÜØYÙNˆYB‹ËÈÛ›HÚ[ˆÜ™X]U\Ù\“Y\ÜØYÙHXÝX[HÝXØÙYYYˆH›YÈ\ÈÝ[\YÛÈB‹ËÈ]Y]YHY]Y]HÛÈ^XÝ]T]Y]YYY\ÜØYÙHÚÚ\È]ÈÝÛˆÜ™X]U\Ù\“Y\ÜØYÙH[™‹ËÈ]›ÚYÈH\XØ]K]\Ù\‹[Y\ÜØYÙHYÈØœÙ\™YÚ[ˆ›Û\\ÚÈ˜Z[Y‹ËÈ˜[œÚY[H[™H]Y]YH˜Z[™YÛˆ›ÛÝÜ™XYKˆ\ÜÚ[™È˜[ÙH
+˜Z[YÜš]B‹ËÈÜˆ™K\™XÛÜ™]Y]YH]
+H]ÈH˜Z[ˆÚYH™XÛÜ™HY\ÜØYÙH[œÝXY‚‹ËÈØ[\œÈ]]Y]YH‘Q“Ô‘H™XÛÜ™]]ÔÝ\Y\ÜØYÙH[œÈ
+K™Ë‚‹ËÈ]Y]YP]]ÔÝ\›Û\Y”[›š[™ÉÜÈX\›KX\ÞH]
+H]\Ý\ÜÈ˜[ÙKˆ›Û\‹ËÈÛÛ[Ý^\È˜]È\™NÈ™Y™\™[˜Ù\È™[XZ[ˆY]Y]H[[˜Z[‹][YHÛÛ^‹ËÈ\ÈZ[™]™[[™È\XØ]HÞ\Ý[H›ØÚÜÈXÜ›ÜÜÈ™]šY\Ëˆ[™Ù™•^Y‚‹ËÈ›Û‹Y[\K\ÈHÛÛ\][Ûˆ[™Ù™ˆ[™XYHÛZ[YY›Üˆ\ÈÝ\[žNÈ]‹ËÈšY\ÈHØ[YHØ^KÛÈH\Ü]ÚY™\œ™Y›ÝYÚ\È]Y]YHÝ[\[™Â‹ËÈ]\ÝY\ˆ[]K\™Y™\™[˜ÙH^[œÚ[Û‹]XÝX[\Ü]Ú[YK‚™[˜È
+È
+”Ù\šXÙJH]Y]YP]]ÔÝ\›Û\
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’Q›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚[ÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‹‚]\Ù\“Y\ÜØYÙT™XÛÜ™Y›ÛÛ‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚Z[™Ù™•^Ýš[™ËŠH\œ›ÜˆÂ‚\]Y]YY\œˆHËœ\œÚ\Ý]]ÔÝ\›Û\
+‚BXÝ\ÚÒQÙ\ÜÚ[Û’Q›Û\[“[ÙK]XÚY[ËÜšYÚ[‹‚B]\Ù\“Y\ÜØYÙT™XÛÜ™Y™Y™\™[˜Ù\Ë[™Ù™•^‚JB‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ\œ‚‚_B‚\ËœØÚY[P]]Ô™\Ý[YQ›Ü•ÛÜšÙ›ÝÔ]Y]YJÝÙ\ÜÚ[Û’Q]Y]YY’Q
+B‚\™]\›ˆš[ŸB‚‹ËÈ\œÚ\Ý]]ÔÝ\›Û\Üš]\ÈHÛÜšÙ›ÝÈ]]Ë\Ý\›Û\Ú]Ý]Ý\[™Â‹ËÈH™\Ý[YKˆ˜Z[\™HØ[˜XÚÜÈ\ÙH\È›Ý[™\žHÛÈHÜšYÚ[˜[][˜Ú\œ›Ü‚‹ËÈ™[XZ[œÈH™XÛÝ™\žHÚYÛ˜[[™ÛX[\Ø[ˆš[š\Ú™Y›Ü™H]Y]YH˜Z[š[™Ë‚™[˜È
+È
+”Ù\šXÙJH\œÚ\Ý]]ÔÝ\›Û\
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’Q›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚[ÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‹‚]\Ù\“Y\ÜØYÙT™XÛÜ™Y›ÛÛ‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚Z[™Ù™•^Ýš[™ËŠH
+
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK\œ›ÜŠHÂ‚\Û˜\ÚÝHËÛÜšÙ›ÝÔÝ\›Û\[œ]Û˜\ÚÝ
+‚BXÝÙ\ÜÚ[Û’Q›Û\[“[ÙK]XÚY[Ë™Y™\™[˜Ù\Ë[™Ù™•^‚JB‚]˜\ˆY[]H
+›Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]B‚ZYˆYZ\ÜÚ[ÛˆHÛÜšÙ›ÝÐ]]ÔÝ\YZ\ÜÚ[Û‘œ›ÛPÛÛ^
+Ý\ÚÒQÙ\ÜÚ[Û’Q
+NÈYZ\ÜÚ[ÛˆOHš[Â‚BZY[]HH	˜YZ\ÜÚ[Û‹šY[]B‚_B‚\™]\›ˆËœ\œÚ\Ý]]ÔÝ\›Û\Ú]YZ\ÜÚ[ÛŠ‚BXÝ\ÚÒQÙ\ÜÚ[Û’Q›Û\[“[ÙK]XÚY[ËÜšYÚ[‹‚B]\Ù\“Y\ÜØYÙT™XÛÜ™Y™Y™\™[˜Ù\Ë[™Ù™•^‚B\Û˜\ÚÝ™\Ü]Ú[œ]™\Ù[Š
+KÛ˜\ÚÝ˜ÛÛ™šYÓ[ÙTŠ
+KY[]Kš[‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH\œÚ\Ý]]ÔÝ\›Û\]ÛÜšÙ›ÝÑ[žJ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’Q›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚[ÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‹‚]\Ù\“Y\ÜØYÙT™XÛÜ™Y›ÛÛ‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚Z[™Ù™•^Ýš[™Ë‚Y\Ü]Ú[œ]™\Ù[›ÛÛ‚XÛÛ™šYÓ[ÙH›ÛÛ‚ZY[]HY\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚Y[žHY\ÜØYÙ\]Y]YK•ÛÜšÙ›ÝÑ[žRY[]KŠH
+
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK\œ›ÜŠHÂ‚Z[œ]™\Ù[H\Ü]Ú[œ]™\Ù[‚[][˜ÚÛÛ™šYÓ[ÙHHÛÛ™šYÓ[ÙB‚\™]\›ˆËœ\œÚ\Ý]]ÔÝ\›Û\Ú]YZ\ÜÚ[ÛŠ‚BXÝ\ÚÒQÙ\ÜÚ[Û’Q›Û\[“[ÙK]XÚY[ËÜšYÚ[‹‚B]\Ù\“Y\ÜØYÙT™XÛÜ™Y™Y™\™[˜Ù\Ë[™Ù™•^‚BIš[œ]™\Ù[	›][˜ÚÛÛ™šYÓ[ÙK	šY[]K	™[žK‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH\œÚ\Ý]]ÔÝ\›Û\Ú]YZ\ÜÚ[ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’Q›Û\Ýš[™Ë‚\[“[ÙH›ÛÛ‚X]XÚY[È×]ŒK“Y\ÜØYÙP]XÚY[‚[ÜšYÚ[ˆÛÜšÙ›ÝÓY\ÜØYÙSÜšYÚ[‹‚]\Ù\“Y\ÜØYÙT™XÛÜ™Y›ÛÛ‚\™Y™\™[˜Ù\È×]ŒK‘[]T™Y™\™[˜ÙK‚Z[™Ù™•^Ýš[™Ë‚Y\Ü]Ú[œ]™\Ù[
+˜›ÛÛ‚XÛÛ™šYÓ[ÙH
+˜›ÛÛ‚ZY[]H
+›Y\ÜØYÙ\]Y]YK”]Y]YTÙ\ÜÚ[Û’Y[]K‚Y[žH
+›Y\ÜØYÙ\]Y]YK•ÛÜšÙ›ÝÑ[žRY[]KŠH
+
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙK\œ›ÜŠHÂ‚ZYˆË›Y\ÜØYÙT]Y]YHOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š›Y\ÜØYÙH]Y]YH\È›ÝÛÛ™šYÝ\™YŠB‚_B‚[Y]HHÛÜšÙ›ÝÓY\ÜØYÙSY]Y]J[“[ÙKÜšYÚ[‹™Y™\™[˜Ù\ÊB‚ZYˆ\œˆH™]Z[Z[[’[[
+Ý\ÚÒQÙ\ÜÚ[Û’QY]JNÈ\œˆOHš[Â‚B\™]\›ˆš[\œ‚‚_B‚ZYˆ[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚ]Y]YQœ›ÛPÛÛ^
+Ý
+HÂ‚B[Y]VÛY]RÙ^R[š]X[Ü™X]T›Û\\ÜÝ›ÝYÚHHYB‚_B‚ZYˆ\Ù\“Y\ÜØYÙT™XÛÜ™YÂ‚B[Y]VÛY]RÙ^U\Ù\“Y\ÜØYÙT™XÛÜ™YHHYB‚_B‚ZYˆ[™Ù™•^OHˆˆÂ‚B[Y]VÛY\ÜØYÙ\]Y]YK“Y]Y]TÝ\[™Ù™—HH[™Ù™•^‚_B‚ZYˆ\Ü]Ú[œ]™\Ù[OHš[Â‚B[Y]VÛY]RÙ^UÛÜšÙ›ÝÑ\Ü]Ú[œ]™\Ù[HH
+™\Ü]Ú[œ]™\Ù[‚_B‚ZYˆÛÛ™šYÓ[ÙHOHš[Â‚B[Y]VÛY]RÙ^UÛÜšÙ›ÝÐÛÛ™šYÓ[ÙWHH
+˜ÛÛ™šYÓ[ÙB‚_B‚ZYˆ[žHOHš[Â‚B[Y]VÛY]RÙ^UÛÜšÙ›ÝÔÝ\›Û\[žWHHÛÜšÙ›ÝÔÝ\›Û\[žSY]Y]U˜[YJ
+™[žJB‚_B‚]˜\ˆ]Y]YY
+›Y\ÜØYÙ\]Y]YK”]Y]YYY\ÜØYÙB‚]˜\ˆ\œˆ\œ›Ü‚‚ZYˆY[]HOHš[	‰ˆ[žHOHš[Â‚B\]Y]YY\œˆHË›Y\ÜØYÙT]Y]YK”]Y]YSY\ÜØYÙUÚ]Y]Y]Q›Ü”Ù\ÜÚ[Û]ÛÜšÙ›ÝÑ[žJ‚BBXÝ
+šY[]K
+™[žK›Û\ˆ‹Y\ÜØYÙ\]Y]YK”]Y]YYžUÛÜšÙ›ÝË‚BB\[“[ÙKÔ]Y]YY]XÚY[Ê]XÚY[ÊKY]K‚BJB‚_H[ÙHYˆY[]HOHš[Â‚B\]Y]YY\œˆHË›Y\ÜØYÙT]Y]YK”]Y]YSY\ÜØYÙUÚ]Y]Y]Q›Ü”Ù\ÜÚ[ÛŠÝ
+šY[]K›Û\ˆ‹Y\ÜØYÙ\]Y]YK”]Y]YYžUÛÜšÙ›ÝË[“[ÙKÔ]Y]YY]XÚY[Ê]XÚY[ÊKY]JB‚_H[ÙHÂ‚B\]Y]YY\œˆHË›Y\ÜØYÙT]Y]YK”]Y]YSY\ÜØYÙUÚ]Y]Y]J‚BBXÝÙ\ÜÚ[Û’Q\ÚÒQ›Û\ˆ‹Y\ÜØYÙ\]Y]YK”]Y]YYžUÛÜšÙ›ÝË‚BB\[“[ÙKÔ]Y]YY]XÚY[Ê]XÚY[ÊKY]K‚BJB‚_B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆš[›]‘\œ›Ü™Š™˜Z[YÈ]Y]YHÛÜšÙ›ÝÈ]]Ë\Ý\›Û\ˆ	]È‹\œŠB‚_B‚\ËœX›\Ú]Y]YTÝ]\Ñ]™[
+ÝÙ\ÜÚ[Û’Q
+B‚\™]\›ˆ]Y]YYš[ŸB‚‹ËÈØÚY[P]]Ô™\Ý[YQ›Ü•ÛÜšÙ›ÝÔ]Y]YHÚXÚÜÈÙ™ˆH˜XÚÙÜ›Ý[™™\Ý[YHÚ[ˆB‹ËÈÛÜšÙ›ÝÈ]]Ë\Ý\›Û\Ø\È\Ý]Y]YY]›È]™HYÙ[›ØÙ\ÜÈ^\ÝÂ‹ËÈÈ˜Z[ˆ]ˆ›Ë[ÜÚ[ˆHYÙ[\È[™XYH[›š[™È8 %[™PYÙ[™XYB‹ËÈÚ[˜Z[ˆÛˆH™^\›ˆ[™ˆ\Ù\ÈHØ[YHžQ[œÝ\™Q^XÝ][Ûˆ]\Â‹ËÈ[œÝ\™TÙ\ÜÚ[Ûˆ
+Ù™šXÙH[™[ÊKÚXÚš]™\È™\Ý[YTÙ\ÜÚ[Ûˆ8¡¤ˆYÙ[˜›ÛÝÜ™XYB‹ËÈ8¡¤ˆ[™PYÙ[›ÛÝ™XYH8¡¤ˆ˜Z[”]Y]YYY\ÜØYÙPY\•˜[œÚ][Û‹‚‹ËÂ‹ËÈÛÝ™\œÈHØ\ÙHÚ\™HH^XÝ][Ûˆ\ÈXY]]Y]YH[YH
+K™ËˆYÙ[‹ËÈÜ˜\ÚY\Ý™Y›Ü™HHÛ—Ù[\ˆ˜[œÚ][ÛŠKˆYˆHYÙ[\È[]™HÚ[‚‹ËÈH]Y]YH\ÈÜš][ˆ]Y\È]\‹H]Y]YH\È˜Z[™YžHH™^‹ËÈ[™PYÙ[›ÛÝ™XYH
+X[X[Üˆ]]ÛX]XÈ™\Ý[YJK‚™[˜È
+È
+”Ù\šXÙJHØÚY[P]]Ô™\Ý[YQ›Ü•ÛÜšÙ›ÝÔ]Y]YJÝÛÛ^ÛÛ^Ù\ÜÚ[Û’Q]Y]YYY\ÜØYÙRQÝš[™ÊHÂ‚ZYˆË™^XÝ]ÜˆOHš[Â‚B\™]\›‚‚_B‚ZYˆ^XËÚÈHË™^XÝ]Ü‹‘Ù]^XÝ][ÛžTÙ\ÜÚ[ÛŠÙ\ÜÚ[Û’Q
+NÈÚÈ	‰ˆ^XÈOHš[Â‚B\™]\›‚‚_B‚YÛÈËžQ[œÝ\™Q^XÝ][ÛŠÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+KÙ\ÜÚ[Û’QÙX[LÐØ[Ú\T]Y]YQ˜Z[‹][˜ÚÜšYÚ[]]ÛX]XË]Y]YYY\ÜØYÙRQ
+BŸB‚‹ËÈ›\Ý[T[›š[™ÕÕØZ][™È›\ÈHÙ\ÜÚ[ÛˆÈÐRUS‘×Ñ“Ô—ÒS”UÚ[ˆ]Â‹ËÈÝ]HÛZ[\È•S“’S‘ËÔÕT•S‘È]HÜ˜Ú\Ý˜]Ü‰ÜÈ]]Üš]]]™B‹ËÈXÝ]™U\›œÈX\ÚÝÜÈ›È[‹Y›YÚ\›‹ˆ\ÈØ]Ú\ÈHX[X[[[Ý™H˜XÙB‹ËÈÚ\™H›ØÙ\ÜÓÛ‘[\ˆ[œÈœ›ÛHH\ÚË›[Ý™YÛÜ›Ý][™HÚ]HÙ\ÜÚ[Û‚‹ËÈÚ[\ˆØYY
+˜™Y›Ü™JˆH™]š[Ý\È\›‰ÜÈYÙ[œ™XYHš\™Y
+ÜˆY\ˆ]‹ËÈYÙ[œ™XYH[™XYHÛÛ\]Y]HˆY‰Ý›ÜYØ]YY]
+KˆÚ]Ý]‹ËÈ\È›\]Y]YP]]ÔÝ\›Û\Y”[›š[™ÈÛÝ[]Y]YHH]]Ë\Ý\›Û\‹ËÈYØZ[œÝHÙ\ÜÚ[Ûˆ›ÈÛ™Ù\ˆZY]\›‹[™›È]\™HYÙ[œ™XYHÛÝ[š\™B‹ËÈÈ˜Z[ˆ]‚‹ËÂ‹ËÈÚÚ\Ú[Ž‚‹ËÈHÙ\ÜÚ[Û‹”Ý]H\È›Ý•S“’S‘ËÔÕT•S‘È
+Ô‘PUQ›Ý]\È›ÝYÚ‹ËÈÝ\Ü™X]YÙ\ÜÚ[ÛŽÈ\›Z[˜[Ý]\È\™H[[]]X›JNÂ‹ËÈHHÙ\ÜÚ[Ûˆ\È\ÜÝ›ÝYÚ
+KYš]™[‹X[˜YÙ\È]ÈÝÛˆ•S“’S‘ËÚYB‹ËÈ˜[œÚ][ÛœÈšXHX\šÔ\ÜÝ›ÝYÚ[›š[™ÊNÂ‹ËÈHHÛÛ^™\Ù]\È[ˆ›ÙÜ™\ÜÈ
+™\Ù]YÙ[ÛÛ^ÝÛœÈHÝ]B‹ËÈXXÚ[™H[[]ÛÛ\]\È[™[œÈX\šÒYPY\”™\Ù]
+NÂ‹ËÈHXÝ]™U\›œÈ\È[ˆ[žH›ÜˆHÙ\ÜÚ[Ûˆ
+H\›ˆ\ÈÙ[Z[™[H[ˆ›YÚ‹ËÈ]Y]YZ[™È\ÈÛÜœ™XÝ[™YÙ[œ™XYHÚ[˜Z[ŠK‚‹ËÂ‹ËÈ\Q[™Ú[™U˜[œÚ][Ûˆ
+[™Ú[™KYš]™[ˆÛ—Ý\›—ØÛÛ\]H]
+H[™XYHÙ\Â‹ËÈ\È›\[›[™H]HØ[Ú]NÈ]]Ý^\È[ÝXÚY8 %HÚXÚÂ‹ËÈ\™H\ÈY[\Ý[ÛÈ]™[ˆYˆ›Ýš\™YHÙXÛÛ™\ÈH›Ë[Ü‚‹ËÂ‹ËÈ™]\›œÈYHÚ[ˆH›\\[™Y
+[ÜÝH\ÙY[›Üˆ\ÝÈ[™ÙÜÊK‚™[˜È
+È
+”Ù\šXÙJH›\Ý[T[›š[™ÕÕØZ][™ÊÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹\Ô\ÜÝ›ÝYÚ›ÛÛ
+H›ÛÛÂ‚ZYˆÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]T[›š[™È	‰‚‚B\Ù\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]TÝ\[™ÈÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ\Ô\ÜÝ›ÝYÚÂ‚B\™]\›ˆ˜[ÙB‚_B‚KËÈÝX\™ÈYØZ[œÝHÛÛ˜Ý\œ™[ÛÜ›Ý][™H[›š[™È™\Ù]YÙ[ÛÛ^›ÜˆB‚KËÈØ[YHÙ\ÜÚ[Ûˆ8 %›ÝHÙ\]Y[X[™\Ù]ØYÙ[ØÛÛ^Û‘[\ˆXÝ[Ûˆ]‚KËÈX^H[ˆ]\ˆ[ˆ›ØÙ\ÜÓÛ‘[\ˆY\ˆ\È[˜Ý[Ûˆ™]\›œËˆYˆ›Ý‚KËÈ™\Ù]ØYÙ[ØÛÛ^[™]]×ÜÝ\ØYÙ[\X\ˆ[ˆÛ‘[\‹H›\\™B‚KËÈ\ÈÝ[ÛÜœ™XÝˆ™\Ù]YÙ[ÛÛ^[œÈY\ˆ\È™]\›œË[‚‚KËÈX\šÒYPY\”™\Ù]ÙY\ÈÐRUS‘×Ñ“Ô—ÒS”U[™›Ë[ÜÈ
+Y[\Ý[
+K‚‚ZYˆËš\ÔÙ\ÜÚ[Û”™\Ù][”›ÙÜ™\ÜÊÙ\ÜÚ[Û‹’Q
+HÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆË\ÐXÝ]™U\›ˆHË˜XÝ]™U\›œË“ØY
+Ù\ÜÚ[Û‹’Q
+NÈ\ÐXÝ]™U\›ˆÂ‚B\™]\›ˆ˜[ÙB‚_B‚\š[Ü”Ý]HHÙ\ÜÚ[Û‹”Ý]B‚\Ë\]U\ÚÔÙ\ÜÚ[Û”Ý]JÝ\ÚÒQÙ\ÜÚ[Û‹’Q[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]UØZ][™Ñ›Ü’[œ]ˆ‹˜[ÙKÙ\ÜÚ[ÛŠB‚\Ù\ÜÚ[Û‹”Ý]HH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]UØZ][™Ñ›Ü’[œ]‚\Ë›ÙÙÙ\‹’[™›Ê™›\YÝ[H•S“’S‘ÈÙ\ÜÚ[ÛˆÈÐRUS‘×Ñ“Ô—ÒS”U
+›ÈXÝ]™H\›ˆ™YÚ\Ý\™Y
+H‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚B^˜\”Ýš[™Êœš[Ü—ÜÝ]H‹Ýš[™Êš[Ü”Ý]JJJB‚\™]\›ˆYBŸB‚‹ËÈX\šÒYPY\”™\Ù]›\ÈHœ™\ÚK\™\Ù]Ù\ÜÚ[ÛˆÈÐRUS‘×Ñ“Ô—ÒS”UÛÈB‹ËÈ›ÛÝÚ[™È]]×ÜÝ\ØYÙ[Ù[™ÈH›Û\\™XÝH[œÝXYÙˆ]Y]YZ[™Â‹ËÈYØZ[œÝHÝ[H•S“’S‘ÈÝ]Kˆ›ØÙ\ÜÓÛ‘[\ˆ[œÈœ›ÛH[™PYÙ[™XYK‹ËÈÚXÚØYÈHÙ\ÜÚ[Ûˆ™Y›Ü™HH\›ˆš[š\Ú\È8 %H[‹[Y[[ÜžHÚ[\‚‹ËÈÝ[™XYÈ•S“’S‘È]™[ˆÝYÚHYÙ[\È›ÝÈYKˆÚ]Ý]\È›\‹ËÈ]Y]YP]]ÔÝ\›Û\Y”[›š[™È]Y]Y\ÈHY\ÜØYÙH[™›Û\\ÚÈ]\‚‹ËÈ™Z™XÝÈH˜Z[™Y]Y]YYÙ[™™XØ]\ÙHHˆ›ÝÈ[ÛÈÝ[™XYÈ•S“’S‘Ë‚‹ËÂ‹ËÈÚÚ\H›\Ú[Ž‚‹ËÈHÝ]HØ\È›Ý•S“’S‘ËÔÕT•S‘È
+K™ËˆÔ‘PUQÚ\™H™\Ù]YÙ[ÛÛ^‹ËÈX\›K\™]\›œÈYHÚ]Ý]™\Ý\[™È[™]]ÔÝ\Ý\›Û\›Ý]\Â‹ËÈH›Û\›ÝYÚÝ\Ü™X]YÙ\ÜÚ[ÛŠNÂ‹ËÈHHÙ\ÜÚ[Ûˆ\È\ÜÝ›ÝYÚS‘]]×ÜÝ\ØYÙ[Ú[Üš]HÈHÝ[‚‹ËÈ™^
+HYÙ[\ÈXÝ]™[H›ØÙ\ÜÚ[™Ë›ÝYJK‚‹ËÂ‹ËÈ\Ù\È\]U\ÚÔÙ\ÜÚ[Û”Ý]H\™XÝH˜]\ˆ[ˆÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]‹ËÈ™XØ]\ÙHH[\ˆÛÝ[[ÛÈ›\H\ÚÈÈ\ÚÔÝ]T™]šY]ËÚXÚÛÝ[‹ËÈ™HÜ›Û™È\™H8 %]]×ÜÝ\ØYÙ[[œÈ™^[™ÚÝ[X]™HH\ÚÈ\Â‹ËÈS—Ô“ÑÔ‘TÔË‚™[˜È
+È
+”Ù\šXÙJHX\šÒYPY\”™\Ù]
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚Z\Ô\ÜÝ›ÝYÚ›ÛÛŠHÂ‚ZYˆÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]T[›š[™È	‰‚‚B\Ù\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]TÝ\[™ÈÂ‚B\™]\›‚‚_B‚ZYˆ\Ô\ÜÝ›ÝYÚ	‰ˆÝ\’\ÓÛ‘[\XÝ[ÛŠÙ›[Ù[Ë“Û‘[\]]ÔÝ\YÙ[
+HÂ‚B\™]\›‚‚_B‚\Ë\]U\ÚÔÙ\ÜÚ[Û”Ý]JÝ\ÚÒQÙ\ÜÚ[Û’Q[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]UØZ][™Ñ›Ü’[œ]ˆ‹˜[ÙKÙ\ÜÚ[ÛŠB‚\Ù\ÜÚ[Û‹”Ý]HH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]UØZ][™Ñ›Ü’[œ]ŸB‚‹ËÈ™\Ù]YÙ[ÛÛ^™\Ý\ÈHYÙ[ÝXœ›ØÙ\ÜÈÚ]Hœ™\ÚPÔÙ\ÜÚ[Û‹ÛX\š[™Â‹ËÈHYÙ[	ÜÈÛÛ™\œØ][ÛˆÛÛ^ˆHÛÜšÜÜXÙH[š\›Û›Y[\È™\Ù\™Y‚™[˜È
+È
+”Ù\šXÙJH™\Ù]YÙ[ÛÛ^
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹Ý\˜[YHÝš[™ÊH›ÛÛÂ‚WË\œˆHËœ™\Ù]YÙ[ÛÛ^Ú]\œ›ÜŠÝ\ÚÒQÙ\ÜÚ[Û‹Ý\˜[YJB‚\™]\›ˆ\œˆOHš[ŸB‚\HÛÜšÙ›ÝÔ™\Ù]˜Z[\™R[™\ˆ[˜Ê^XÝ][Û’QÝš[™Ë\œˆ\œ›ÜŠB‚‹ËÈ™\Ù]YÙ[ÛÛ^Ú]\œ›Üˆ\™›Ü›\ÈHÛÜšÙ›ÝÈÛÛ^™\Ù][™™]Z[œÈB‹ËÈ^XÝ][ÛˆY[]H›ÜˆØ[\œÈ]™YYÈ™\ÜH˜Z[Y™\Ù]ˆB‹ËÈ›ÛÛX[ˆÜ˜\\ˆX›Ý™HÙY\ÈX[X[[™Ø[˜XÚÈØ[\œÈ›ØÝ\ÙYÛˆB‹ËÈ^\Ý[™ÈÝXØÙ\ÜÈÛÛ˜XÝ‚‹ËÂ‹ËÛ›Û[™[›[ˆËÈ™\Ù]Ù][Y[]\ÝÙY\›ÝšY\‹\œÚ\Ý[˜ÙK[™ÝX\™ÝYÙ\ÈÙÙ]\‹‚™[˜È
+È
+”Ù\šXÙJH™\Ù]YÙ[ÛÛ^Ú]\œ›ÜŠ‚XÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹Ý\˜[YHÝš[™Ë‚Y˜Z[\™R[™\œÈ‹‹ÛÜšÙ›ÝÔ™\Ù]˜Z[\™R[™\‹ŠH
+Ýš[™Ë\œ›ÜŠHÂ‚\Ù\ÜÚ[Û’QHÙ\ÜÚ[Û‹’Q‚\Ù]Q˜Z[\™HH[˜Ê^XÝ][Û’QÝš[™Ë\œˆ\œ›ÜŠH
+Ýš[™Ë\œ›ÜŠHÂ‚BZYˆ[Š˜Z[\™R[™\œÊHˆ	‰ˆ˜Z[\™R[™\œÖÌHOHš[Â‚BBY˜Z[\™R[™\œÖÌJ^XÝ][Û’Q\œŠB‚B_B‚B\™]\›ˆ^XÝ][Û’Q\œ‚‚_B‚‚KËÈHÔ‘PUQÙ\ÜÚ[Ûˆ\È™]™\ˆ™Y[ˆ›Û\YÛÈ\™H\È›ÈYÙ[‚KËÈÛÛ™\œØ][ÛˆÈÛX\‹ˆ]È^XÝ][ÛˆX^HÝ[™HÛÜšÜÜXÙK[Û›B‚KËÈ
+™\\™Y™]™\ˆÝ\Y
+K[ˆÚXÚØ\ÙHHœ™\Ý\ˆ\™HÛÝ[
+œÝ\
+‚‚KËÈHÝXœ›ØÙ\ÜÈ8 %[™]]×ÜÝ\ØYÙ[ÚXÚ™XYÈÝ]OOPÔ‘PUQ\Â‚KËÈHYÙ[Ø\È™]™\ˆÝ\Y‹ÛÝ[[ˆÝ\]HÙXÛÛ™[YKˆB‚KËÈÙXÛÛ™Ý\\È™Z™XÝYžHYÙ[Ý	ÜÈ[›š[™Ë\›ØÙ\ÜÈÝX\™˜Z[[™Â‚KËÈH\ÚÈ[™›Ü[™ÈHÝ\›Û\ˆX]™HHÝ\Â‚KËÈ]]ÔÝ\Ý\›Û\ˆH›ØÙ\ÜÈ]][˜Ú\È™YÚ[œÈÛˆHœ™\ÚPÔ‚KËÈÙ\ÜÚ[Ûˆ™YØ\™\ÜËÛÈ›Ý[™È\ÈÜÝžHÚÚ\[™Ë‚‚ZYˆÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]YÂ‚B\Ë›ÙÙÙ\‹‘XYÊœÙ\ÜÚ[Ûˆ\È›ÈYÙ[ÛÛ^È™\Ù]ÚÚ\[™È‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJJB‚B\™]\›ˆˆ‹š[‚_B‚‚\™[X\ÙSY™XÞXÛSØÚÈHË˜XÜ]Z\™TÙ\ÜÚ[Û“Y™XÞXÛSØÚÊÙ\ÜÚ[Û’Q
+B‚YY™\ˆ™[X\ÙSY™XÞXÛSØÚÊ
+B‚\™\Ù]ÝX\™HË›ØÚÐØ[˜Ù[[‘›YÚÝX\™
+Ù\ÜÚ[Û’Q
+B‚ZÙY\™\Ù]›ØÚÙYHËš\ÔÙ\ÜÚ[Û”™\Ù][”›ÙÜ™\ÜÊÙ\ÜÚ[Û’Q
+B‚\ËœÙ]Ù\ÜÚ[Û”™\Ù][”›ÙÜ™\ÜÊÙ\ÜÚ[Û’QYJB‚YY™\ˆ[˜Ê
+HÂ‚BKËÈX›\ÚH[™Ùˆ™\Ù]Ú[HHØ[YHÝX\™\ÈÝ[[ˆH›Û\‚BKËÈ]XÜ]Z\™\ÈHÝX\™Y\ˆ\ÈÚ[ØœÙ\™\ÈHÙ]YX\šÙ\‹ˆB‚BKËÈ™Y\ÙYY[]HÛÛ[Z]ÙY\ÈHX\šÙ\ˆÙ][[H]\ˆ™\Ù]™\Z\œÈ]‚‚BZYˆZÙY\™\Ù]›ØÚÙYÂ‚BB\ËœÙ]Ù\ÜÚ[Û”™\Ù][”›ÙÜ™\ÜÊÙ\ÜÚ[Û’Q˜[ÙJB‚B_B‚B\™\Ù]ÝX\™œ™[X\ÙJ
+B‚_J
+B‚‚ZYˆ\œˆHËœ]ZY\ØÙPXÝ]™T™\Ù]\›ŠÝ\ÚÒQÙ\ÜÚ[Û’QÝ\˜[YK™\Ù]ÝX\™
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈ]ZY\ØÙHXÝ]™H\›ˆ™Y›Ü™HÛÛ^™\Ù]‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆÙ]Q˜Z[\™JÙ\ÜÚ[Û‹YÙ[^XÝ][Û’Q›]‘\œ›Ü™Šœ]ZY\ØÙHXÝ]™H\›Žˆ	]È‹\œŠJB‚_B‚‚Y^XÝ][Û’Q\œˆHË˜YÙ[X[˜YÙ\‹‘Ù]^XÝ][Û’Q›Ü”Ù\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[^XÝ][Û’QOHˆˆÂ‚BKËÈ›È[‹[Y[[ÜžH^XÝ][Ûˆ^\ÝÈY]8 %[ÜÝÛÛ[[Û›HH^š[K\™\Ý[YY‚BKËÈÙ\ÜÚ[ÛˆÚÜÙH›ØÙ\ÜÈ\È›Ý™Y[ˆ™[][˜ÚYÚ[˜ÙHH\Ý[‹‚‚BKËÈH™\Ý[YH]
+\T[›š[™Ô™XÛÜ™Ô™\Ý[YT™\]Y\Ý
+H™XYÈHPÔ‚BKËÈ™\Ý[YHÚÙ[ˆÝ˜ZYÚœ›ÛHH^XÝ]Üœ×Ü[›š[™È›ÝËž\\ÜÚ[™È[žB‚BKËÈ[‹[Y[[ÜžH^XÝ][ÛˆÛÚÝ\[\™[KÛÈX]š[™È]ÚÙ[ˆ[ˆXÙB‚BKËÈ\™HÛÝ[]H™^^žH][˜Ú™XÛÛ›™XÝÈH™K\™\Ù]‚BKËÈÛÛ™\œØ][Ûˆ[™Ú[[HÚÚ\H™\Ù]ˆÛX\ˆHØ[YH\œÚ\ÝY‚BKËÈÝ]HH]™KY^XÝ][Ûˆ]ÛX\œÈ™[ÝÈÛÈH™\Ù]Ý\š]™\Â‚BKËÈ[[HYÙ[	ÜÈš\œÝ\›ˆ™YØ\™\ÜÈÙˆÚ[ˆH›ØÙ\ÜÈÝ\Ë‚‚B\Ë›ÙÙÙ\‹‘XYÊ››È]™HYÙ[^XÝ][Ûˆ›ÜˆÛÛ^™\Ù]ÛX\š[™È\œÚ\ÝY™\Ý[YHÝ]H‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJJB‚BZYˆ\œˆHË˜ÛX\”™\Ý[YUÚÙ[ŠÝÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈÛX\ˆ^žH™\Ý[YHÚÙ[ˆ™Y›Ü™HÛÛ^™\Ù]‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BBB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BBB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚BBB^˜\‘\œ›ÜŠ\œŠJB‚BB\™]\›ˆÙ]Q˜Z[\™Jˆ‹›]‘\œ›Ü™Š˜ÛX\ˆ^žH™\Ý[YHÚÙ[Žˆ	]È‹\œŠJB‚B_B‚B\Ë˜ÛX\”\œÚ\ÝY™\Ù]Ý]JÝÙ\ÜÚ[Û’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆˆ‹š[‚_B‚‚ZYˆ™XÛÛ˜Ú[Y[™[™Ñ\œˆHËœ™XÛÛ˜Ú[T[™[™Ô™\Ù]™XÛÛ˜Ú[X][ÛŠ‚BXÝ\ÚÒQÙ\ÜÚ[Û‹^XÝ][Û’Q‚JNÈ[™[™Ñ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈ™XÛÛ˜Ú[H[™[™ÈÛÛ^™\Ù]‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚BB^˜\‘\œ›ÜŠ[™[™Ñ\œŠJB‚B\™]\›ˆÙ]Q˜Z[\™J^XÝ][Û’Q[™[™Ñ\œŠB‚_H[ÙHYˆ™XÛÛ˜Ú[YÂ‚BZÙY\™\Ù]›ØÚÙYH˜[ÙB‚B\Ë˜ÛX\”\œÚ\ÝY™\Ù]Ý]JÝÙ\ÜÚ[Û’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ^XÝ][Û’Qš[‚_B‚‚\Ë›ÙÙÙ\‹’[™›Êœ™\Ù][™ÈYÙ[ÛÛ^›ÜˆÛÜšÙ›ÝÈÝ\‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚B^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚B^˜\”Ýš[™Ê˜YÙ[Ù^XÝ][Û—ÚY‹^XÝ][Û’Q
+JB‚‚\™]š[Ý\ÐPÔÙ\ÜÚ[Û’QHË˜Ý\œ™[PÔÙ\ÜÚ[Û’Q
+Ù\ÜÚ[Û’Q
+B‚KËÈ[ˆ›Ý\˜X›HY[]Y\ÈÚ[HH™\Ù]ÝX\™Ý[™[˜Ù\È]™[‚KËÈÜš]\ËˆH™\Ý[YYÙ\ÜÚ[ÛˆØ[ˆ]™HH]™H[™ÝÜ™YÚÙ[ˆ]Y™™\œÂ‚KËÈœ›ÛHHÛÛ[Z]YÙ[™\˜][ÛŽÈH›ÝšY\ˆØ[]\Ý›Ý\˜\ÙHZ]\‹‚‚\™\Ù]Y[]KY[]Q\œˆHË˜Ø\\™T™\Ù]˜]]™RY[]J‚BXÝ\ÚÒQÙ\ÜÚ[Û‹^XÝ][Û’Q™]š[Ý\ÐPÔÙ\ÜÚ[Û’Q‚JB‚ZYˆY[]Q\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠœ™Y\Ú[™ÈÛÛ^™\Ù]Ú][™\šYšYY˜]]™HY[]H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚BB^˜\‘\œ›ÜŠY[]Q\œŠJB‚B\™]\›ˆÙ]Q˜Z[\™J^XÝ][Û’Q›]‘\œ›Ü™Š™\šYžH˜]]™HY[]H™Y›Ü™HÛÛ^™\Ù]ˆ	]È‹Y[]Q\œŠJB‚_B‚KËÈHY™XÞXÛHX[˜YÙ\ˆÞ[˜Ú›Û›Ý\ÛH™\X›\Ú\ÈÙ]\]™[È]\œš]™Y‚KËÈ\š[™ÈÙ\ÜÚ[Ûˆ™\XÙ[Y[ˆÜÙHX›XØ][ÛœÈ[\ˆHÜ˜Ú\Ý˜]Ü‰ÜÂ‚KËÈÝ™X[H[™\‹ÚXÚXÜ]Z\™\È\ÈØ[YHÝX\™ˆÙY\™\Ù]YZ\ÜÚ[Ûˆ™[˜ÙY‚KËÈžHH™\Ù]X\šÙ\ˆ[™Y™XÞXÛHØÚË]ZY[HÝ™X[HÝX\™Ú[HB‚KËÈ›ÝšY\ˆÜ\˜][Ûˆ[™]È]™[™\^H[ŽÈ™XXÜ]Z\™H]™Y›Ü™H[žH™\Ý[‚KËÈ™XÛÛ˜Ú[X][ÛˆÜˆ˜Z[\™HÙ][Y[‚‚\™\Ù]ÝX\™[›ØÚÊ
+B‚\™\Ù]\œˆHË˜YÙ[X[˜YÙ\‹”™\Ù]YÙ[ÛÛ^
+Ý^XÝ][Û’Q
+B‚\™\Ù]ÝX\™œ™[ØÚÊ
+B‚ZYˆ™\Ù]\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈ™\Ù]YÙ[ÛÛ^‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚BB^˜\‘\œ›ÜŠ™\Ù]\œŠJB‚B\™XÛÛ˜Ú[Y™XÛÛ˜Ú[Q\œˆHËœ™XÛÛ˜Ú[Q˜Z[YÛÛ^™\Ù]
+‚BBXÝ\ÚÒQÙ\ÜÚ[Û‹^XÝ][Û’Q™]š[Ý\ÐPÔÙ\ÜÚ[Û’Q™\Ù]Y[]K‚BJB‚BZYˆ™XÛÛ˜Ú[Q\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈ™XÛÛ˜Ú[H\X[ÛÛ^™\Ù]‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BBB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BBB^˜\”Ýš[™Ê˜YÙ[Ù^XÝ][Û—ÚY‹^XÝ][Û’Q
+K‚BBB^˜\‘\œ›ÜŠ™XÛÛ˜Ú[Q\œŠJB‚BBZYˆ]™PPÔÙ\ÜÚ[Û’QHË˜Ý\œ™[PÔÙ\ÜÚ[Û’Q
+Ù\ÜÚ[Û’Q
+NÈ]™PPÔÙ\ÜÚ[Û’QOHˆˆ	‰ˆ]™PPÔÙ\ÜÚ[Û’QOH™]š[Ý\ÐPÔÙ\ÜÚ[Û’QÂ‚BBBZÙY\™\Ù]›ØÚÙYHYB‚BB_B‚BB\™\Ù]\œˆH\œ›ÜœË’›Ú[Š™\Ù]\œ‹›]‘\œ›Ü™Šœ™XÛÛ˜Ú[H\X[ÛÛ^™\Ù]ˆ	]È‹™XÛÛ˜Ú[Q\œŠJB‚B_H[ÙHYˆ™XÛÛ˜Ú[YÂ‚BBZÙY\™\Ù]›ØÚÙYH˜[ÙB‚B_B‚B\™]\›ˆÙ]Q˜Z[\™J^XÝ][Û’Q›]‘\œ›Ü™Šœ›ÝšY\ˆÛÛ^™\Ù]ˆ	]È‹™\Ù]\œŠJB‚_B‚‚ZYˆ\œˆHËœ™\XÙT™\Ù]™\Ý[YUÚÙ[ŠÝ\ÚÒQÙ\ÜÚ[Û‹^XÝ][Û’Q™\Ù]Y[]JNÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈ™\XÙH™\Ý[YHÚÙ[ˆY\ˆÛÛ^™\Ù]‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚BB^˜\‘\œ›ÜŠ\œŠJB‚BZYˆ]™PPÔÙ\ÜÚ[Û’QHË˜Ý\œ™[PÔÙ\ÜÚ[Û’Q
+Ù\ÜÚ[Û’Q
+NÈ]™PPÔÙ\ÜÚ[Û’QOHˆˆ	‰ˆ]™PPÔÙ\ÜÚ[Û’QOH™]š[Ý\ÐPÔÙ\ÜÚ[Û’QÂ‚BBZÙY\™\Ù]›ØÚÙYHYB‚B_B‚B\™]\›ˆÙ]Q˜Z[\™J^XÝ][Û’Q\œŠB‚_B‚ZÙY\™\Ù]›ØÚÙYH˜[ÙB‚‚KËÈÛX\ˆH™[XZ[š[™È\œÚ\ÝYÝ]H
+PÔÙ\ÜÚ[ÛˆY]Y]KÛÛ^Ú[™ÝÊB‚KËÈY\ˆH›ÝšY\ˆ™\Ù]ÝXØÙYYËˆHÚÙ[ˆ\È[™Y^XÚ]HX›Ý™K‚‚\Ë˜ÛX\”\œÚ\ÝY™\Ù]Ý]JÝÙ\ÜÚ[Û’QÙ\ÜÚ[ÛŠB‚\™]\›ˆ^XÝ][Û’Qš[ŸB‚‹ËÈ\œÚ\ÝÛÜšÙ›ÝÔ™\Ù]˜Z[\™HÙ]\ÈHš\ÚX›H˜Z[\™HÚ[HHØ[\‰ÜÂ‹ËÈÙ\ÜÚ[ÛˆY™XÞXÛHØÚÈ[™Ø[˜Ù[ÝX\™Ý[ÝÛˆ™\Ù]YZ\ÜÚ[Û‹ˆH]Y]YY‹ËÈÝXØÙ\ÜÛÜˆÜˆ[][Ûˆ\™Y›Ü™HØ[››ÝØœÙ\™HH™\Ù]\œ›ÜˆZYØ^B‹ËÈ›ÝYÚ]ÈY]Y]KÜÝ]HX›XØ][Ûˆ[™Ý™\Üš]HHÝXØÙ\ÜÛÜˆ\›‹‚™[˜È
+È
+”Ù\šXÙJH\œÚ\ÝÛÜšÙ›ÝÔ™\Ù]˜Z[\™J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝ\QÝ\˜[YK^XÝ][Û’QÝš[™Ë‚\™\Ù]\œˆ\œ›Ü‹ŠHÂ‚Y˜Z[\™PÝØ[˜Ù[˜Z[\™HHÛÛ^•Ú][Y[Ý]
+‚BXÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+KÛÜšÙ›ÝÔ™\Ù]˜Z[\™PÛX[\[Y[Ý]‚JB‚YY™\ˆØ[˜Ù[˜Z[\™J
+B‚ZYˆ^XÝ][Û’QOHˆˆÂ‚BZYˆÙ\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠ˜Z[\™PÝÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[	‰ˆÙ\ÜÚ[ÛˆOHš[Â‚BBY^XÝ][Û’QHÙ\ÜÚ[Û‹YÙ[^XÝ][Û’Q‚B_B‚_B‚Y˜Z[\™Q]HHØ]Ú\‹YÙ[]™[]^Â‚BU\ÚÒQˆ\ÚÒQ‚BTÙ\ÜÚ[Û’QˆÙ\ÜÚ[Û’Q‚BPYÙ[^XÝ][Û’Qˆ^XÝ][Û’Q‚BQ\œ›Ü“Y\ÜØYÙNˆÛÜšÙ›ÝÔ™\Ù]˜Z[\™SY\ÜØYÙK‚BQ˜Z[\™PÛÙNˆÛÜšÙ›ÝÔ™\Ù]˜Z[\™PÛÙK‚BQ˜Z[\™Q]Z[Îˆ›]”Üš[ŠÛÜšÙ›ÝÈÝ\	\Nˆ	\È‹Ý\˜[YK™\Ù]\œŠK‚_B‚ZYˆ\œÚ\Ý\œˆHËœ\œÚ\Ý\ÝYÙ[\œ›ÜŠ˜Z[\™PÝ˜Z[\™Q]JNÈ\œÚ\Ý\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈ\œÚ\ÝÛÜšÙ›ÝÈÛÛ^™\Ù]˜Z[\™H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\˜[YJK‚BB^˜\‘\œ›ÜŠ\œÚ\Ý\œŠJB‚_B‚XØ[˜Ù[˜Z[\™J
+B‚\Ù][Y[ÝØ[˜Ù[Ù][Y[HÛÛ^•Ú][Y[Ý]
+‚BXÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+KÛÜšÙ›ÝÔ™\Ù]˜Z[\™PÛX[\[Y[Ý]‚JB‚YY™\ˆØ[˜Ù[Ù][Y[
+
+B‚KËÈÈ›Ý\ÜÈH™K\™\Ù]Ù\ÜÚ[ÛˆÛ˜\ÚÝÈZ]\ˆÜ\˜][Û‹ˆB‚KËÈY]Y]HÜš]HX›Ý™H]\Ý™Hš\ÚX›H[ˆHØZ][™Ë\Ý]H›Ú™XÝ[Û‹‚‚\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ù][Y[Ý\ÚÒQÙ\ÜÚ[Û’Q
+B‚\ËœX›\ÚÙ\ÜÚ[Û•ØZ][™Ñ]™[
+Ù][Y[Ý\ÚÒQÙ\ÜÚ[Û’QÝ\Q
+BŸB‚‹ËÈ]ZY\ØÙPXÝ]™T™\Ù]\›ˆÝÜÈ[ˆ[‹Y›YÚ\›ˆ›ÝYÚH[\›˜[Ú[[‹ËÈØ[˜Ù[][ÛˆÛÛÜ™[˜]Üˆ™Y›Ü™HH›ÝšY\ˆÛÛ™\œØ][Ûˆ\È™\XÙYˆ]‹ËÈ[X™\˜][HÙ\È›ÝØ[Ù\šXÙKØ[˜Ù[YÙ[ˆ]]]˜[X]\ÈB‹ËÈ\Ù\‰ÜÈÛÛ™šYÝ\™YØ[˜Ù[][ÛˆÛÛ\][Ûˆ[™Ü™X]\ÈHš\ÚX›HY\ÜØYÙK‚™[˜È
+È
+”Ù\šXÙJH]ZY\ØÙPXÝ]™T™\Ù]\›Š‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝ\˜[YHÝš[™Ë‚\™\Ù]ÝX\™
+›ØÚÙYØ[˜Ù[[‘›YÚÝX\™ŠH\œ›ÜˆÂ‚]\›’Q\œˆHË˜XÝ]™T™\Ù]\›’Q
+ÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ›]‘\œ›Ü™Šš[œÜXÝXÝ]™H\›ˆ›ÜˆÛÛ^™\Ù]ˆ	]È‹\œŠB‚_B‚ZYˆ\›’QOHˆˆÂ‚BZYˆË˜Ý\œ™[Ø[˜Ù[][ÛŠÙ\ÜÚ[Û’Q
+HOHš[Â‚BB\™]\›ˆ\œÛÛ^™\Ù]Ø[˜Ù[][ÛÛÛ™›XÝ‚B_B‚B\™]\›ˆš[‚_B‚ZYˆË\›”Ù\šXÙHOHš[Â‚BKËÈH[‹[Y[[ÜžHØXÚH\ÈHÛ›H]˜Z[X›HY[]HÚ[ˆ›È\˜X›B‚BKËÈ\›ˆÙ\šXÙH\ÈÚ\™YˆHY™XÞXÛHØ\\™H[ˆ\Y\È]ÈÝÛ‚‚BKËÈ™\ÝYY™›ÜØ[˜Ù[][Ûˆ™Z]š[ÜˆÚ]Ý][ˆ^XÝY\˜X›HQ‚‚B]\›’QHˆ‚‚_B‚[Ü\˜][Û‹Ë\œˆHË˜Ø[˜Ù[YÙ[Ú[[Ú]ÝX\™XÝ[Û’Ú[™^Û\Ú]™PÛÛ™›XÝ
+‚BXÝ\ÚÒQÙ\ÜÚ[Û’Q™\Ù]ÝX\™[›ØÚË™\Ù]ÝX\™œ™[ØÚÕÚ]ÛÛ^‚B[š[Ø[˜Ù[][Û’Ú[™[\›˜[\›’Q\œÛÛ^™\Ù]Ø[˜Ù[][ÛÛÛ™›XÝ‚JB‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ›]‘\œ›Ü™Š˜Ø[˜Ù[XÝ]™H\›ˆ›ÜˆÛÛ^™\Ù]]	\Îˆ	]È‹Ý\˜[YK\œŠB‚_B‚\›ÝšY\‘\œ‹Ý]ÛÛYT™XYHHË˜Ø[˜Ù[][Û”›ÝšY\“Ý]ÛÛYTÛ˜\ÚÝ
+Ü\˜][ÛŠB‚ZYˆ[Ý]ÛÛYT™XYHÂ‚B\™]\›ˆ›]‘\œ›Ü™Š˜Ø[˜Ù[XÝ]™H\›ˆ›ÜˆÛÛ^™\Ù]]	\Îˆ›ÝšY\ˆÝ]ÛÛYH[˜]˜Z[X›H‹Ý\˜[YJB‚_B‚ZYˆ\œ›ÜœË’\Ê›ÝšY\‘\œ‹YÙ[[[YK‘\œØ[˜Ù[\ØØ[]Y
+HÂ‚B\™]\›ˆ›]‘\œ›Ü™Š˜Ø[˜Ù[XÝ]™H\›ˆ›ÜˆÛÛ^™\Ù]]	\Îˆ›ÝšY\ˆØ[˜Ù[][Ûˆ\ØØ[]Yˆ	]È‹Ý\˜[YK›ÝšY\‘\œŠB‚_B‚\™]\›ˆš[ŸB‚‹ËÈ\ÐXÝ]™T™\Ù]\›ˆÛÛXš[™\ÈH[‹[Y[[ÜžHYZ\ÜÚ[Ûˆ™XÛÜ™ÈÚ]B‹ËÈ\˜X›H\›ˆÙ\šXÙKˆZ]\ˆ™XÛÜ™\È[›ÝYÚÈ˜Z[ÛÜÙY™Y›Ü™HB‹ËÈ›ÝšY\ˆÛÛ^™\XÙ[Y[ÈZ\ÜÚ[™È[ˆXÝ]™H\›ˆÛÝ[]HÛ‹ËÈ›ÝšY\ˆÝ™X[H˜XÙHH™]ÈÛÛ™\œØ][Û‹‚™[˜È
+È
+”Ù\šXÙJH\ÐXÝ]™T™\Ù]\›ŠÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ÊH
+›ÛÛ\œ›ÜŠHÂ‚]\›’Q\œˆHË˜XÝ]™T™\Ù]\›’Q
+ÝÙ\ÜÚ[Û’Q
+B‚\™]\›ˆ\›’QOHˆ‹\œ‚ŸB‚™[˜È
+È
+”Ù\šXÙJHXÝ]™T™\Ù]\›’Q
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ÊH
+Ýš[™Ë\œ›ÜŠHÂ‚ZYˆË\›”Ù\šXÙHOHš[Â‚B]\›’Q\œˆHËœYZÐXÝ]™U\›’Q
+ÝÙ\ÜÚ[Û’Q
+B‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆˆ‹\œ‚‚B_B‚BZYˆ\›’QOHˆˆÂ‚BB\™]\›ˆ\›’Qš[‚B_B‚_B‚ZYˆ˜[YKÚÈHË˜XÝ]™U\›œË“ØY
+Ù\ÜÚ[Û’Q
+NÈÚÈÂ‚B]\›’QÈH˜[YKŠÝš[™ÊB‚B\™]\›ˆ\›’Qš[‚_B‚\™]\›ˆËœ™\Ù\™Y›Û\\›’Q
+Ù\ÜÚ[Û’Q
+Kš[ŸB‚‹ËÈ™XÛÛ˜Ú[Q˜Z[YÛÛ^™\Ù][™\ÈH™\Ù]][Ý™YH]™HPÔÙ\ÜÚ[Û‚‹ËÈ™Y›Ü™HH]\ˆ™\Ù]Ý\˜Z[YˆHÛÝ\œÛÜˆ[™ÛÛ^Y]Y]H™[Û™Â‹ËÈÈH™]š[Ý\ÈPÔÙ\ÜÚ[Ûˆ[™]\Ý›ÝÝ\š]™H]\X[˜[œÚ][Û‹‚™[˜È
+È
+”Ù\šXÙJH™XÛÛ˜Ú[Q˜Z[YÛÛ^™\Ù]
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚Y^XÝ][Û’QÝš[™Ë‚\™]š[Ý\ÐPÔÙ\ÜÚ[Û’QÝš[™Ë‚ZY[]H
+œ™\Ù]˜]]™RY[]KŠH
+›ÛÛ\œ›ÜŠHÂ‚[]™PPÔÙ\ÜÚ[Û’QHË˜Ý\œ™[PÔÙ\ÜÚ[Û’Q
+Ù\ÜÚ[Û‹’Q
+B‚ZYˆ]™PPÔÙ\ÜÚ[Û’QOHˆˆ]™PPÔÙ\ÜÚ[Û’QOH™]š[Ý\ÐPÔÙ\ÜÚ[Û’QÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚‚\[›š[™Ë\œˆHËœ™\Ë‘Ù]^XÝ]Ü”[›š[™ÐžTÙ\ÜÚ[Û’Q
+ÝÙ\ÜÚ[Û‹’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™Šš[œÜXÝ^XÝ][ÛˆY\ˆ\X[ÛÛ^™\Ù]ˆ	]È‹\œŠB‚_B‚ZYˆ[›š[™ÈOHš[[›š[™ËYÙ[^XÝ][Û’QOH^XÝ][Û’QÂ‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™Š™^XÝ][ÛˆÚ[™ÙY\š[™È\X[ÛÛ^™\Ù]ŠB‚_B‚‚ZYˆ\œˆHË˜ÛÛ[Z]™\Ù]˜]]™RY[]J‚BXÝ\ÚÒQÙ\ÜÚ[Û‹^XÝ][Û’Q]™PPÔÙ\ÜÚ[Û’QY[]K‚JNÈ\œˆOHš[Â‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™Šœ™Xš[™™\Ý[YHY[]HY\ˆ\X[ÛÛ^™\Ù]ˆ	]È‹\œŠB‚_B‚\Ë˜ÛX\”\œÚ\ÝY™\Ù]Ý]JÝÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚\™]\›ˆYKš[ŸB‚‹ËÈÛX\”\œÚ\ÝY™\Ù]Ý]HÛX\œÈH\˜X›K‹X˜XÚÙYÙ\ÜÚ[ÛˆÝ]H]B‹ËÈ]\ˆ^žH™\Ý[YHÛÝ[Ý\Ú\ÙHXÚÈ˜XÚÈ\ˆHÝÜ™YPÔÙ\ÜÚ[ÛˆQ‹ËÈ[ˆÙ\ÜÚ[ÛˆY]Y]H[™H\œÚ\ÝYÛÛ^Ú[™ÝËˆH™\Ý[YHÚÙ[ˆ\Â‹ËÈÛX\™Y^XÚ]HžH™\Ù]YÙ[ÛÛ^ÛÈH™\Ù]˜Z[\™HØ[ˆ™]Z[ˆ]‚™[˜È
+È
+”Ù\šXÙJHÛX\”\œÚ\ÝY™\Ù]Ý]JÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠHÂ‚KËÈÛX\ˆHÝÜ™YPÔÙ\ÜÚ[ÛˆQ\Ú[™ÈœÛÛ—ÜÙ]È]›ÚYÛØ˜™\š[™ÈÝ\ˆÙ^\Ë‚‚ZYˆ\]Q\œˆHËœ™\Ë”Ù]Ù\ÜÚ[Û“Y]Y]RÙ^JÝÙ\ÜÚ[Û’Q˜XÜÜÙ\ÜÚ[Û—ÚY‹ˆŠNÈ\]Q\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆPÔÙ\ÜÚ[ÛˆQœ›ÛHÙ\ÜÚ[ÛˆY]Y]H‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\‘\œ›ÜŠ\]Q\œŠJB‚_B‚ZYˆ\]Q\œˆHË˜ÛX\ÛÛ^Ú[™ÝÑ›Ü”™\Ù]
+ÝÙ\ÜÚ[Û’Q
+NÈ\]Q\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÛX\ˆÛÛ^Ú[™ÝÈœ›ÛHÙ\ÜÚ[ÛˆY]Y]H‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\‘\œ›ÜŠ\]Q\œŠJB‚_B‚KËÈÙY\H[‹[Y[[ÜžH]™[Û˜\ÚÝ[YÛ™YÚ]H™]È›ÝšY\‚‚KËÈÛÛ™\œØ][Ûˆ]™[ˆÚ[ˆ\œÚ\Ý[˜ÙH˜Z[ÎÈH[š]X][™ÈÛY[ÛX\œÂ‚KËÈ]ÈØXÚHY\ˆH›ÝšY\ˆ™\Ù]ÝXØÙYYÈ[™]\Ý›Ý™XÙZ]™HÝ[H]B‚KËÈ˜XÚÈ›ÝYÚHš[˜[›ØÙ\ÜÓÛ‘[\ˆÝ]H]™[‚‚XÛX\’[“Y[[ÜžPÛÛ^Ú[™ÝÊÙ\ÜÚ[ÛŠBŸB‚‹ËÈ™\ÛÛ™TÙ\ÜÚ[Û“PÔÝ\ÜÚXÚÜÈYˆHYÙ[›ÜˆHÙ\ÜÚ[ÛˆÝ\ÜÈPÔ‚‹ËÈ™]\›œÈYHžHY˜][Ú[ˆH›Ùš[HØ[››Ý™H™\ÛÛ™Y
+K™Ëˆ›È›Ùš[HQÙ]
+B‹ËÈÛÈ][ˆ[ÙH\È›Ý›ØÚÙY[›™XÙ\ÜØ\š[K‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™TÙ\ÜÚ[Û“PÔÝ\Ü
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠH›ÛÛÂ‚ZYˆÙ\ÜÚ[Û‹YÙ[›Ùš[RQOHˆˆÂ‚B\™]\›ˆYB‚_B‚\›Ùš[R[™›Ë\œˆHË˜YÙ[X[˜YÙ\‹”™\ÛÛ™PYÙ[›Ùš[JÝÙ\ÜÚ[Û‹YÙ[›Ùš[RQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™\ÛÛ™HYÙ[›Ùš[H›ÜˆPÔÚXÚÈ‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\”Ýš[™Êœ›Ùš[WÚY‹Ù\ÜÚ[Û‹YÙ[›Ùš[RQ
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆYB‚_B‚\™]\›ˆ›Ùš[R[™›Ë”Ý\ÜÓPÔŸB‚‹ËÈ›ØÙ\ÜÓÛ‘^]›ØÙ\ÜÙ\ÈHÛ—Ù^]]™[È›ÜˆHÝ\Ú[ˆX]š[™È]‚‹ËÈ\È\ÈØ[Y™Y›Ü™H˜[œÚ][Ûš[™ÈÈH™^Ý\ˆÛ›HÚYKYY™™XÝXÝ[ÛœÂ‹ËÈ\™HÝ\ÜY
+›È˜[œÚ][ÛœÈ8 %ÜÙH\™HXÚYYžHÛ—Ý\›—ØÛÛ\]JK‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ‘^]
+ÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+HÂ‚ZYˆ[ŠÝ\‘]™[Ë“Û‘^]
+HOHÂ‚B\™]\›‚‚_B‚‚KËÈÚÚ\[ˆ[ÙHX[˜YÙ[Y[›Üˆ\ÜÝ›ÝYÚÙ\ÜÚ[ÛœÈ8 %HÓHX[˜YÙ\È]ÈÝÛˆÝ]K‚‚Z\Ô\ÜÝ›ÝYÚHË˜YÙ[X[˜YÙ\‹’\Ô\ÜÝ›ÝYÚÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û‹’Q
+B‚‚Y›ÜˆËXÝ[ÛˆH˜[™ÙHÝ\‘]™[Ë“Û‘^]Â‚BZYˆXÝ[Û‹•\HOHÙ›[Ù[Ë“Û‘^]\ØX›T[“[ÙH	‰ˆZ\Ô\ÜÝ›ÝYÚÂ‚BB\Ë˜ÛX\”Ù\ÜÚ[Û”[“[ÙJÝÙ\ÜÚ[ÛŠB‚BB\Ë›ÙÙÙ\‹‘XYÊ›Û—Ù^]ˆ\ØX›Y[ˆ[ÙH‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BBB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BBB^˜\”Ýš[™ÊœÝ\Û˜[YH‹Ý\“˜[YJJB‚B_B‚_BŸB‚‹ËÈÛX\”Ù\ÜÚ[Û”[“[ÙHÛX\œÈ[ˆ[ÙHœ›ÛHÙ\ÜÚ[ÛˆY]Y]K‚™[˜È
+È
+”Ù\šXÙJHÛX\”Ù\ÜÚ[Û”[“[ÙJÝÛÛ^ÛÛ^Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠHÂ‚\ËœÙ]Ù\ÜÚ[Û”[“[ÙJÝÙ\ÜÚ[Û‹˜[ÙJBŸB‚‹ËÈÙ]Ù\ÜÚ[Û”[“[ÙPžRQÛÚÜÈ\HÙ\ÜÚ[Ûˆ[™Üš]\È[—Û[ÙH[ˆ]ÈY]Y]K‚‹ËÈÚÚ\È\ÜÝ›ÝYÚÙ\ÜÚ[ÛœËÚXÚX[˜YÙH[ˆ[ÙH[ˆH[™\›Z[™ÈÓK‚‹ËÈX›XÈ[žHÚ[›ÜˆÛY[Yš]™[ˆ[‹[[ÙHÙÙÛ\È
+K™ËˆH’[\[Y[[ˆ‚‹ËÈY™›Ü™[˜ÙJHÛÈHÚ[™ÙH\ÈÙ\™\‹X]]Üš]]]™H[™Ý\š]™\ÈYÙH™Yœ™\Ú‚™[˜È
+È
+”Ù\šXÙJHÙ]Ù\ÜÚ[Û”[“[ÙPžRQ
+ÝÛÛ^ÛÛ^Ù\ÜÚ[Û’QÝš[™Ë[˜X›Y›ÛÛ
+H\œ›ÜˆÂ‚ZYˆ\œˆHË˜]]Üš^™TÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[Â‚B\™]\›ˆ\œ‚‚_B‚‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ\œ‚‚_B‚ZYˆË˜YÙ[X[˜YÙ\‹’\Ô\ÜÝ›ÝYÚÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û‹’Q
+HÂ‚B\™]\›ˆš[‚_B‚\ËœÙ]Ù\ÜÚ[Û”[“[ÙJÝÙ\ÜÚ[Û‹[˜X›Y
+B‚\™]\›ˆš[ŸB‚‹ËÈÙ]Ù\ÜÚ[Û”[“[ÙHÙ]ÈÜˆÛX\œÈ[ˆ[ÙH[ˆÙ\ÜÚ[ÛˆY]Y]K‚‹ËÈ\Ù\È\™Ù]YY]Y]H\]HÈ]›ÚYÝ™\Üš][™ÈÝ\ˆÙ\ÜÚ[ÛˆšY[Ë‚™[˜È
+È
+”Ù\šXÙJHÙ]Ù\ÜÚ[Û”[“[ÙJÝÛÛ^ÛÛ^Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹[˜X›Y›ÛÛ
+HÂ‚KËÈ\]H[‹[Y[[ÜžHÝXÝ›ÜˆØ[\œÈ]™XYÙ\ÜÚ[Û‹“Y]Y]K‚‚ZYˆÙ\ÜÚ[Û‹“Y]Y]HOHš[Â‚B\Ù\ÜÚ[Û‹“Y]Y]HHXZÙJX\ÜÝš[™×Z[\™˜XÙ^ßJB‚_B‚ZYˆ[˜X›YÂ‚B\Ù\ÜÚ[Û‹“Y]Y]VÈœ[—Û[ÙH—HHYB‚_H[ÙHÂ‚BY[]JÙ\ÜÚ[Û‹“Y]Y]Kœ[—Û[ÙHŠB‚_B‚KËÈ\œÚ\Ý\Ú[™ÈœÛÛ—ÜÙ]È]ÛZXØ[HÙ]Û™HÙ^HÚ]Ý]ÛØ˜™\š[™ÈÝ\œË‚‚ZYˆ\œˆHËœ™\Ë”Ù]Ù\ÜÚ[Û“Y]Y]RÙ^JÝÙ\ÜÚ[Û‹’Qœ[—Û[ÙH‹[˜X›Y
+NÈ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\]HÙ\ÜÚ[Ûˆ[ˆ[ÙH‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\›ÛÛ
+™[˜X›Y‹[˜X›Y
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚‹ËÈ\TÝ\Ù\ÜÚ[Û“[ÙH\Y\ÈHÛÜšÙ›ÝËYXÛ\™YÙ\ÜÚ[Ûˆ\›Z\ÜÚ[Ûˆ[ÙHÈB‹ËÈÙ\ÜÚ[Ûˆ[\š[™ÈHÝ\
+Ù]ÜÙ\ÜÚ[Û—Û[ÙHXÝ[Û‹\ÜÝYHÌLNÊKˆ]\œÚ\ÝÈB‹ËÈ[ÙHÈY]Y]H
+\˜X›H
+È™\ÝÜ™YÛˆ™\Ù]
+H[™™\ÝYY™›Ü\Y\È]ÈB‹ËÈ[›š[™ÈYÙ[šXHPÔÙ\ÜÚ[Û‹ÜÙ]Û[ÙKˆ\ÜÝ›ÝYÚÙ\ÜÚ[ÛœÈX[˜YÙHZ\ˆÝÛ‚‹ËÈ[ÙH[ˆH[™\›Z[™ÈÓH[™\™HÚÚ\YZ\œ›Üš[™È[‹[[ÙH[™[™Ë‚™[˜È
+È
+”Ù\šXÙJH\TÝ\Ù\ÜÚ[Û“[ÙJÝÛÛ^ÛÛ^Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹[ÙHÝš[™Ë\Ô\ÜÝ›ÝYÚ›ÛÛ
+HÂ‚ZYˆ[ÙHOHˆˆ\Ô\ÜÝ›ÝYÚÂ‚B\™]\›‚‚_B‚KËÈ\œÚ\Ý›Üˆ\˜Xš[]H
+ÔÔˆÈ˜XÚÙ[™™\Ý\
+H[™ÛÈ\IÜÈ™\Ù]‚KËÈ™KX\H\ÈHšYÚ˜[YKˆZ\œ›ÜˆH[‹[Y[[ÜžHÝXÝ›ÜˆØ[\œÂ‚KËÈ]™XYÙ\ÜÚ[Û‹“Y]Y]HY\Ø\™Ë‚‚ZYˆÙ\ÜÚ[Û‹“Y]Y]HOHš[Â‚B\Ù\ÜÚ[Û‹“Y]Y]HHXZÙJX\ÜÝš[™×Z[\™˜XÙ^ßJB‚_B‚\Ù\ÜÚ[Û‹“Y]Y]VÛ[Ù[Ë”Ù\ÜÚ[Û“Y]RÙ^TÙ\ÜÚ[Û“[ÙWHH[ÙB‚\Ëœ\œÚ\ÝÙ\ÜÚ[Û“[ÙJÝÙ\ÜÚ[Û‹’Q[ÙJB‚‚KËÈ\H]™HÚ[ˆ[ˆYÙ[\È[›š[™ËˆÚ[ˆ›Û™H\È
+K™ËˆHÝ\[ÛÂ‚KËÈ]]Ë\Ý\ÈHYÙ[œ™\Ú
+K\È\ÈH›Ë[Ü[™H›Ùš[HY˜][‚KËÈÛÝ™\›œÈH™]ÈÙ\ÜÚ[Ûˆ8 %HXÛ\™Y[ÙHÝ^\È\œÚ\ÝY‚‚ZYˆ\œˆHË˜YÙ[X[˜YÙ\‹”Ù]Ù\ÜÚ[Û“[ÙPžTÙ\ÜÚ[Û’Q
+ÝÙ\ÜÚ[Û‹’Q[ÙJNÈ\œˆOHš[Â‚BKËÈØ\›‹›ÝXYÎˆHÝ\]XÛ\™YH[ÙH[™˜Z[YÈ\H]‚BKËÈX]™\ÈHÙ\ÜÚ[Ûˆ[›š[™È[™\ˆHY™™\™[Û™K[™HY˜][‚BKËÈÙÈ]™[ÛÝ[YH][\™[K‚‚B\Ë›ÙÙÙ\‹•Ø\›ŠœÙ]ÜÙ\ÜÚ[Û—Û[ÙNˆÛÝ[›Ý\H[ÙHÈH]™HYÙ[
+\œÚ\ÝY›Üˆ™^][˜ÚÜ™\Ù]
+H‹‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\”Ýš[™Ê›[ÙH‹[ÙJK‚BB^˜\”Ýš[™Ê›[ÙWÜÛÝ\˜ÙH‹ÛÜšÙ›Ý×ÜÝ\ŠK‚BB^˜\‘\œ›ÜŠ\œŠJB‚_BŸB‚‹ËÈ›ØÙ\ÜÕ\›ÛÛ\]PXÝ[ÛœÈ›ØÙ\ÜÙ\ÈÛ—Ý\›—ØÛÛ\]HXÝ[ÛœÈ›ÜˆHÝ\‚‹ËÈ]^XÝ]\ÈÚYKYY™™XÝXÝ[ÛœÈ[™™]\›œÈHš\œÝ[YÚX›H˜[œÚ][ÛˆXÝ[Û‹‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÕ\›ÛÛ\]PXÝ[ÛœÊÝÛÛ^ÛÛ^Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\
+H
+Ù›[Ù[Ë“Û•\›ÛÛ\]PXÝ[ÛˆÂ‚]˜\ˆ˜[œÚ][ÛXÝ[Ûˆ
+Ù›[Ù[Ë“Û•\›ÛÛ\]PXÝ[Û‚‚Y›ÜˆHH˜[™ÙHÝ\‘]™[Ë“Û•\›ÛÛ\]HÂ‚BXXÝ[ÛˆH	œÝ\‘]™[Ë“Û•\›ÛÛ\]VÚWB‚B\ÝÚ]ÚXÝ[Û‹•\HÂ‚BXØ\ÙHÙ›[Ù[Ë“Û•\›ÛÛ\]Q\ØX›T[“[ÙN‚‚BB\Ë˜ÛX\”Ù\ÜÚ[Û”[“[ÙJÝÙ\ÜÚ[ÛŠB‚BXØ\ÙHÙ›[Ù[Ë“Û•\›ÛÛ\]S[Ý™UÓ™^Ù›[Ù[Ë“Û•\›ÛÛ\]S[Ý™UÔ™]š[Ý\ËÙ›[Ù[Ë“Û•\›ÛÛ\]S[Ý™UÔÝ\‚‚BBZYˆ[™Ú[™KÛÛ™šYÔ™\]Z\™\Ð\›Ý˜[
+XÝ[Û‹ÛÛ™šYÊHÂ‚BBBXÛÛ[YB‚BB_B‚BBZYˆ˜[œÚ][ÛXÝ[ÛˆOHš[Â‚BBB]˜[œÚ][ÛXÝ[ÛˆHXÝ[Û‚‚BB_B‚B_B‚_B‚\™]\›ˆ˜[œÚ][ÛXÝ[Û‚ŸB‚‹ËÈX›\ÚÙ\ÜÚ[Û•ØZ][™Ñ]™[X›\Ú\ÈHÙ\ÜÚ[ÛˆÝ]HÚ[™ÙH]™[›ÜˆÐRUS‘×Ñ“Ô—ÒS”U‚‹ËÈ[ˆÜ[Û˜[™[ØYYÙ\ÜÚ[Ûˆ]›ÚYÈ™K\™XY[™Èœ›ÛHˆ
+ÚXÚØ[ˆZ\ÜÈ™XÙ[Üš]\Â‹ËÈÛˆH™XY[Û›HÐSÛÛ›™XÝ[ÛŠK‚™[˜È
+È
+”Ù\šXÙJHX›\ÚÙ\ÜÚ[Û•ØZ][™Ñ]™[
+ÝÛÛ^ÛÛ^\ÚÒQÙ\ÜÚ[Û’QÝ\QÝš[™Ë™[ØYYÙ\ÜÚ[Ûˆ‹‹Š›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠHÂ‚ZYˆË™]™[\ÈOHš[Â‚B\™]\›‚‚_B‚Y]™[]HHX\ÜÝš[™×Z[\™˜XÙ^ß^Â‚B[Y]RÙ^U\ÚÒQˆ\ÚÒQ‚B[Y]RÙ^TÙ\ÜÚ[Û’QˆÙ\ÜÚ[Û’Q‚BHÛÜšÙ›Ý×ÜÝ\ÚYŽˆÝ\Q‚B[Y]RÙ^S™]ÔÝ]NˆÝš[™Ê[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]UØZ][™Ñ›Ü’[œ]
+K‚_B‚KËÈ[˜ÛYHYÙ[Ü›Ùš[WÚY[™Ù\ÜÚ[ÛˆY]Y]HÛÈHœ›Û[™Ø[‚‚KËÈY[YžHHYÙ[
+K™ËˆPÔÝ\Ü
+HÚ]Ý]ØZ][™È›ÜˆÔÔˆY˜][Û‹‚‚]˜\ˆÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‚‚ZYˆ[Š™[ØYYÙ\ÜÚ[ÛŠHˆ	‰ˆ™[ØYYÙ\ÜÚ[Û–ÌHOHš[Â‚B\Ù\ÜÚ[ÛˆH™[ØYYÙ\ÜÚ[Û–ÌB‚_H[ÙHYˆË\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[Â‚B\Ù\ÜÚ[ÛˆHÂ‚_B‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚BZYˆ\Ù\ÜÚ[Û‹•\]Y]’\Ö™\›Ê
+HÂ‚BBY]™[]VÛY]RÙ^U\]Y]HHÙ\ÜÚ[Û‹•\]Y]•UÊ
+K‘›Ü›X]
+[YK”‘ÌÌÌÎS˜[›ÊB‚B_B‚BZYˆÙ\ÜÚ[Û‹YÙ[›Ùš[RQOHˆˆÂ‚BBY]™[]VÈ˜YÙ[Ü›Ùš[WÚY—HHÙ\ÜÚ[Û‹YÙ[›Ùš[RQ‚B_B‚BZYˆÙ\ÜÚ[Û‹•\ÚÑ[š\›Û›Y[QOHˆˆÂ‚BBY]™[]VÈ\Ú×Ù[š\›Û›Y[ÚY—HHÙ\ÜÚ[Û‹•\ÚÑ[š\›Û›Y[Q‚B_B‚BZYˆ[ŠÙ\ÜÚ[Û‹“Y]Y]JHˆÂ‚BBY]™[]VÈœÙ\ÜÚ[Û—ÛY]Y]H—HHÙ\ÜÚ[Û‹“Y]Y]B‚B_B‚_B‚WÈHË™]™[\Ë”X›\Ú
+Ý]™[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÚ[™ÙY\Ë“™]Ñ]™[
+‚BY]™[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÚ[™ÙY‚BH›Ü˜Ú\Ý˜]Üˆ‹‚BY]™[]K‚JJBŸB‚‹ËÈX›\ÚÙ\ÜÚ[ÛÜ™X]Y]™[X›\Ú\ÈHÙ\ÜÚ[ÛˆÝ]HÚ[™ÙH]™[›ÜˆÔ‘PUQ‚‹ËÈ™\\™U\ÚÔÙ\ÜÚ[ÛˆÛ›HÜš]\ÈH›ÝÈÈHˆÚ]Ý]ÛÚ[™È›ÝYÚ‹ËÈ\]U\ÚÔÙ\ÜÚ[Û”Ý]KÛÈÚ]Ý]\ÈHœ›Û[™	ÜÈ\‹]\ÚÈÙ\ÜÚ[Ûˆ\Ý‹ËÈÝ^\È[\H[[HX[X[™[ØY
+K™ËˆHØ[˜˜[ˆ™]šY]È“›ÈYÙ[ÈY]‚‹ËÈÝ[[™\ÜÈYÊKˆZ\œ›ÜœÈX›\ÚÙ\ÜÚ[Û•ØZ][™Ñ]™[	ÜÈ^[ØYÚ\HÛÈB‹ËÈ^\Ý[™ÈÙ\ÜÚ[Û‹œÝ]WØÚ[™ÙY[™\ˆØ[ˆ\Ù\H™]ÈÙ\ÜÚ[Ûˆ[ÈB‹ËÈÝÜ™K‚™[˜È
+È
+”Ù\šXÙJHX›\ÚÙ\ÜÚ[ÛÜ™X]Y]™[
+ÝÛÛ^ÛÛ^\ÚÒQÙ\ÜÚ[Û’QÝ\QÝš[™ÊHÂ‚ZYˆË™]™[\ÈOHš[Â‚B\™]\›‚‚_B‚Y]™[]HHX\ÜÝš[™×Z[\™˜XÙ^ß^Â‚B[Y]RÙ^U\ÚÒQˆ\ÚÒQ‚B[Y]RÙ^TÙ\ÜÚ[Û’QˆÙ\ÜÚ[Û’Q‚B[Y]RÙ^S™]ÔÝ]NˆÝš[™Ê[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÜ™X]Y
+K‚_B‚ZYˆÝ\QOHˆˆÂ‚BY]™[]VÈÛÜšÙ›Ý×ÜÝ\ÚY—HHÝ\Q‚_B‚ZYˆÙ\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+NÈ\œˆOHš[	‰ˆÙ\ÜÚ[ÛˆOHš[Â‚BZYˆ\Ù\ÜÚ[Û‹•\]Y]’\Ö™\›Ê
+HÂ‚BBY]™[]VÛY]RÙ^U\]Y]HHÙ\ÜÚ[Û‹•\]Y]•UÊ
+K‘›Ü›X]
+[YK”‘ÌÌÌÎS˜[›ÊB‚B_B‚BZYˆÙ\ÜÚ[Û‹YÙ[›Ùš[RQOHˆˆÂ‚BBY]™[]VÈ˜YÙ[Ü›Ùš[WÚY—HHÙ\ÜÚ[Û‹YÙ[›Ùš[RQ‚B_B‚BZYˆ[ŠÙ\ÜÚ[Û‹YÙ[›Ùš[TÛ˜\ÚÝ
+HˆÂ‚BBY]™[]VÈ˜YÙ[Ü›Ùš[WÜÛ˜\ÚÝ—HHÙ\ÜÚ[Û‹YÙ[›Ùš[TÛ˜\ÚÝ‚B_B‚BZYˆÙ\ÜÚ[Û‹•\ÚÑ[š\›Û›Y[QOHˆˆÂ‚BBY]™[]VÈ\Ú×Ù[š\›Û›Y[ÚY—HHÙ\ÜÚ[Û‹•\ÚÑ[š\›Û›Y[Q‚B_B‚BZYˆ[ŠÙ\ÜÚ[Û‹“Y]Y]JHˆÂ‚BBY]™[]VÈœÙ\ÜÚ[Û—ÛY]Y]H—HHÙ\ÜÚ[Û‹“Y]Y]B‚B_B‚_B‚WÈHË™]™[\Ë”X›\Ú
+Ý]™[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÚ[™ÙY\Ë“™]Ñ]™[
+‚BY]™[Ë•\ÚÔÙ\ÜÚ[Û”Ý]PÚ[™ÙY‚BH›Ü˜Ú\Ý˜]Üˆ‹‚BY]™[]K‚JJBŸB‚‹ËÈ™\ÛÛ™U\›”Ý\\™Ù]Ý\™\ÛÛ™\ÈH\™Ù]Ý\Q›Üˆ[ˆÛ—Ý\›—ÜÝ\˜[œÚ][ÛˆXÝ[Û‹‚‹ËÈ™]\›œÈHÝ\Q[™YHYˆ™\ÛÛ™YÈ[\HÝš[™È[™˜[ÙHYˆ›Ý™\ÛÛ˜X›K‚™[˜È
+È
+”Ù\šXÙJH™\ÛÛ™U\›”Ý\\™Ù]Ý\
+‚XÝÛÛ^ÛÛ^‚XÝ\œ™[Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚XXÝ[Ûˆ
+Ù›[Ù[Ë“Û•\›”Ý\XÝ[Û‹ŠH
+Ýš[™Ë›ÛÛ\œ›ÜŠHÂ‚\ÝÚ]ÚXÝ[Û‹•\HÂ‚XØ\ÙHÙ›[Ù[Ë“Û•\›”Ý\[Ý™UÓ™^‚‚B[™^\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]™^Ý\žTÜÚ][ÛŠÝÝ\œ™[Ý\•ÛÜšÙ›ÝÒQÝ\œ™[Ý\”ÜÚ][ÛŠB‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆˆ‹˜[ÙK›]‘\œ›Ü™Š›ØY™^Û—Ý\›—ÜÝ\ÛÜšÙ›ÝÈÝ\ˆ	]È‹\œŠB‚B_B‚BZYˆ™^OHš[Â‚BB\™]\›ˆˆ‹˜[ÙKš[‚B_B‚B\™]\›ˆ™^’QYKš[‚XØ\ÙHÙ›[Ù[Ë“Û•\›”Ý\[Ý™UÔ™]š[Ý\Î‚‚B\™]‹\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]™]š[Ý\ÔÝ\žTÜÚ][ÛŠÝÝ\œ™[Ý\•ÛÜšÙ›ÝÒQÝ\œ™[Ý\”ÜÚ][ÛŠB‚BZYˆ\œˆOHš[Â‚BB\™]\›ˆˆ‹˜[ÙK›]‘\œ›Ü™Š›ØY™]š[Ý\ÈÛ—Ý\›—ÜÝ\ÛÜšÙ›ÝÈÝ\ˆ	]È‹\œŠB‚B_B‚BZYˆ™]ˆOHš[Â‚BB\™]\›ˆˆ‹˜[ÙKš[‚B_B‚B\™]\›ˆ™]‹’QYKš[‚XØ\ÙHÙ›[Ù[Ë“Û•\›”Ý\[Ý™UÔÝ\‚‚BZYˆXÝ[Û‹ÛÛ™šYÈOHš[Â‚BBZYˆÚYÚÈHXÝ[Û‹ÛÛ™šYÖÈœÝ\ÚY—KŠÝš[™ÊNÈÚÈ	‰ˆÚYOHˆˆÂ‚BBB\™]\›ˆÚYYKš[‚BB_B‚B_B‚B\™]\›ˆˆ‹˜[ÙKš[‚_B‚\™]\›ˆˆ‹˜[ÙKš[ŸB‚‹ËÈOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOB‹ËÈ[™Ú[™KYš]™[ˆÛÜšÙ›ÝÈY]ÙÂ‹ËÈOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOB‚‹ËÈZ[XXÚ[™TÝ]HZ[È[ˆ[™Ú[™K“XXÚ[™TÝ]Hœ›ÛH™K[ØYYÙ\ÜÚ[Ûˆ[™\ÚÈØš™XÝË‹ËÈ]›ÚY[™È™Y[™[ˆ™XYÈ[ˆHÛÜšÙ›ÝÈ[™Ú[™K‚™[˜È
+È
+”Ù\šXÙJHZ[XXÚ[™TÝ]JÝÛÛ^ÛÛ^\ÚÈ
+›[Ù[Ë•\ÚËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠH[™Ú[™K“XXÚ[™TÝ]HÂ‚Z\Ô\ÜÝ›ÝYÚHË˜YÙ[X[˜YÙ\‹’\Ô\ÜÝ›ÝYÚÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û‹’Q
+B‚\™]\›ˆ\ÜÙ[X›SXXÚ[™TÝ]J\ÚËÙ\ÜÚ[Û‹\Ô\ÜÝ›ÝYÚ
+BŸB‚‹ËÈ\ÜÙ[X›SXXÚ[™TÝ]HÜ™X]\È[ˆ[™Ú[™K“XXÚ[™TÝ]Hœ›ÛH™K[ØYY[Ù[Ë‚‹ËÈÚ\™YžHÙ\šXÙK˜Z[XXÚ[™TÝ]H[™ÛÜšÙ›ÝÔÝÜ™K“ØYÝ]HÈ]›ÚY\XØ][Û‹‚‹ËÈ\ÜÙ[X›SXXÚ[™TÝ]HXØÙ\ÈHš[Ù\ÜÚ[Ûˆ›ÜˆHPËMŒ‹ÑŒÎØ\ÙHÙˆB‹ËÈ\ÚÈÚ]™\›È\Ú×ÜÙ\ÜÚ[ÛœÈ›ÝÜÈ
+Ù\ÜÚ[Û’QOHˆŠNˆÝ\œ™[Ý\Q\Â‹ËÈ[Ø^\È\š]™Yœ›ÛHH\ÚÈ›ÝË™]™\ˆHÙ\ÜÚ[Û‹ÛÈÙ\ÜÚ[Û’Q[™‹ËÈÙ\ÜÚ[Û”Ý]H\™HY]Z\ˆ™\›È˜[Y\È[™›ÈÛÜšÙ›Ý×Ù]H\Â‹ËÈ]˜Z[X›H[ˆ]Ø\ÙK‚™[˜È\ÜÙ[X›SXXÚ[™TÝ]J\ÚÈ
+›[Ù[Ë•\ÚËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹\Ô\ÜÝ›ÝYÚ›ÛÛ
+H[™Ú[™K“XXÚ[™TÝ]HÂ‚XÝ\œ™[Ý\QH\ÚË•ÛÜšÙ›ÝÔÝ\Q‚\Ý]HH[™Ú[™K“XXÚ[™TÝ]^Â‚BU\ÚÒQˆ\ÚË’Q‚BUÛÜšÙ›ÝÒQˆ\ÚË•ÛÜšÙ›ÝÒQ‚BPÝ\œ™[Ý\QˆÝ\œ™[Ý\Q‚BU\ÚÑ\ØÜš\[ÛŽˆ\ÚË‘\ØÜš\[Û‹‚BR\Ô\ÜÝ›ÝYÚˆ\Ô\ÜÝ›ÝYÚ‚_B‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\™]\›ˆÝ]B‚_B‚\Ý]K”Ù\ÜÚ[Û’QHÙ\ÜÚ[Û‹’Q‚\Ý]K”Ù\ÜÚ[Û”Ý]HHÝš[™ÊÙ\ÜÚ[Û‹”Ý]JB‚\Ý]KYÙ[›Ùš[RQHÙ\ÜÚ[Û‹YÙ[›Ùš[RQ‚ZYˆÙ\ÜÚ[Û‹“Y]Y]HOHš[Â‚BZYˆÙÚÈHÙ\ÜÚ[Û‹“Y]Y]VÈÛÜšÙ›Ý×Ù]H—KŠX\ÜÝš[™×X[žJNÈÚÈÂ‚BB\Ý]K‘]HHÙ‚B_B‚_B‚\™]\›ˆÝ]BŸB‚‹ËÈ›ØÙ\ÜÓÛ•\›ÛÛ\]UšXQ[™Ú[™H\Ù\ÈHÛÜšÙ›ÝÈ[™Ú[™HÈ]˜[X]HÛ—Ý\›—ØÛÛ\]B‹ËÈXÝ[ÛœÈ[™š]™HÝ\˜[œÚ][ÛœËˆ˜[È˜XÚÈÈHYØXÞHY]ÙÚ[ˆH[™Ú[™B‹ËÈ\È›Ý[š]X[^™Yˆ™]\›œÈYHYˆHÝ\˜[œÚ][ÛˆØØÝ\œ™Y‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›ÛÛ\]UšXQ[™Ú[™JÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠH›ÛÛÂ‚\™]\›ˆËœ›ØÙ\ÜÓÛ•\›ÛÛ\]UšXQ[™Ú[™UÚ]Ø]\ÙJÝ\ÚÒQÙ\ÜÚ[Û‹\›ÛÛ\][ÛØ]\ÙPYÙ[\›ŠBŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›ÛÛ\]UšXQ[™Ú[™UÚ]Ø]\ÙJ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚XØ]\ÙH\›ÛÛ\][ÛØ]\ÙKŠH›ÛÛÂ‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\™]\›ˆ˜[ÙB‚_B‚YY™™XÝHÛÜšÙ›ÝÑY™™XÝœ›ÛPÛÛ^
+Ý
+B‚ZYˆY™™XÝOHš[	‰ˆYÙ[[]™\žQY™™XÝØ\œšY\Ñ[]™\žRY[]JY™™XÝ
+H	‰ˆZ\Ð›Ý[™YÙ[[]™\žUÛÜšÙ›ÝÑY™™XÝ
+Y™™XÝ
+H	‰‚‚B[˜]]™P\Þ[˜ÔÝ\ÛÛ\][Û•\›’Q
+Ý
+HOHˆˆÂ‚B\Ë›ÙÙÙ\‹•Ø\›Š™Y™\œš[™ÈÛÜšÙ›ÝÈÛÛ\][ÛˆÚ][˜ÛÛ\]H[]™\žHY[]H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™Ê™Y™™XÝÚÙ^H‹Y™™XÝ‘Y™™XÝÙ^JJB‚B\ËœÝ\™˜XÙQY™\œ™YÙ™šXÙPÛÛ\][ÛŠÝ\ÚÒQÙ\ÜÚ[Û‹’Q
+B‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ[Ù[Ë’\ÐÛÛ\][Û‘›ÛÝÕ\Ù\ÜÚ[ÛŠÙ\ÜÚ[Û‹“Y]Y]JHÂ‚BZYˆ\œˆHËœ™XÛÜ™›Ý™\]Z\™Y[]™\žUÛÜšÙ›ÝÓÝ]ÛÛYJÝ\ÚÒQY™™XÝ
+NÈ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™XÛÜ™›Û‹]ÛÜšÙ›ÝÈÛÛ\][ÛˆÝ]ÛÛYH‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B_B‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆË]]Üš^™YH˜]]™P\Þ[˜ÔÝ\ÛÛ\][Û]]Üš^˜][Û‘œ›ÛPÛÛ^
+Ý
+NÈ]]Üš^™Y	‰‚‚B\Ë˜™Y›Ü™S˜]]™P\Þ[˜ÔÝ\ÛÛ\][Û‘]˜[X][ÛˆOHš[Â‚B\Ë˜™Y›Ü™S˜]]™P\Þ[˜ÔÝ\ÛÛ\][Û‘]˜[X][ÛŠ
+B‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈØY\ÚÈ›ÜˆÛ—Ý\›—ØÛÛ\]H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚‚][›ØÚË\ÚË›ØÙYYHË˜XÜ]Z\™U\›ÛÛ\][ÛÜš]XØ[ÙXÝ[ÛŠÝ\ÚÒQÙ\ÜÚ[Û‹\ÚÊB‚YY™\ˆ[›ØÚÊ
+B‚ZYˆ\›ØÙYYÂ‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ]]Üš^˜][Û‹]]Üš^™YH˜]]™P\Þ[˜ÔÝ\ÛÛ\][Û]]Üš^˜][Û‘œ›ÛPÛÛ^
+Ý
+NÈ]]Üš^™Y	‰‚‚BH\Ë›˜]]™P\Þ[˜Ð]]Üš^˜][Û“X]Ú\ÔÛÝ\˜ÙJÝ]]Üš^˜][Û‹\ÚÒQÙ\ÜÚ[Û‹\ÚÊHÂ‚B\Ë\›ÛÛ\][ÛÛÛœÝ[YYÙ[™\˜][Û‹ÛÛ\\™P[™[]JÙ\ÜÚ[Û‹’QÙ\ÜÚ[Û‹•\]Y]
+B‚B\Ë›ÙÙÙ\‹•Ø\›Šœ™Z™XÝ[™È\Þ[˜Ú›Û›Ý\ÈÛÛ\][ÛˆÚÜÙHÛÝ\˜ÙHÝ\[žKÜˆØ]HÚ[™ÙY‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\”Ýš[™Ê™^XÝYÜÝ\ÚY‹]]Üš^˜][Û‹œÝ\Q
+K‚BB^˜\”Ýš[™Ê˜Ý\œ™[ÜÝ\ÚY‹\ÚË•ÛÜšÙ›ÝÔÝ\Q
+JB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆËÛÜšÙ›ÝÑY™™XÝ[™XYP\YY
+ÝÛÜšÙ›ÝÑY™™XÝœ›ÛPÛÛ^
+Ý
+JHÂ‚B\ËœÙ]T™\^YY\›•Ú]Ý]ÝXØÙ\ÜÛÜŠÝ\ÚÒQÙ\ÜÚ[Û‹’Q
+B‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆ\ÚË•ÛÜšÙ›ÝÔÝ\QOHˆˆ\ÚË’\Ñ\[Y\˜[Â‚BZYˆ\Ëœ™XÛÜ™[]™\žUÛÜšÙ›ÝÓ›ÓÜ
+Ý\ÚËY™™XÝ››ÝÜ™\]Z\™YŠHÂ‚BB\™]\›ˆ˜[ÙB‚B_B‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚‚ZYˆ\ÚË’\Ñœ›ÛSÙ™šXÙH	‰ˆ\ÚË”Ý]HOHŒK•\ÚÔÝ]P›ØÚÙYÂ‚BZYˆ\Ëœ™XÛÜ™[]™\žUÛÜšÙ›ÝÓ›ÓÜ
+Ý\ÚËY™™XÝ››×Ø]]ÛX]X×Ý˜[œÚ][ÛˆŠHÂ‚BB\™]\›ˆ˜[ÙB‚B_B‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚‚ZYˆËÛÜšÙ›ÝÑ[™Ú[™HOHš[Â‚BZYˆ\Ð›Ý[™YÙ[[]™\žUÛÜšÙ›ÝÑY™™XÝ
+Y™™XÝ
+HÂ‚BB\Ë›ÙÙÙ\‹•Ø\›Š›X]š[™È[]™\žH\›Z[˜[[™[™È™XØ]\ÙHÛÜšÙ›ÝÈ[™Ú[™H\È[˜]˜Z[X›H‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™Ê™Y™™XÝÚÙ^H‹Y™™XÝ‘Y™™XÝÙ^JJB‚BB\™]\›ˆ˜[ÙB‚B_B‚B\™]\›ˆËœ›ØÙ\ÜÓÛ•\›ÛÛ\]UÚ]Ø]\ÙJÝ\ÚËÙ\ÜÚ[Û‹Ø]\ÙJB‚_B‚‚XÝ\œ™[Ý\[YÚX›HHËœ™\\™Q[™Ú[™U\›ÛÛ\][ÛŠÝ\ÚÒQ\ÚËÙ\ÜÚ[Û‹Ø]\ÙJB‚ZYˆY[YÚX›HÂ‚BZYˆØ]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][Ûˆ	‰ˆÝ\œ™[Ý\OHš[	‰ˆXÝ\œ™[Ý\Ø[˜Ù[šYÙÙ\œÕ\›ÛÛ\]HÂ‚BBZYˆ\Ëœ™XÛÜ™[]™\žUÛÜšÙ›ÝÓ›ÓÜ
+Ý\ÚËY™™XÝ››ÝÜ™\]Z\™YŠHÂ‚BBB\™]\›ˆ˜[ÙB‚BB_B‚B_B‚B\™]\›ˆ˜[ÙB‚_B‚XÝHËÚ]Ý\ÛÛ\][Û‘[žQÝX\™
+Ý\ÚÒQÙ\ÜÚ[Û‹Ý\œ™[Ý\Ø]\ÙJB‚Y]˜[X][ÛÝHÚ]ÛÜšÙ›ÝÔÛXÞJÝ\ÚËÝ\œ™[Ý\•\]Y]
+B‚‚\Ý]HHË˜Z[XXÚ[™TÝ]J]˜[X][ÛÝ\ÚËÙ\ÜÚ[ÛŠB‚\™\Ý[\œˆHËÛÜšÙ›ÝÑ[™Ú[™K’[™UšYÙÙ\Š]˜[X][ÛÝ[™Ú[™K’[™R[œ]Â‚BU\ÚÒQˆ\ÚÒQ‚BTÙ\ÜÚ[Û’QˆÙ\ÜÚ[Û‹’Q‚BUšYÙÙ\Žˆ[™Ú[™K•šYÙÙ\“Û•\›ÛÛ\]K‚BQ]˜[X]SÛ›NˆYK‚BT™[ØYYÝ]Nˆ	œÝ]K‚_JB‚ZYˆ\œˆOHš[Â‚B\Ëœ™[X\ÙU\›ÛÛ\][Û‘Ù[™\˜][Û‘›ÜÛÛ\][ÛŠÝ\ÚÒQÝ\œ™[Ý\’QÙ\ÜÚ[ÛŠB‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠÛÜšÙ›ÝÈ[™Ú[™H\œ›ÜˆÛ—Ý\›—ØÛÛ\]H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚‚ZYˆ\™\Ý[•˜[œÚ][Û™YÂ‚BZYˆ\Ëœ™XÛÜ™[]™\žUÛÜšÙ›ÝÓ›ÓÜ
+]˜[X][ÛÝ\ÚËÛÜšÙ›ÝÑY™™XÝœ›ÛPÛÛ^
+]˜[X][ÛÝ
+K››×Ø]]ÛX]X×Ý˜[œÚ][ÛˆŠHÂ‚BB\™]\›ˆ˜[ÙB‚B_B‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚‚\Ë›ÙÙÙ\‹’[™›Ê™[™Ú[™NˆÛ—Ý\›—ØÛÛ\]H˜[œÚ][Ûˆ‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚B^˜\”Ýš[™Ê™œ›ÛWÜÝ\ÚY‹™\Ý[‘œ›ÛTÝ\Q
+K‚B^˜\”Ýš[™Ê×ÜÝ\ÚY‹™\Ý[•ÔÝ\Q
+JB‚‚ZYˆ]]Üš^˜][Û‹]]Üš^™YH˜]]™P\Þ[˜ÔÝ\ÛÛ\][Û]]Üš^˜][Û‘œ›ÛPÛÛ^
+Ý
+NÈ]]Üš^™YÂ‚BXÝ\œ™[\ÚËØY\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚BZYˆØY\œˆOHš[\Ë›˜]]™P\Þ[˜Ð]]Üš^˜][Û“X]Ú\ÔÛÝ\˜ÙJÝ]]Üš^˜][Û‹\ÚÒQÙ\ÜÚ[Û‹Ý\œ™[\ÚÊHÂ‚BB\Ëœ™[X\ÙU\›ÛÛ\][Û‘Ù[™\˜][Û‘›ÜÛÛ\][ÛŠÝ\ÚÒQ]]Üš^˜][Û‹œÝ\QÙ\ÜÚ[ÛŠB‚BB\Ë›ÙÙÙ\‹•Ø\›Šœ™Z™XÝ[™È\Þ[˜Ú›Û›Ý\ÈÛÛ\][ÛˆÚÜÙHÛÝ\˜ÙHÚ[™ÙY™Y›Ü™H\H‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BBB^˜\”Ýš[™Ê™^XÝYÜÝ\ÚY‹]]Üš^˜][Û‹œÝ\Q
+JB‚BB\™]\›ˆ˜[ÙB‚B_B‚BZYˆ™\Ý[‘œ›ÛTÝ\QOH]]Üš^˜][Û‹œÝ\QÂ‚BB\Ëœ™[X\ÙU\›ÛÛ\][Û‘Ù[™\˜][Û‘›ÜÛÛ\][ÛŠÝ\ÚÒQ]]Üš^˜][Û‹œÝ\QÙ\ÜÚ[ÛŠB‚BB\Ë›ÙÙÙ\‹•Ø\›Šœ™Z™XÝ[™È\Þ[˜Ú›Û›Ý\ÈÛÛ\][ÛˆÚÜÙH[™Ú[™HÛÝ\˜ÙHÚ[™ÙY‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BBB^˜\”Ýš[™Ê™^XÝYÜÝ\ÚY‹]]Üš^˜][Û‹œÝ\Q
+K‚BBB^˜\”Ýš[™Ê™[™Ú[™WÙœ›ÛWÜÝ\ÚY‹™\Ý[‘œ›ÛTÝ\Q
+JB‚BB\™]\›ˆ˜[ÙB‚B_B‚_B‚‚ZYˆØ]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][ÛˆÂ‚BY]˜[X][ÛÝHØ[˜Ù[][Û•˜[œÚ][Û]šX][ÛŠ]˜[X][ÛÝ
+B‚_B‚]˜[œÚ][ÛÝHÚ]ÛÜšÙ›ÝÓÝ]ÛÛYJ]˜[X][ÛÝ˜\YYŠB‚\™]\›ˆË˜\Q[™Ú[™U˜[œÚ][Û•Ú][ÙJ˜[œÚ][ÛÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[[™Ú[™K•šYÙÙ\“Û•\›ÛÛ\]K\ÚË‘\ØÜš\[Û‹˜[œÚ][Û“Y™XÞXÛUÚ]Û‘[\ŠBŸB‚™[˜È
+È
+”Ù\šXÙJHÙ]T™\^YY\›•Ú]Ý]ÝXØÙ\ÜÛÜŠÝÛÛ^ÛÛ^\ÚÒQÙ\ÜÚ[Û’QÝš[™ÊHÂ‚ZYˆË\›”Ù\šXÙHOHš[Â‚B\™]\›‚‚_B‚XXÝ]™U\›‹\œˆHË\›”Ù\šXÙK‘Ù]XÝ]™U\›ŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈÚXÚÈXÝ]™H\›ˆY\ˆ™\^YYÛÜšÙ›ÝÈY™™XÝ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆXÝ]™U\›ˆOHš[Â‚B\™]\›‚‚_B‚‚XÝ\œ™[Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™[ØYÙ\ÜÚ[ÛˆY\ˆ™\^YYÛÜšÙ›ÝÈY™™XÝ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆÝ\œ™[Ù\ÜÚ[ÛˆOHš[Ý\œ™[Ù\ÜÚ[Û‹•\ÚÒQOH\ÚÒQ‚BJÝ\œ™[Ù\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]T[›š[™È	‰ˆÝ\œ™[Ù\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]TÝ\[™ÊHÂ‚B\™]\›‚‚_B‚\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û’QÝ\œ™[Ù\ÜÚ[ÛŠBŸB‚‹ËÈXÜ]Z\™U\›ÛÛ\][ÛÜš]XØ[ÙXÝ[ÛˆÙ\šX[^™\ÈÛ—Ý\›—ØÛÛ\]B‹ËÈ›ØÙ\ÜÚ[™È\ˆÙ\ÜÚ[Ûˆ
+ÙYH\›ÛÛ\][Û“ØÚÜÉÈšY[ÛÛ[Y[›ÜˆB‹ËÈÝX›KX[ØØ][Û‹ÙÝX›KY\Ü]Ú˜XÙH\ÈÛÜÙ\ÊH[™]XÝÈB‹ËÈ\XØ]HØ[]ÜÝH˜XÙH›ÜˆHØÚËˆ›ØÙYY\È˜[ÙHÚ[‚‹ËÈ\ÈØ[]\ÝÝÜ[™™X]]Ù[ˆ\ÈH™Y[™[\XØ]NÈB‹ËÈØ[\ˆ]\ÝÝ[[›ÚÙH[›ØÚÈ™YØ\™\ÜÈÙˆ›ØÙYYˆÙ\ÜÚ[ÛˆOHš[‹ËÈØ[\œÈ
+›Û™H^\ÝÙ^K]H\H[ÝÜÈ]
+HÚÚ\ØÚÚ[™Â‹ËÈ[\™[KX]Ú[™È™KYš^™Z]š[Ü‹‚‹ËÂ‹ËÈÛÈ[™\[™[\XØ]HÚYÛ˜[È\™HÚXÚÙY™XØ]\ÙH™Z]\ˆ[Û™B‹ËÈÛÝ™\œÈ]™\žHØ\ÙN‚‹ËÂ‹ËÈKˆØÚÈÛÛ[[Ûˆ
+XÜ]Z\™U\›ÛÛ\][Û“ØÚÉÜÈÛÛ[™Y™]\›ŠK‚‹ËÈÙ]™\˜[[™\[™[]™[ÛÝ\˜Ù\È
+›Ü›X[YÙ[\›ˆÛÛ\][Û‹‹ËÈYÙ[Y^]Ý\ØÛÛ\]WÚØ[™]‰ÜÈÝ][Ù‹X˜[™ÚYÛ˜[\Ù\‚‹ËÈØ[˜Ù[][ÛŠHØ[ˆXXÚØ[\È›ÜˆHØ[YHÙ\ÜÚ[ÛŽÈYˆ\ÈØ[‹ËÈYÈØZ]›Üˆ[›Ý\ˆÛ™H[™XYH[ˆ›YÚ›ÜˆHØ[YHÙ\ÜÚ[Û‹‹ËÈ]Ý\ˆØ[\È›ØÙ\ÜÚ[™È
+Üˆ\È\Ýš[š\ÚY›ØÙ\ÜÚ[™ÊHB‹ËÈØ[YH\ÚXØ[\›‹ÛÈ\ÈÛ™H˜XÚÜÈÙ™ˆ[˜ÛÛ™][Û˜[H8 %›È‚‹ËÈ™XY\È™YYYÜˆ]™[ˆØY™HÈ™X\ÛÛˆœ›ÛKÚ[˜ÙHHØ[]ÜÝ‹ËÈHØÚÈ˜XÙH\È›È™[XX›HØ^HÈ[Ú]\ˆHÚ[›™\‰ÜÂ‹ËÈÛÛ[Z]\ÈÚ]]ÛÝ[ØœÙ\™Kˆ\È\ÈHÛ›HÚYÛ˜[]‹ËÈ™[XX›HØ]Ú\ÈH\XØ]HÚÜÙH[\™H™K[ØÚÈ™XY\[œÂ‹ËÈ
+˜Y\ŠˆHÚ[›™\ˆ[™XYHÛÛ[Z]YˆK™ËˆÛÈÛÛ˜Ý\œ™[›Ü›X[‹ËÈYÙ[]\›‹XÛÛ\][ÛˆÚYÛ˜[È›ÜˆHØ[YH\ÚXØ[\›ˆ
+Û™HšXB‹ËÈH™XYH]Û™HšXHYÙ[Y^]
+KÚ\™HHÙXÛÛ™Ø[\‰ÜÈ™\žB‹ËÈš\œÝˆ™XYØ[ˆ[™XYH™Y›XÝHš\œÝØ[\‰ÜÈ[ÛÛ[Z]‹ËÈXZÚ[™È[žHÛÛ\\š\ÛÛˆÙˆ›^HX\›H™XYˆœËˆ›^H™XY[™\ˆB‹ËÈØÚÈˆ\ÜÈš]šX[H]™[ˆÝYÚHÛÈØ[È\™HÙ[Z[™B‹ËÈ\XØ]\ËˆÛÛ[[ÛˆØ[ˆÛ›H™HYHÚ[ˆÛÈØ[È›ÜˆHØ[YB‹ËÈÙ\ÜÚ[Ûˆ[HÝ™\›\[ˆ[YKÛÈ]™]™\ˆZ\Ùš\™\ÈYØZ[œÝB‹ËÈYÚ][X]HØ[]\œš]™\ÈÙ[Y\ˆHš[ÜˆÛ™H\Èš[š\ÚY‹ËÈ
+Ø[˜Ù[][Ûˆ™XÛÛ˜Ú[X][Û‹Û”Ý\ÛÛ\][Û”ÚYÛ˜[Y	ÜÈ™]žK‹ËÈÛ\šYšXØ][Û‹Y\ÛZ\ÜØ[
+H8 %ÜÙHš[™HØÚÈœ™YK‚‹ËÈ‹ˆHÛÜšÙ›ÝÔÝ\QÛÛ\\š\ÛÛˆ
+ØœÙ\™Y\ÚÈœËˆHœ™\Ú™XYZÙ[‚‹ËÈY\ˆXÜ]Z\š[™ÈHØÚÈÚ]Ý]ÛÛ[[ÛŠKˆ\ÈØ]Ú\ÈB‹ËÈ\XØ]HÚÜÙH™K[ØÚÈÛ˜\ÚÝ™Y]\ÈHÚ[›™\‰ÜÈÛÛ[Z]ˆB‹ËÈÝ\[Ý™YÝ]œ›ÛH[™\ˆ]Ú[H]ØZ]Y›ÜˆH
+[˜ÛÛ[™Y‹ËÈœ›ÛH\ÈØ[	ÜÈ\œÜXÝ]™JHØÚË‚‹ËÈËˆHÙ\ÜÚ[Û‹YÙ[™\˜][ÛˆÛÛ\\š\ÛÛˆ
+\›ÛÛ\][ÛÛÛœÝ[YYÙ[™\˜][ÛŠN‚‹ËÈÛÜÙ\ÈHÛ™HØ\Hš\œÝÛÈX]™HÜ[‹ˆÚ[ˆÛÈØ[È›ÜˆB‹ËÈØ[YHÙ\ÜÚ[Ûˆ\™H[HÙ\]Y[X[8 %›ÈYHÝ™\›\ÛÈÛÛ[[Û‚‹ËÈ™]™\ˆš\™\È8 %HÙXÛÛ™Ø[\‰ÜÈÝÛˆ™K[ØÚÈÙ]\ÚÈ[™XYB‹ËÈ™Y›XÝÈHš\œÝØ[\‰ÜÈÛÛ[Z]ÛÈÚYÛ˜[ˆ[ÛÈ\ÜÙ\Â‹ËÈš]šX[NˆÝ\œ™[[™ØœÙ\™Y\ÚÈYÜ™YK\Ý›Ý[™XYH]B‹ËÈÚ[›™\‰ÜÈ\Ý[˜][Û‹ˆ›Ý[™È[ˆZ]\ˆˆ™XY\Ý[™ÝZ\Ú\È]‹ËÈœ›ÛHHYÚ][X]K]\ˆØ[]\[œÈÈ\œš]™HÛ˜ÙHB‹ËÈÙ\ÜÚ[Ûˆ[™XYHÚ]È]]Ý\ˆÚ]Ù\È\Ý[™ÝZ\Ú[H\Â‹ËÈHØ[\‹\Ý\YYÙ\ÜÚ[ÛˆÛ˜\ÚÝ	ÜÈ\]Y]ˆHÙ[Z[™[H™]Â‹ËÈØ[Û›H^\ÝÈ™XØ]\ÙHÛÛY][™ÈÝXÚYHÙ\ÜÚ[ÛˆY\ˆB‹ËÈÚ[›™\‰ÜÈ˜[œÚ][ÛˆÛÛ[Z]Y
+H™]È\›ˆÝ\[™ËØ[˜Ù[][Û‚‹ËÈ™XÛÛ˜Ú[X][Û‹‹‹ŠKÚXÚ[\È\]Y]\ÝHÙ[™\˜][ÛˆB‹ËÈÚ[›™\ˆ™XÛÜ™YˆH\XØ]H™Y[]™\žHØ\œšY\ÈHØ[YH
+Üˆ[‚‹ËÈÛ\ŠHÛ˜\ÚÝ]Ø\ÈÛÛœÝXÝYœ›ÛH™Y›Ü™H]ÛÛ[Z]ÛÈ]Â‹ËÈ\]Y]\È›ÝÝšXÝH™]Ù\‹[™]\È™Z™XÝY\™H[œÝXYÙ‚‹ËÈ™Z[™È]˜[X]YYØZ[œÝHÝ\HÚ[›™\ˆ[™XYH[Ý™YË‚™[˜È
+È
+”Ù\šXÙJHXÜ]Z\™U\›ÛÛ\][ÛÜš]XØ[ÙXÝ[ÛŠ‚XÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹ØœÙ\™Y\ÚÈ
+›[Ù[Ë•\ÚËŠH
+[›ØÚÈ[˜Ê
+Kœ™\Ú
+›[Ù[Ë•\ÚË›ØÙYY›ÛÛ
+HÂ‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\™]\›ˆ[˜Ê
+HßKØœÙ\™Y\ÚËYB‚_B‚][›ØÚËÛÛ[™YHË˜XÜ]Z\™U\›ÛÛ\][Û“ØÚÊÙ\ÜÚ[Û‹’Q
+B‚ZYˆÛÛ[™YÂ‚B\™]\›ˆ[›ØÚËØœÙ\™Y\ÚË˜[ÙB‚_B‚ZYˆ\ÝÛÛœÝ[YYÚÈHË\›ÛÛ\][ÛÛÛœÝ[YYÙ[™\˜][Û‹“ØY
+Ù\ÜÚ[Û‹’Q
+NÈÚÈÂ‚BZYˆ\Ù\ÜÚ[Û‹•\]Y]Y\Š\ÝÛÛœÝ[YYŠ[YK•[YJJHÂ‚BB\™]\›ˆ[›ØÚËØœÙ\™Y\ÚË˜[ÙB‚B_B‚_B‚XÝ\œ™[\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚BKËÈ™\ÝYY™›Ü™KXÚXÚÎˆ˜[˜XÚÈÈH[™XYK]˜[Y]YÛ˜\ÚÝ‚BKËÈ˜]\ˆ[ˆ˜Z[HØ[]ÝXØÙYYY]Èš[X\žH™XY‚‚B\Ë\›ÛÛ\][ÛÛÛœÝ[YYÙ[™\˜][Û‹”ÝÜ™JÙ\ÜÚ[Û‹’QÙ\ÜÚ[Û‹•\]Y]
+B‚B\™]\›ˆ[›ØÚËØœÙ\™Y\ÚËYB‚_B‚ZYˆÝ\œ™[•ÛÜšÙ›ÝÔÝ\QOHØœÙ\™Y\ÚË•ÛÜšÙ›ÝÔÝ\QÂ‚B\™]\›ˆ[›ØÚËÝ\œ™[˜[ÙB‚_B‚\Ë\›ÛÛ\][ÛÛÛœÝ[YYÙ[™\˜][Û‹”ÝÜ™JÙ\ÜÚ[Û‹’QÙ\ÜÚ[Û‹•\]Y]
+B‚\™]\›ˆ[›ØÚËÝ\œ™[YBŸB‚™[˜È
+È
+”Ù\šXÙJH™[X\ÙU\›ÛÛ\][Û‘Ù[™\˜][Û‘›ÜÛÛ\][ÛŠÝÛÛ^ÛÛ^\ÚÒQÝ\QÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠHÂ‚ZYˆÙ\ÜÚ[ÛˆOHš[Â‚B\™]\›‚‚_B‚ZYˆËÚÈH[Ù[Ë•ÛÜšÙ›ÝÔÝ\ÛÛ\][Û‘ÝX\™œ›ÛPÛÛ^
+Ý\ÚÒQÝ\Q
+NÈ[ÚÈÂ‚B\™]\›‚‚_B‚KËÈÛ›H™]Ú[™HÙ[™\˜][Ûˆ\È^XÝÛÛ\][Ûˆ][\ÛÛœÝ[YYˆH™]Ù\‚‚KËÈÙ\ÜÚ[ÛˆÜš]HÙY\È]ÈÝÛˆÙ[™\˜][Ûˆ[™™[XZ[œÈY\XØ]Y‚‚\Ë\›ÛÛ\][ÛÛÛœÝ[YYÙ[™\˜][Û‹ÛÛ\\™P[™[]JÙ\ÜÚ[Û‹’QÙ\ÜÚ[Û‹•\]Y]
+BŸB‚™[˜È
+È
+”Ù\šXÙJH™\\™Q[™Ú[™U\›ÛÛ\][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚XØ]\ÙH\›ÛÛ\][ÛØ]\ÙKŠH
+
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\›ÛÛ
+HÂ‚ZYˆËœÚÝ[ÚÚ\[™Ú[™U\›ÛÛ\][ÛŠÝ\ÚÒQ\ÚËÙ\ÜÚ[Û‹Ø]\ÙJHÂ‚B\™]\›ˆš[˜[ÙB‚_B‚‚KËÈQˆMH8 %^XÚ]ÛÛ\][ÛˆÚYÛ˜[Ø][™ËˆÝ\ÈX\šÙY‚KËÈ]]×ØY˜[˜ÙWÜ™\]Z\™\×ÜÚYÛ˜[]YXÛ›H˜[œÚ][ÛˆÚ[ˆHYÙ[‚KËÈ
+ÜˆHX[X[˜[˜XÚÈ]ÛŠH\ÈÜš][ˆH[™[™È˜YÈ[žK‚‚KËÈÛˆØ]KY˜Z[ÙHÙ]HÙ\ÜÚ[ÛˆÈÐRUS‘×Ñ“Ô—ÒS”U[™˜Z[8 %‚KËÈZ]\ˆH\Ù\ˆ™\Y\È
+ÛX\š[™ÈH˜YÊHÜˆH]\‚‚KËÈÝ\ØÛÛ\]WÚØ[™]ˆØ[šYÙÙ\œÈHÝ][Ù‹X˜[™ÝXœØÜšX™\‹‚‚KËÂ‚KËÈ˜Z[ÛÜÙYÛˆÝ\[ØY\œ›ÜœÎˆHZ\ÜÚ[™ËØœ›ÚÙ[ˆÝ\™XÛÜ™]\Ý‚KËÈ›ÝÚ[[Hž\\ÜÈHØ]H
+ÚXÚÛÝ[]HÚYÛ˜[\™\]Z\™YÝ\‚KËÈ]]ËXY˜[˜ÙHÚ[™]™\ˆHØY\ˆXØÝ\ÊKˆ›ØÚÈH˜[œÚ][Ûˆ[™‚KËÈ]H™^\›ˆ™KY]˜[X]HY\ˆH[™\›Z[™È\œ›ÜˆÛX\œË‚‚XÝ\œ™[Ý\Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+Ý\ÚË•ÛÜšÙ›ÝÔÝ\Q
+B‚ZYˆÝ\\œˆOHš[Ý\œ™[Ý\OHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š›Û—Ý\›—ØÛÛ\]Nˆ˜Z[YÈØYÝ\œ™[Ý\›ÜˆÚYÛ˜[Ø][™Ë›ØÚÚ[™È˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹\ÚË•ÛÜšÙ›ÝÔÝ\Q
+K‚BB^˜\‘\œ›ÜŠÝ\\œŠJB‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆš[˜[ÙB‚_B‚ZYˆË\›ÛÛ\]P›ØÚÙYžU\Ù\’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠHÂ‚B\™]\›ˆÝ\œ™[Ý\˜[ÙB‚_B‚ZYˆØ]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][Ûˆ	‰ˆXÝ\œ™[Ý\Ø[˜Ù[šYÙÙ\œÕ\›ÛÛ\]HÂ‚B\Ë›ÙÙÙ\‹‘XYÊ\Ù\ˆØ[˜Ù[][ÛˆÛÛ\][Ûˆ\È\ØX›Y›ÜˆÝ\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\œ™[Ý\’Q
+JB‚B\™]\›ˆÝ\œ™[Ý\˜[ÙB‚_B‚\™]\›ˆÝ\œ™[Ý\Ë˜[ÝÑ[™Ú[™TÚYÛ˜[ÛÛ\][ÛŠÝ\ÚÒQ\ÚËÙ\ÜÚ[Û‹Ý\œ™[Ý\Ø]\ÙJBŸB‚™[˜È
+È
+”Ù\šXÙJHÚÝ[ÚÚ\[™Ú[™U\›ÛÛ\][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚XØ]\ÙH\›ÛÛ\][ÛØ]\ÙKŠH›ÛÛÂ‚ZYˆÙ\ÜÚ[ÛˆOHš[Ù\ÜÚ[Û‹’QOHˆˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[Â‚B\™]\›ˆYB‚_B‚ZYˆ\ÚË•ÛÜšÙ›ÝÔÝ\QOHˆˆÂ‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆYB‚_B‚KËÈÚÚ\ÛÜšÙ›ÝÈÝ\XÝ[ÛœÈ›Üˆ\[Y\˜[\ÚÜÈ
+]ZXÚÈÚ]
+HH^H]™H›ÈÛÜšÙ›ÝË‚‚KËÈ^XÚ]\Ù\ˆØ[˜Ù[][Ûˆ[ÛÈ^ÛY\ÈÙ™šXÙH[™\˜Ú]™Y\ÚÜÎˆZ\‚‚KËÈY™XÞXÛH\ÈÝÛ™YžHZ\ˆØÚY[\‹Ø\˜Ú]™H]›ÝØ[˜˜[ˆÛÛ\][Û‹‚‚ZYˆ\ÚË’\Ñ\[Y\˜[
+Ø]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][Ûˆ	‰ˆ
+\ÚË’\Ñœ›ÛSÙ™šXÙH\ÚÐ\˜Ú]™Y
+\ÚÊJJHÂ‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆYB‚_B‚\™]\›ˆ˜[ÙBŸB‚™[˜È
+È
+”Ù\šXÙJH[ÝÑ[™Ú[™TÚYÛ˜[ÛÛ\][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚XÝ\œ™[Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚XØ]\ÙH\›ÛÛ\][ÛØ]\ÙKŠH›ÛÛÂ‚ZYˆØ]\ÙHOH\›ÛÛ\][ÛØ]\ÙU\Ù\Ø[˜Ù[][ÛˆXÝ\œ™[Ý\]]ÐY˜[˜ÙT™\]Z\™\ÔÚYÛ˜[Â‚B\™]\›ˆYB‚_B‚\ÚYÛ˜[\ÈHË›X]Ú[™ÔÝ\ÛÛ\][Û”ÚYÛ˜[
+Ý\ÚÒQÝ\œ™[Ý\’QÙ\ÜÚ[ÛŠB‚ZYˆZ\ÈÂ‚B\Ë›ÙÙÙ\‹‘XYÊ›Û—Ý\›—ØÛÛ\]HØ]YÛˆ^XÚ]ÚYÛ˜[
+›Û™H™XÙZ]™YY]
+H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\œ™[Ý\’Q
+JB‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆËÛÜšÙ›ÝÑ[žT›Û\[™[™Ñ›Ü”Ý\
+Ý\ÚËÝ\œ™[Ý\’Q
+HÂ‚B\Ë›ÙÙÙ\‹’[™›Ê›Û—Ý\›—ØÛÛ\]HØ]YÛˆ[™[]™\™YÝ\Y[žH›Û\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\œ™[Ý\’Q
+JB‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆ˜[ÙB‚_B‚\Ë›ÙÙÙ\‹’[™›Ê›Û—Ý\›—ØÛÛ\]HÛÛœÝ[Z[™È^XÚ]ÚYÛ˜[‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚B^˜\”Ýš[™ÊœÝ\ÚY‹Ý\œ™[Ý\’Q
+K‚B^˜\”Ýš[™ÊœÛÝ\˜ÙH‹ÚYÛ˜[”ÛÝ\˜ÙJJB‚KËÈ˜YÈ\ÈÛÛœÝ[YYÛ˜ÙHH˜[œÚ][Ûˆ^XÝ]\È
+[‚‚KËÈ\Q[™Ú[™U˜[œÚ][Û‰ÜÈÝ[\
+ÈÛX\ŠKÛÈÛ‰ÝÛX\ˆ\™H8 %‚KËÈÝ\Ú\ÙHH˜Z[Y˜[œÚ][ÛˆÛÝ[ÜÙHHÚYÛ˜[‚‚\™]\›ˆYBŸB‚‹ËÈÛÜšÙ›ÝÑ[žT›Û\[™[™Ñ›Ü”Ý\ÛÈHÚYÛ˜[Ø]HÚ[HHÝ\œ™[‹ËÈ[žIÜÈ›Û\\È˜[Y[˜]˜Z[X›KÜˆ[œ™XYX›KˆXœÙ[[˜›Ý[™[™‹ËÈÝ\\œÙYY›Û\ÈÈ›ÝÛHØ]K‚™[˜È
+È
+”Ù\šXÙJHÛÜšÙ›ÝÑ[žT›Û\[™[™Ñ›Ü”Ý\
+‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ý\QÝš[™ËŠH›ÛÛÂ‚ZYˆ\ÚÈOHš[Ý\QOHˆˆ\ÚË•ÛÜšÙ›ÝÔÝ\QOHÝ\QÂ‚B\™]\›ˆ˜[ÙB‚_B‚YY™\œ˜[ÚËY™\œ˜[\œˆHËœ[™[™ÔÝ\[žQY™\œ˜[
+Ý\ÚÊB‚ZYˆY™\œ˜[\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š›Û—Ý\›—ØÛÛ\]HØ]YÛˆ[œ™XYX›HÝ\Y[žH›Û\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚË’Q
+K‚BB^˜\”Ýš[™ÊœÝ\ÚY‹Ý\Q
+K‚BB^˜\‘\œ›ÜŠY™\œ˜[\œŠJB‚B\™]\›ˆYB‚_B‚ZYˆ[ÚÈZ\ÔÝ\[žT›Û\Ú[™
+Y™\œ˜[’Ú[™
+HÂ‚B\™]\›ˆ˜[ÙB‚_B‚]\™Ù]ÔÝ\š[™[™Ñ\œˆHÝ\[žPš[™[™Õ\™Ù]ÔÝ\
+Y™\œ˜[Ý\Q
+B‚ZYˆš[™[™Ñ\œˆOHš[Â‚B\™]\›ˆYB‚_B‚ZYˆ]\™Ù]ÔÝ\Â‚B\™]\›ˆ˜[ÙB‚_B‚Y\ÜÜÚ][Û‹Ë˜[Y][Û‘\œˆHË˜[Y]PÙZ[[™Ñ[žJÝ\ÚËY™\œ˜[
+B‚ZYˆ˜[Y][Û‘\œˆOHš[Â‚B\™]\›ˆYB‚_B‚\™]\›ˆ\ÜÜÚ][ÛˆOHÙZ[[™Ñ[žU˜[Y\ÜÜÚ][ÛˆOHÙZ[[™Ñ[žU[˜]˜Z[X›BŸB‚‹ËÈ[™[™ÔÝ\[žQY™\œ˜[\Ý[™ÝZ\Ú\È[ˆXœÙ[ÙZ[[™È™XÛÜ™œ›ÛHB‹ËÈ˜Z[Y™XYˆHØ[\ˆÙ\\˜][H˜[Y]\ÈH][˜ÚÚ[™[™š[™[™Ë‚™[˜È
+È
+”Ù\šXÙJH[™[™ÔÝ\[žQY™\œ˜[
+‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚËŠH
+[Ù[ËÙZ[[™ÑY™\œ˜[›ÛÛ\œ›ÜŠHÂ‚\˜]ËË\œˆHËœ™\Ë‘Ù]\ÚÑY™\œ™Y][˜Ú
+Ý\ÚË’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ[Ù[ËÙZ[[™ÑY™\œ˜[ßK˜[ÙK\œ‚‚_B‚ZYˆ˜]ÈOHš[Â‚B\™]\›ˆ[Ù[ËÙZ[[™ÑY™\œ˜[ßK˜[ÙKš[‚_B‚ZYˆÙZ[[™Ñ›YË\ÐÙZ[[™Ñ›YÈH˜]ÖÛ[Ù[ËÙZ[[™ÑY™\œ™YÙ^WNÈZ\ÐÙZ[[™Ñ›YÈÙZ[[™Ñ›YÈOHYHÂ‚B\™]\›ˆ[Ù[ËÙZ[[™ÑY™\œ˜[ßK˜[ÙKš[‚_B‚YY™\œ˜[ÈH[Ù[Ë”™XYÙZ[[™ÑY™\œ˜[
+˜]ÊB‚\™]\›ˆY™\œ˜[YKš[ŸB‚‹ËÈ\ÔÝ\[žT›Û\Ú[™™\ÜÈÚ]\ˆÚ[™\ÈÛ™HÙˆHY™\œ™Y][˜Ú\Â‹ËÈ]Ø\œšY\ÈHÛÜšÙ›ÝÈÝ\	ÜÈÝÛˆ[žH›Û\‚™[˜È\ÔÝ\[žT›Û\Ú[™
+Ú[™[Ù[ËÙZ[[™Ó][˜ÚÚ[™
+H›ÛÛÂ‚\™]\›ˆÚ[™OH[Ù[ËÙZ[[™Ó][˜Ú›Û\[œÝ\™H‚BZÚ[™OH[Ù[ËÙZ[[™Ó][˜ÚÛÜšÙ›ÝÔÝ\[œÝ\™BŸB‚‹ËÈÝ\[žPš[™[™Õ\™Ù]ÔÝ\™\ÜÈÚ]\ˆY™\œ˜[Ø\œšY\ÈH˜[Y‹ËÈÛÜšÙ›ÝËY[žHš[™[™ÈY™\ÜÙYÈÝ\Q‚™[˜ÈÝ\[žPš[™[™Õ\™Ù]ÔÝ\
+Y™\œ˜[[Ù[ËÙZ[[™ÑY™\œ˜[Ý\QÝš[™ÊH
+›ÛÛ\œ›ÜŠHÂ‚Xš[™[™Ë™\Ù[\œˆH[Ù[Ë”™XYÙZ[[™ÕÛÜšÙ›ÝÑ[žPš[™[™ÊY™\œ˜[”^[ØY
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙK\œ‚‚_B‚\™]\›ˆ™\Ù[	‰ˆš[™[™Ë‘\Ý[˜][Û”Ý\QOHÝ\Qš[ŸB‚‹ËÈ˜[œÚ][Û“Y™XÞXÛS[ÙHY[YšY\ÈHØ[\‹[ÝÛ™Y\ÙˆH˜[œÚ][Û‹‚‹ËÈÝX\™YXÚ\Ú[ÛœÈ\ÙHHÙ\ÜÚ[Û‹Z[™\[™[[ÙH™XØ]\ÙHHÙ\ÜÚ[Ûˆ\ÜÙY‹ËÈžHH[™Ú[™H\ÈHXÚY\‰ÜÈÙ\ÜÚ[Û‹›ÝH\ÜÚYÛ™YIÜÈ\Ý[˜][Û‚‹ËÈÙ\ÜÚ[Û‹ˆÙY\[™È\È\Ý[˜Ý[Ûˆ^XÚ]™]™[ÈHÛ—Ý\›—ÜÝ\‹ËÈY™XÞXÛHœ›ÛH™Z[™È™]\ÙY›Üˆ][Ü[H˜[œÚ][ÛœÈžHXØÚY[‚\H˜[œÚ][Û“Y™XÞXÛS[ÙHZ[‚˜ÛÛœÝ
+‚]˜[œÚ][Û“Y™XÞXÛUÚ]Û‘[\ˆ˜[œÚ][Û“Y™XÞXÛS[ÙHH[ÝB‚]˜[œÚ][Û“Y™XÞXÛSÛ•\›”Ý\‚]˜[œÚ][Û“Y™XÞXÛQÝX\™YXÚ\Ú[Û‚ŠB‚‹ËÈ\QÝX\™Y˜[œÚ][Û“Y™XÞXÛH\ÈHÙ\šXÙK[ÝÛ™YY™XÞXÛHœšYÙH›Ü‚‹ËÈ][Ü[H™KY]˜[X][Û‹ˆH[™Ú[™HÝ[Ù[XÝÈH\™Ù][™ÝÛœÈHÐTË‹ËÈ]˜[œÚ][Ûˆ\ÝÜžH[™\ÚË[]™[\›Z[˜[[™[™ÈÝ^H[ˆB‹ËÈÜ˜Ú\Ý˜]Üˆ]ˆHXÚY\ˆÙ\ÜÚ[Ûˆ\È›ÝÚ[™ÙY‚‹ËÂ‹ËÈÙ\ÜÚ[Û‹\Ú\YÛ—Ù[\ˆÛÜšÈ\È[X™\˜][H“ÕšYÙÙ\™Y\™N‚‹ËÈÙ\ÜÚ[Û’Q\ÈHXÚY\‰ÜÈÙ\ÜÚ[Ûˆ
+™]šY]Ù\‹Ø\›Ý™\ŠK›ÝH\ÚÉÜÂ‹ËÈ\ÜÚYÛ™YKÛÈ\Ü]Ú[™ÈÛ—Ù[\ˆÛÝ[[™]]×ÜÝ\ØYÙ[	ÜÈÙ\ÜÚ[Û‚‹ËÈÛÛ[X][Ûˆ]Ø[YHXÚY\ˆÙ\ÜÚ[Û‹ˆÙ™šXÙIÜÈ™XXÝ]š]B‹ËÈ
+Ù™šXÙKÙ\Ú›Ø\™œ[”™XXÝ]š]Q›Ü‘XÚ\Ú[ÛŠH\ÈÚ]ØZÙ\ÈH\ÜÚYÛ™YK‚‹ËÈ[™Ú[™K[ÝÛ™YÛ—Ù[\ˆXÝ[ÛœÈ
+ÛX\—ÙXÚ\Ú[ÛœË[œÝ\™WÜ\XÚ\[ÜÙX]‹ËÈ]Y]YWÜ[—Ù›Ü—ÙXXÚÜ\XÚ\[
+H\™H[˜Y™™XÝY8 %^H[ˆ[˜ÛÛ™][Û˜[B‹ËÈšXHHÐTÈÛÛ[Z]	ÜÈ\Ü]ÚÝ\[žHØ[™[ÝË‚™[˜È
+È
+”Ù\šXÙJH\QÝX\™Y˜[œÚ][Û“Y™XÞXÛJ‚XÝÛÛ^ÛÛ^\ÚÒQÙ\ÜÚ[Û’Qœ›ÛTÝ\QÔÝ\QÝš[™ËšYÙÙ\ˆ[™Ú[™K•šYÙÙ\‹ŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆËÛÜšÙ›ÝÔÝÜ™HOHš[Â‚B\™]\›ˆ˜[ÙK\œ›ÜœË“™]ÊÛÜšÙ›ÝÈÝÜ™H\È›Ý[š]X[^™YŠB‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™Š›ØY\ÚÈ›ÜˆÝX\™Y˜[œÚ][ÛˆY™XÞXÛNˆ	]È‹\œŠB‚_B‚\Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û’Q
+B‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™Š›ØYÙ\ÜÚ[Ûˆ›ÜˆÝX\™Y˜[œÚ][ÛˆY™XÞXÛNˆ	]È‹\œŠB‚_B‚‚XØ\Ð][\YH˜[ÙB‚XØ\Ð\YYH˜[ÙB‚]˜\ˆÛÛ[Z]\œˆ\œ›Ü‚‚[Y™XÞXÛP\YYHË˜\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z]™\Ý[[ÙJ‚BXÝ‚B]\ÚÒQ‚B\Ù\ÜÚ[Û‹‚BY[™Ú[™K’[™T™\Ý[Õ˜[œÚ][Û™YˆYKœ›ÛTÝ\Qˆœ›ÛTÝ\QÔÝ\QˆÔÝ\QK‚B]šYÙÙ\‹‚B]\ÚË‘\ØÜš\[Û‹‚B]˜[œÚ][Û“Y™XÞXÛQÝX\™YXÚ\Ú[Û‹‚BY[˜ÊÛÛ[Z]ÝÛÛ^ÛÛ^
+H
+ÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[\œ›ÜŠHÂ‚BBXØ\Ð][\YHYB‚BB]˜[œÚ][ÛÝHÛÛ[Z]Ý‚BBZYˆ\Ý\[[Y]žK’\ÕšYÙÙ\Š˜[œÚ][ÛÝ
+HÂ‚BBB]˜[œÚ][ÛÝH[™Ú[™U˜[œÚ][Û]šX][ÛŠ˜[œÚ][ÛÝÙ\ÜÚ[Û’QšYÙÙ\ŠB‚BB_B‚BBXÛÛ[Z]Y\ÚËÛÛÜšÙ›ÝÒQÛÝ]K\YYÚ\[Z]\œˆHËÛÜšÙ›ÝÔÝÜ™K˜\U˜[œÚ][Û’Y]Ý\˜]Ê‚BBB]˜[œÚ][ÛÝ\ÚÒQœ›ÛTÝ\QÔÝ\Q‚BBJB‚BBZYˆ\œˆOHš[Â‚BBBXÛÛ[Z]\œˆH\œ‚‚BBB\™]\›ˆÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[ßK\œ‚‚BB_B‚BBZYˆX\YYÂ‚BBB\™]\›ˆÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[ßKš[‚BB_B‚BBXØ\Ð\YYHYB‚BB\Ë˜ÛX\“ÝÑ\ÚÔ™\Ý[YQ›Ü•\ÚÔÝ\
+Ý\ÚÒQœ›ÛTÝ\Q
+B‚BBKËÈH˜]ÈÐTÈÛÛ[Z][[[Û˜[H\È›ÈÚYHY™™XÝËˆHÚ\™Y‚BBKËÈY™XÞXÛH[\ˆ\™›Ü›\ÈH™[XZ[š[™È\ÚË[]™[ÛÜšÈ™[ÝË‚‚BB\ËœX›\Ú\ÚÕ\]Y
+ÝÛÛ[Z]Y\ÚËÛÛÜšÙ›ÝÒQ
+B‚BB\ËÛÜšÙ›ÝÔÝÜ™KœX›\ÚÛÛ[Z]YÛÛ\][ÛŠÝÛÛ[Z]Y\ÚËÛÝ]JB‚BB\ËÛÜšÙ›ÝÔÝÜ™Kœ[™^\ÚÓÛ•˜XØ]JÝœ›ÛTÝ\Q\ÚÒQ
+B‚BB\™]\›ˆÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[Â‚BBBP\YYˆYK‚BBBPYZ\ÜÚ[Û’Û›ÝÛŽˆYK‚BBBUÒTYZ]YˆÛÛ[Z]Y\ÚË”]Y]YY›Ü”Ý\QOHÔÝ\QÛÛ[Z]Y\ÚË•ÒTYZ]Y‚BBBUÒT[Z]ˆÚ\[Z]‚BB_Kš[‚B_K‚B[š[‚JB‚ZYˆÛÛ[Z]\œˆOHš[Â‚B\™]\›ˆ˜[ÙK›]‘\œ›Ü™Š˜ÛÛ[Z]ÝX\™Y˜[œÚ][ÛŽˆ	]È‹ÛÛ[Z]\œŠB‚_B‚ZYˆY™XÞXÛP\YYØ\Ð\YYÂ‚B\™]\›ˆYKš[‚_B‚ZYˆØ\Ð][\YÂ‚BKËÈH˜[ÙHÐTÈ\È[ˆ^XÝYÛÛ˜Ý\œ™[™KY]˜[X][ÛˆÝ]ÛÛYK‚‚B\™]\›ˆ˜[ÙKš[‚_B‚\™]\›ˆ˜[ÙK\œ›ÜœË“™]Ê™ÝX\™Y˜[œÚ][ÛˆY™XÞXÛHY›Ý\HŠBŸB‚‹ËÈ\Q[™Ú[™U˜[œÚ][Ûˆ\ÈHYØXÞHÜ˜\\ˆ›ÜˆÙ\ÜÚ[Û‹[ÜšYÚ[˜]Y‹ËÈ˜[œÚ][ÛœËˆÝX\™YXÚ\Ú[ÛœÈ]\Ý\ÙH\Q[™Ú[™U˜[œÚ][Û•Ú][ÙHÛÂ‹ËÈ^HØ[››Ý™HZ\ÝZÙ[ˆ›Üˆ[ˆÛ—Ý\›—ÜÝ\˜[œÚ][Û‹‚™[˜È
+È
+”Ù\šXÙJH\Q[™Ú[™U˜[œÚ][ÛŠ‚XÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[šYÙÙ\ˆ[™Ú[™K•šYÙÙ\‹\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚]šYÙÙ\“Û‘[\ˆ›ÛÛŠH›ÛÛÂ‚[[ÙHH˜[œÚ][Û“Y™XÞXÛSÛ•\›”Ý\‚ZYˆšYÙÙ\“Û‘[\ˆÂ‚B[[ÙHH˜[œÚ][Û“Y™XÞXÛUÚ]Û‘[\‚‚_B‚\™]\›ˆË˜\Q[™Ú[™U˜[œÚ][Û•Ú][ÙJÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[šYÙÙ\‹\ÚÑ\ØÜš\[Û‹[ÙJBŸB‚‹ËÈ\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z]™\Ù\™\ÈHYØXÞH[\ˆÛÛ˜XÝ›Ü‚‹ËÈÙ\ÜÚ[Û‹[ÜšYÚ[˜]Y˜[œÚ][ÛœËˆÝX\™YXÚ\Ú[ÛœÈ\ÙHH^XÚ][ÙB‹ËÈ˜\šX[ÛÈ^HØ[››Ý™HZ\ÝZÙ[ˆ›ÜˆÛ—Ý\›—ÜÝ\‚™[˜È
+È
+”Ù\šXÙJH\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z]
+‚XÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[šYÙÙ\ˆ[™Ú[™K•šYÙÙ\‹\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚]šYÙÙ\“Û‘[\ˆ›ÛÛÛÛ[Z][˜ÊÛÛ^ÛÛ^
+H
+›ÛÛ\œ›ÜŠKŠH›ÛÛÂ‚[[ÙHH˜[œÚ][Û“Y™XÞXÛSÛ•\›”Ý\‚ZYˆšYÙÙ\“Û‘[\ˆÂ‚B[[ÙHH˜[œÚ][Û“Y™XÞXÛUÚ]Û‘[\‚‚_B‚\™]\›ˆË˜\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z][ÙJÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[šYÙÙ\‹\ÚÑ\ØÜš\[Û‹[ÙKÛÛ[Z]
+BŸB‚‹ËÈ\Q[™Ú[™U˜[œÚ][Û•Ú][ÙH\Y\È[ˆ[™Ú[™KY]˜[X]Y˜[œÚ][ÛˆÚ]‹ËÈ[ˆ^XÚ]Y™XÞXÛH[ÙNˆÛ—Ù^]ˆ˜[œÚ][Û‹]H]Ú\Ë[™‹ËÈÜ[Û˜[Û—Ù[\ˆ›ØÙ\ÜÚ[™Ëˆ™]\›œÈYHYˆH˜[œÚ][ÛˆØ\È\YY‚™[˜È
+È
+”Ù\šXÙJH\Q[™Ú[™U˜[œÚ][Û•Ú][ÙJ‚XÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[šYÙÙ\ˆ[™Ú[™K•šYÙÙ\‹\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚[[ÙH˜[œÚ][Û“Y™XÞXÛS[ÙKŠH›ÛÛÂ‚\™]\›ˆË˜\Q[™Ú[™U˜[œÚ][Û•Ú][ÙP[™Û‘[\ÛÛ\][ÛŠ‚BXÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[šYÙÙ\‹\ÚÑ\ØÜš\[Û‹[ÙKš[‚JBŸB‚™[˜È
+È
+”Ù\šXÙJH\Q[™Ú[™U˜[œÚ][Û•Ú][ÙP[™Û‘[\ÛÛ\][ÛŠ‚XÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[šYÙÙ\ˆ[™Ú[™K•šYÙÙ\‹\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚[[ÙH˜[œÚ][Û“Y™XÞXÛS[ÙKÛ‘[\ÛÛ\]H[˜Ê›ÛÛ
+KŠH›ÛÛÂ‚\™]\›ˆË˜\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z]™\Ý[[ÙJÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[šYÙÙ\‹\ÚÑ\ØÜš\[Û‹[ÙK‚BY[˜ÊÛÛ[Z]ÝÛÛ^ÛÛ^
+H
+ÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[\œ›ÜŠHÂ‚BB\™]\›ˆËÛÜšÙ›ÝÔÝÜ™K˜\U˜[œÚ][Û”™\Ü[™Ð\YY
+ÛÛ[Z]Ý\ÚÒQÙ\ÜÚ[Û‹’Q™\Ý[‘œ›ÛTÝ\Q™\Ý[•ÔÝ\QšYÙÙ\ŠB‚B_KÛ‘[\ÛÛ\]JBŸB‚™[˜È
+È
+”Ù\šXÙJH™XÛÝ™\ÛÛ\]Y\›Y\•ÛÜšÙ›ÝÔ™Y›YÚ˜Z[\™J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[ŠHÂ‚ZYˆÙ\ÜÚ[ÛˆOHš[\™\Ý[•˜[œÚ][Û™YË\›”Ù\šXÙHOHš[‚BH]ÛÜšÙ›ÝÔ›Ùš[TÝÚ]ÚÝX\™\Ò[
+ÝÙ\ÜÚ[Û‹’Q
+HÂ‚B\™]\›‚‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š˜ÛÝ[›Ý™\šYžHÛÜšÙ›ÝÈÛÝ\˜ÙHY\ˆÛÛ\][Ûˆ™Y›YÚ˜Z[\™H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆ\ÚÈOHš[\ÚË•ÛÜšÙ›ÝÔÝ\QOH™\Ý[‘œ›ÛTÝ\QÂ‚B\™]\›‚‚_B‚XÝ\œ™[Ù\ÜÚ[Û‹\œˆHËœ™\Ë‘Ù]\ÚÔÙ\ÜÚ[ÛŠÝÙ\ÜÚ[Û‹’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š˜ÛÝ[›Ý™[ØYÙ\ÜÚ[ÛˆY\ˆÛÛ\][Ûˆ™Y›YÚ˜Z[\™H‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆÝ\œ™[Ù\ÜÚ[ÛˆOHš[Ý\œ™[Ù\ÜÚ[Û‹•\ÚÒQOH\ÚÒQ‚BXÝ\œ™[Ù\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]T[›š[™ÈÂ‚B\™]\›‚‚_B‚XXÝ]™U\›’Q\œˆHËœYZÐXÝ]™U\›’Q
+ÝÝ\œ™[Ù\ÜÚ[Û‹’Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š˜ÛÝ[›ÝÚXÚÈXÝ]™H\›ˆY\ˆÛÛ\][Ûˆ™Y›YÚ˜Z[\™NÈÚÚ\[™È™XÛÝ™\žH‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ý\œ™[Ù\ÜÚ[Û‹’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›‚‚_B‚ZYˆXÝ]™U\›’QOHˆˆÂ‚B\™]\›‚‚_B‚\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹’QÝ\œ™[Ù\ÜÚ[ÛŠB‚KËÈX\›HÙ]Y\Ý]HÛÛ™\™Ù[˜ÙHX^H[™XYH]™H[Ý™YHÙ\ÜÚ[ÛˆÂ‚KËÈÐRUS‘ËÚXÚXZÙ\ÈH[\ˆX›Ý™HH›Ë[Üˆ™XÛÛ˜Ú[H‘U’QUÈ\™HÛÂ‚KËÈH˜Z[YÛÜšÙ›ÝÈ™Y›YÚØ[››ÝX]™H[ˆYH\ÚÈS—Ô“ÑÔ‘TÔË‚‚\ËÜš]U\ÚÔ™]šY]ÔÝ]JÝ\ÚÒQÝ\œ™[Ù\ÜÚ[Û‹’Q
+BŸB‚‹ËÈ\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z][ÙHY\È›ÛÛ[Û›HÛÛ[Z]Ø[˜XÚÜÈÈB‹ËÈÚ\™Y˜[œÚ][ÛˆY™XÞXÛK‚™[˜È
+È
+”Ù\šXÙJH\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z][ÙJ‚XÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[šYÙÙ\ˆ[™Ú[™K•šYÙÙ\‹\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚[[ÙH˜[œÚ][Û“Y™XÞXÛS[ÙKÛÛ[Z][˜ÊÛÛ^ÛÛ^
+H
+›ÛÛ\œ›ÜŠKŠH›ÛÛÂ‚\™]\›ˆË˜\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z]™\Ý[[ÙJÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[šYÙÙ\‹\ÚÑ\ØÜš\[Û‹[ÙK‚BY[˜ÊÛÛ[Z]ÝÛÛ^ÛÛ^
+H
+ÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[\œ›ÜŠHÂ‚BBX\YY\œˆHÛÛ[Z]
+ÛÛ[Z]Ý
+B‚BB\™]\›ˆÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[Ð\YYˆ\YYK\œ‚‚B_Kš[
+BŸB‚‹ËÈ\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z]™\Ý[[ÙHØ]\È\Ý[˜][ÛˆY™XÞXÛHÛÜšÂ‹ËÈÚ]HYZ\ÜÚ[ÛˆXÚ\Ú[Ûˆ™]\›™YžHHÛÛ[Z]Y˜[œÚ][Û‹‚‹ËÂ‹ËÛ›Û[˜ÞXÛÜÛØÛÙÛš][›[ˆËÈ\ÈÛÛÜ™[˜]\È[™\[™[˜[œÚ][ÛˆY™XÞXÛHÝYÙ\Ë‚™[˜È
+È
+”Ù\šXÙJH\Q[™Ú[™U˜[œÚ][Û•Ú]ÛÛ[Z]™\Ý[[ÙJ‚XÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[šYÙÙ\ˆ[™Ú[™K•šYÙÙ\‹\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚[[ÙH˜[œÚ][Û“Y™XÞXÛS[ÙKÛÛ[Z][˜ÊÛÛ^ÛÛ^
+H
+ÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[\œ›ÜŠK‚[Û‘[\ÛÛ\]H[˜Ê›ÛÛ
+KŠH›ÛÛÂ‚XÝHÚ]ÛÜšÙ›ÝÓY]PØXÚJÝ
+B‚\Ù\ÜÚ[Û“Y™XÞXÛHH[ÙHOH˜[œÚ][Û“Y™XÞXÛQÝX\™YXÚ\Ú[Û‚‚\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛˆH[˜Ê
+HÂ‚BZYˆ\Ù\ÜÚ[Û“Y™XÞXÛHÂ‚BB\™]\›‚‚B_B‚BZYˆšYÙÙ\ˆOH[™Ú[™K•šYÙÙ\“Û•\›”Ý\Â‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠ‚BBBXÝ‚BBB]\ÚÒQ‚BBB\Ù\ÜÚ[Û‹’Q‚BBB\Ëœ™\\™UÛÜšÙ›ÝÕ\›”Ý\Ù\ÜÚ[Û”Ý]JÝ\ÚÒQÙ\ÜÚ[Û‹’Q
+K‚BBJB‚BB\™]\›‚‚B_B‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚_B‚KËÈ˜[Y]HH\™Ù]Ý\^\ÝÈ‘Q“Ô‘H\œÚ\Ý[™ÈH˜[œÚ][Û‹‚‚KËÈ\È™]™[ÈH\ÚÈœ›ÛH™Z[™È[Ý™YÈ[ˆ[˜[YÝ\ÚY‚KËÈ
+K™Ë‹H[\]K[]™[[X\ÈZÙHœ™]šY]Èˆ]Ù\Û‰Ý™\ÛÛ™HÈH™X[URQ
+K‚‚]\™Ù]Ý\\œˆHËÛÜšÙ›ÝÔÝ\Ù]\‹‘Ù]Ý\
+Ý™\Ý[•ÔÝ\Q
+B‚ZYˆ\œˆOHš[Â‚B\Ë›X\šÔÝ\ÛÛ\][Û›ØÚÙY
+Ý\ÚÒQ™\Ý[‘œ›ÛTÝ\QÙ\ÜÚ[Û‹’Q[Ù[Ë”Ý\ÛÛ\][Û”™X\ÛÛ‘\Ý[˜][Û•[˜]˜Z[X›JB‚B\™XÛÜ™ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜŠÝ\œŠB‚B\Ë›ÙÙÙ\‹•Ø\›Š\™Ù]Ý\›Ý›Ý[™ÚÚ\[™È˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™ÊœÝ\ÚY‹™\Ý[•ÔÝ\Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛŠ
+B‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆÙ\ÜÚ[Û“Y™XÞXÛHÂ‚BZYˆ\œˆHËœ™Y›YÚÛÜšÙ›ÝÔÝ\Ü™Y[X[ÊÝ\ÚÒQÙ\ÜÚ[Û‹\™Ù]Ý\
+NÈ\œˆOHš[Â‚BB\Ë›X\šÔÝ\ÛÛ\][Û›ØÚÙY
+Ý\ÚÒQ™\Ý[‘œ›ÛTÝ\QÙ\ÜÚ[Û‹’Q[Ù[Ë”Ý\ÛÛ\][Û”™X\ÛÛ‘\Ý[˜][Û•[˜]˜Z[X›JB‚BB\™XÛÜ™ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜŠÝ\œŠB‚BB\Ë›ÙÙÙ\‹•Ø\›Š\™Ù]›Ùš[HÜ™Y[X[™Y›YÚ˜Z[YÚÚ\[™È˜[œÚ][Ûˆ‹‚BBB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BBB^˜\”Ýš[™ÊœÝ\ÚY‹™\Ý[•ÔÝ\Q
+K‚BBB^˜\‘\œ›ÜŠ\œŠJB‚BBZYˆšYÙÙ\ˆOH[™Ú[™K•šYÙÙ\“Û•\›ÛÛ\]HÂ‚BBB\Ëœ™XÛÝ™\ÛÛ\]Y\›Y\•ÛÜšÙ›ÝÔ™Y›YÚ˜Z[\™JÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[
+B‚BB_B‚BB\™]\›ˆ˜[ÙB‚B_B‚_B‚‚]\›Z[˜[\™Ù]HËÛÜšÙ›ÝÔÝ\\Õ\›Z[˜[
+Ý\™Ù]Ý\’Q
+B‚‚Yœ›ÛTÝ\\œˆHË›ØYÛÜšÙ›ÝÔÝ\›Ü“Y™XÞXÛJÝ™\Ý[‘œ›ÛTÝ\Q˜[œÚ][ÛˆÛÝ\˜ÙHŠB‚ZYˆ\œˆOHš[Â‚B\™XÛÜ™ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜŠÝ\œŠB‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈØYœ›ÛK\Ý\›ÜˆÛ—Ù^]‹‚BB^˜\”Ýš[™ÊœÝ\ÚY‹™\Ý[‘œ›ÛTÝ\Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛŠ
+B‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆÙ\ÜÚ[Û“Y™XÞXÛH	‰ˆ]\›Z[˜[\™Ù]Â‚B\Ëœ›ØÙ\ÜÓÛ‘^]
+Ý\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\
+B‚_B‚‚KËÈH™\Ý[Û\ˆ\ÈÛ›H]XÚYÚ[ˆ\È˜[œÚ][ÛˆÚ[XÝX[B‚KËÈšYÙÙ\ˆÛ—Ù[\ˆ
+šYÙÙ\“Û‘[\ŠH8 %[ˆÛ—Ý\›—ÜÝ\˜[œÚ][Ûˆ™]™\‚‚KËÈ™XXÚ\È][˜Ú›ØÙ\ÜÓÛ‘[\ˆ™[ÝË[™HÝX\™YXÚ\Ú[Ûˆ\È\Ü]ÚY‚KËÈ›ÝYÚH™\ÜÚ]ÜžIÜÈÙ\ÜÚ[Û‹Z[™\[™[Ý\Y[žH]‚‚]˜\ˆÝ\[žH
+œÝ\[žK[ØØ][Û”™\Ý[‚X\PÝHÝ‚ZYˆ[ÙHOH˜[œÚ][Û“Y™XÞXÛUÚ]Û‘[\ˆÂ‚B\Ý\[žHH	œÝ\[žK[ØØ][Û”™\Ý[ßB‚BX\PÝHÝ\[žK•Ú]™\Ý[Û\Š\PÝÝ\[žJB‚_B‚]˜\ˆÛÛœÝ[YYÚYÛ˜[
+›[Ù[Ë”[™[™ÔÝ\ÛÛ\][Û”ÚYÛ˜[‚ZYˆÙ\ÜÚ[Û“Y™XÞXÛH	‰ˆšYÙÙ\ˆOH[™Ú[™K•šYÙÙ\“Û•\›ÛÛ\]HÂ‚BZYˆÚYÛ˜[\ÈHË›X]Ú[™ÔÝ\ÛÛ\][Û”ÚYÛ˜[
+Ý\ÚÒQ™\Ý[‘œ›ÛTÝ\QÙ\ÜÚ[ÛŠNÈ\ÈÂ‚BBXÛÛœÝ[YYÚYÛ˜[HÚYÛ˜[‚B_B‚_B‚XÛÛ[Z]™\Ý[\œˆHÛÛ[Z]
+\PÝ
+B‚ZYˆ\œˆOHš[Â‚B\Ëœ™[X\ÙU\›ÛÛ\][Û‘Ù[™\˜][Û‘›ÜÛÛ\][ÛŠÝ\ÚÒQ™\Ý[‘œ›ÛTÝ\QÙ\ÜÚ[ÛŠB‚B\Ëœ™XÛÜ™ÛÛ\][Û‘Ø]T™Y\Ø[
+Ý\ÚÒQ™\Ý[‘œ›ÛTÝ\QÙ\ÜÚ[Û‹’Q\œŠB‚B\™XÛÜ™ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜŠÝ\œŠB‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠ™˜Z[YÈ\H[™Ú[™H˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛŠ
+B‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆXÛÛ[Z]™\Ý[\YYÂ‚B\Ëœ™[X\ÙU\›ÛÛ\][Û‘Ù[™\˜][Û‘›ÜÛÛ\][ÛŠÝ\ÚÒQ™\Ý[‘œ›ÛTÝ\QÙ\ÜÚ[ÛŠB‚B\™XÛÜ™ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜŠÝ\œ›ÜœË“™]ÊÛÜšÙ›ÝÈ˜[œÚ][ÛˆÛÛ[Z]Ø\È›Ý\YYŠJB‚B\™]\›ˆ˜[ÙB‚_B‚ZYˆÙ\ÜÚ[Û“Y™XÞXÛHÂ‚B\Ë˜ÛX\“ÝÑ\ÚÔ™\Ý[YQ›Ü•\ÚÔÝ\
+Ý\ÚÒQ™\Ý[‘œ›ÛTÝ\Q
+B‚_B‚ZYˆ[ÙHOH˜[œÚ][Û“Y™XÞXÛSÛ•\›”Ý\Â‚B[X\šÕÛÜšÙ›ÝÕ\›”Ý\\YY
+ÝÙ\ÜÚ[Û‹’Q
+B‚_B‚‚ZYˆÙ\ÜÚ[Û“Y™XÞXÛH	‰ˆ\›Z[˜[\™Ù]Â‚B\Ëœ›ØÙ\ÜÓÛ‘^]
+Ý\ÚÒQÙ\ÜÚ[Û‹œ›ÛTÝ\
+B‚_B‚‚KËÈQˆMH8 %™XÛÜ™H]Y]›ÝÈ™Y›Ü™HH[™[™ÈÚYÛ˜[
+Yˆ[žJH\Â‚KËÈÛX\™YˆÛ›H[ˆÛ—Ý\›—ØÛÛ\]H˜[œÚ][ÛˆØ[ˆ]™HÛÛœÝ[YYHÚYÛ˜[Â‚KËÈÝX\™YXÚ\Ú[Ûˆ˜[œÚ][ÛœÈÈ›Ý]]]HHXÚY\‰ÜÈÚYÛ˜[˜YË‚‚‚Z\ÝÜžUšYÙÙ\ˆHÙ›[Ù[Ë”Ý\˜[œÚ][Û•šYÙÙ\]]ÐÛÛ\]B‚\ÝÚ]ÚšYÙÙ\ˆÂ‚XØ\ÙH[™Ú[™K•šYÙÙ\“Û•\›”Ý\‚‚BZ\ÝÜžUšYÙÙ\ˆHÙ›[Ù[Ë”Ý\˜[œÚ][Û•šYÙÙ\•\›”Ý\‚XØ\ÙH[™Ú[™K•šYÙÙ\“ÛÚ[™[ÛÛ\]Y‚‚BZ\ÝÜžUšYÙÙ\ˆHÙ›[Ù[Ë”Ý\˜[œÚ][Û•šYÙÙ\Ú[™[ÛÛ\]Y‚XØ\ÙH[™Ú[™K•šYÙÙ\“ÛYÙ[\œ›ÜŽ‚‚BZ\ÝÜžUšYÙÙ\ˆHÙ›[Ù[Ë”Ý\˜[œÚ][Û•šYÙÙ\YÙ[\œ›Ü‚‚XØ\ÙH[™Ú[™K•šYÙÙ\“Û”“Y\™ÙY‚‚BZ\ÝÜžUšYÙÙ\ˆHÙ›[Ù[Ë”Ý\˜[œÚ][Û•šYÙÙ\”“Y\™ÙY‚XØ\ÙH[™Ú[™K•šYÙÙ\“Û”ÛÜÙY‚‚BZ\ÝÜžUšYÙÙ\ˆHÙ›[Ù[Ë”Ý\˜[œÚ][Û•šYÙÙ\”ÛÜÙY‚_B‚\Ëœ™XÛÜ™]]ÔÝ\˜[œÚ][ÛŠÝÙ\ÜÚ[Û‹’Q™\Ý[‘œ›ÛTÝ\Q™\Ý[•ÔÝ\QÛÛœÝ[YYÚYÛ˜[\ÝÜžUšYÙÙ\ŠB‚‚KËÈQˆMH8 %HÝXØÙ\ÜÙ[Û—Ý\›—ØÛÛ\]H˜[œÚ][ÛˆÛÛœÝ[Y\È[žB‚KËÈ[™[™ÈÝ\XÛÛ\][ÛˆÚYÛ˜[›ÜˆHÛÝ\˜ÙHÝ\ˆH˜YÈ]\Ý™B‚KËÈÛX\™YÛÈH™^Ý\	ÜÈØ][™ÈÝ\Èœ›ÛHHÛX[ˆÛ]KˆHÝX\™Y‚KËÈXÚ\Ú[Ûˆ]\ÝX]™HHXÚY\ˆÙ\ÜÚ[Ûˆ[ÝXÚY‚‚ZYˆÙ\ÜÚ[Û“Y™XÞXÛH	‰ˆšYÙÙ\ˆOH[™Ú[™K•šYÙÙ\“Û•\›ÛÛ\]HÂ‚B\Ë˜ÛX\ÛÛœÝ[YYÝ\ÚYÛ˜[
+ÝÙ\ÜÚ[ÛŠB‚_B‚‚ZYˆ[Š™\Ý[‘]T]Ú
+Hˆ	‰ˆÙ\ÜÚ[Û“Y™XÞXÛHÂ‚BZYˆ\œˆHËÛÜšÙ›ÝÔÝÜ™K”\œÚ\Ý]JÝÙ\ÜÚ[Û‹’Q™\Ý[‘]T]Ú
+NÈ\œˆOHš[Â‚BB\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ\œÚ\ÝÛÜšÙ›ÝÈ]H]Ú‹‚BBB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BBB^˜\‘\œ›ÜŠ\œŠJB‚B_B‚_B‚‚XÛÛ[Z]™\Ý[YZ\ÜÚ[Û’Û›ÝÛˆHËÛÜšÙ›ÝÕ˜[œÚ][ÛYZ\ÜÚ[Û”™\Ý[
+‚BXÝ\ÚÒQÙ\ÜÚ[Û‹’Q™\Ý[\™Ù]Ý\ÛÛ[Z]™\Ý[‚JB‚ZYˆXYZ\ÜÚ[Û’Û›ÝÛˆÂ‚B\Ù]Q˜Z[Y˜[œÚ][Û”Ù\ÜÚ[ÛŠ
+B‚B\™]\›ˆYB‚_B‚ZYˆXÛÛ[Z]™\Ý[•ÒTYZ]YÂ‚B\™]\›ˆË™Y™\•ÛÜšÙ›ÝÕ˜[œÚ][Û‘[žJÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[[ÙKÙ\ÜÚ[Û“Y™XÞXÛKÛÛ[Z]™\Ý[•ÒT[Z]
+B‚_B‚‚ZYˆ\›Z[˜[\™Ù]Â‚B\Ë›X\šÕ\ÚÐÛÛ\]Y›Ü•\›Z[˜[Ý\
+Ý\ÚÒQ\™Ù]Ý\’Q
+B‚_B‚‚ZYˆ[ÙHOH˜[œÚ][Û“Y™XÞXÛQÝX\™YXÚ\Ú[ÛˆÂ‚B\™]\›ˆYB‚_B‚ZYˆ[ÙHOH˜[œÚ][Û“Y™XÞXÛSÛ•\›”Ý\Â‚BKËÈÛ—Ý\›—ÜÝ\˜[œÚ][ÛœÎˆ\Ù\ˆ\ÈX›Ý]ÈÙ[™HY\ÜØYÙK›Â‚BKËÈÛ—Ù[\ˆ™YYYˆÙHÝ[™YYÈÝÚ]ÚHYÙ[›Ùš[HYˆB‚BKËÈ\™Ù]Ý\™\]Z\™\ÈHY™™\™[Û™H8 %H™^›Û\ÚÝ[ÛÂ‚BKËÈÈHÛÜœ™XÝYÙ[‚‚BYY™™XÝ]™TÙ\ÜÚ[Û‹Ë™\\™Q\œˆHËœ™\\™UÛÜšÙ›ÝÔÝ\Ù\ÜÚ[ÛŠ‚BBXÝ\ÚÒQÙ\ÜÚ[Û‹\™Ù]Ý\œ›ÛTÝ\‚BJB‚BZYˆ™\\™Q\œˆOHš[Â‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠÝ\ÚÒQÙ\ÜÚ[Û‹’Q™\\™Q\œŠB‚BB\™]\›ˆ˜[ÙB‚B_B‚BZYˆY™™XÝ]™TÙ\ÜÚ[ÛˆOHš[Y™™XÝ]™TÙ\ÜÚ[Û‹’QOHˆˆÂ‚BBY\œˆH\œ›ÜœË“™]ÊÛÜšÙ›ÝÈÛ—Ý\›—ÜÝ\Ù\ÜÚ[Ûˆ™\\˜][Ûˆ™]\›™Y›È™XÚ\Y[ŠB‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠÝ\ÚÒQÙ\ÜÚ[Û‹’Q\œŠB‚BB\™]\›ˆ˜[ÙB‚B_B‚B[X\šÕÛÜšÙ›ÝÕ\›”Ý\™XÚ\Y[
+ÝY™™XÝ]™TÙ\ÜÚ[Û‹’Q
+B‚BZYˆ\œˆHËœ™\\™UÛÜšÙ›ÝÕ\›”Ý\Ù\ÜÚ[Û”Ý]JÝ\ÚÒQY™™XÝ]™TÙ\ÜÚ[Û‹’Q
+NÈ\œˆOHš[Â‚BB\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠÝ\ÚÒQY™™XÝ]™TÙ\ÜÚ[Û‹’Q\œŠB‚BB\™]\›ˆ˜[ÙB‚B_B‚B\™]\›ˆYB‚_B‚‚KËÈÚ[ˆšYÙÙ\™Yœ›ÛHÛ—Ý\›—ØÛÛ\]KHYÙ[\Èš[š\ÚY]È\›ˆ]‚KËÈ[™PYÙ[™XYH™]\›œÈX\›HÚ]Ý]Ù][™ÈÐRUS‘×Ñ“Ô—ÒS”U
+™XØ]\ÙHB‚KËÈ˜[œÚ][Ûˆ[™XYHØØÝ\œ™Y
+KˆHÙ\ÜÚ[Ûˆ\ÈÝ[•S“’S‘È[ˆH‹‚‚KËÈ›\ÈÐRUS‘×Ñ“Ô—ÒS”UÛÈ]]]ÔÝ\Ý\›Û\[ˆ›ØÙ\ÜÓÛ‘[\ˆÙ[™Â‚KËÈH›Û\\™XÝH[œÝXYÙˆ]Y]YZ[™È]8 %H]Y]YHÛÝ[™]™\ˆ™H˜Z[™Y‚KËÈ™XØ]\ÙH[™PYÙ[™XYH[™XYH™]\›™Y‚‚KËÂ‚KËÈZ\œ›ÜˆÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]	ÜÈ\ÚË\Ý]HÚYHY™™XÝˆÜš]B‚KËÈ\ÚÜËœÝ]HH‘U’QUÈÛÈHØ[˜˜[ˆØ\™›ÜÈÝ]ÙˆS—Ô“ÑÔ‘TÔËˆÚ]Ý]‚KËÈ\Ë[ˆ[™Ú[™KYš]™[ˆÛ—Ý\›—ØÛÛ\]H˜[œÚ][ÛˆÛÝ[\œÚ\ÝB‚KËÈ™]ÈÛÜšÙ›ÝÈÝ\
+È›\HÙ\ÜÚ[Ûˆ]X]™H\ÚÜËœÝ]HÝ[H]‚KËÈS—Ô“ÑÔ‘TÔËX]š[™ÈHÜ[›™\ˆÜ[›š[™È[ˆH™]ÈÛÛ[[ˆ]™[ˆÝYÚ‚KËÈHYÙ[\È]\ÙYˆYˆH\™Ù]Ý\	ÜÈÛ—Ù[\ˆÝ\È[›Ý\ˆYÙ[‚KËÈÙ]Ù\ÜÚ[Û”[›š[™ÈÚ[›\\ÚÜËœÝ]H˜XÚÈÈS—Ô“ÑÔ‘TÔÈ8 %B‚KËÈ‘U’QUÈÜš]H\ÈHØY™H[\›YYX]HÚ[ˆ›ÈÚX›[™ÈÙ\ÜÚ[Ûˆ\È[™XYB‚KËÈÛÜšÚ[™ÎÈÝ\Ú\ÙHH\ÚÈÚÝ[™[XZ[ˆS—Ô“ÑÔ‘TÔÈ[[[XÝ]™B‚KËÈYÙ[ÛÜšÈ\È]\ÙY‚‚ZYˆÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]T[›š[™ÈÙ\ÜÚ[Û‹”Ý]HOH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]TÝ\[™ÈÂ‚B\Ë\]U\ÚÔÙ\ÜÚ[Û”Ý]JÝ\ÚÒQÙ\ÜÚ[Û‹’Q[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]UØZ][™Ñ›Ü’[œ]ˆ‹˜[ÙKÙ\ÜÚ[ÛŠB‚B\Ù\ÜÚ[Û‹”Ý]HH[Ù[Ë•\ÚÔÙ\ÜÚ[Û”Ý]UØZ][™Ñ›Ü’[œ]‚BZYˆ]\›Z[˜[\™Ù]Â‚BB\ËÜš]U\ÚÔ™]šY]ÔÝ]JÝ\ÚÒQÙ\ÜÚ[Û‹’Q
+B‚B_B‚_B‚‚KËÈ][˜Ú›ØÙ\ÜÓÛ‘[\ˆ\Þ[˜Ú›Û›Ý\ÛHÈ]›ÚY›ØÚÚ[™ÈHÝ™X[H™XY\ˆÛÜ›Ý][™K‚‚KËÈÚ[ˆšYÙÙ\™Yœ›ÛHÛ—Ý\›—ØÛÛ\]KH[\™HØ[ÚZ[ˆ[œÈ[ˆHÙX”ÛØÚÙ]‚KËÈÝ™X[H™XY\ˆÛÜ›Ý][™H
+×Ü™XY\ŠKˆ›ØÙ\ÜÓÛ‘[\ˆX^HØ[™\Ù]YÙ[ÛÛ^8¡¤‚‚KËÈ™\Ù]YÙ[ÛÛ^8¡¤ˆÙ[™Ý™X[T™\]Y\ÝÚXÚ›ØÚÜÈ×Ü™XY\ˆØZ][™È›ÜˆH™\ÜÛœÙB‚KËÈ]Ø[ˆÛ›H™H[]™\™YžH×Ü™XY\ˆ™XY[™Èœ›ÛHHØ[YHÙX”ÛØÚÙ]8 %HXYØÚË‚‚KËÈHˆ˜[œÚ][Ûˆ\È[™XYH\œÚ\ÝYX›Ý™KÛÈ]	ÜÈØY™HÈ›ØÙ\ÜÈÛ—Ù[\ˆ\Þ[˜Ë‚‚]˜\ˆ˜[œÚ][Û’Q[‚ZYˆÝ\[žHOHš[Â‚B]˜[œÚ][Û’QHÝ\[žK•˜[œÚ][Û’Q‚_B‚KËÈHØ[\ˆX^HÝ[ÛHÛÝ\˜ÙHÙ\ÜÚ[ÛˆÝX\™]\ÈÛÜšÈ[œÂ‚KËÈ\Þ[˜Ú›Û›Ý\ÛHY\ˆ]ÝX\™\È™[X\ÙYˆÛX\ˆHÞ[˜Ú›Û›Ý\Â‚KËÈÝÛ™\œÚ\X\šÙ\ˆÛÈ›Ùš[K\ÝÚ]Ú\šÚ[™ÈXÜ]Z\™\È]ÈÝÛˆÝX\™‚‚\Ë›][˜Ú›ØÙ\ÜÓÛ‘[\Š‚B]Ú]Ý]ÛÜšÙ›ÝÔ›Ùš[TÝÚ]ÚÝX\™
+ÛÛ^•Ú]Ý]Ø[˜Ù[
+Ý
+JK\ÚÒQÙ\ÜÚ[Û‹\™Ù]Ý\‚B]\ÚÑ\ØÜš\[Û‹˜[œÚ][Û’Qœ›ÛTÝ\Û‘[\ÛÛ\]K‚JB‚\™]\›ˆYBŸB‚™[˜È
+È
+”Ù\šXÙJHÛÜšÙ›ÝÕ˜[œÚ][ÛYZ\ÜÚ[Û”™\Ý[
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÙ\ÜÚ[Û’QÝš[™Ë‚\™\Ý[[™Ú[™K’[™T™\Ý[‚]\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚XÛÛ[Z]™\Ý[ÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[ŠH
+ÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[›ÛÛ
+HÂ‚ZYˆÛÛ[Z]™\Ý[YZ\ÜÚ[Û’Û›ÝÛˆÂ‚B\™]\›ˆÛÛ[Z]™\Ý[YB‚_B‚\]Y]YY\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈ™[ØY\ÚÈY\ˆÛÛ[Z]YÛÜšÙ›ÝÈ˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™Ê™œ›ÛWÜÝ\ÚY‹™\Ý[‘œ›ÛTÝ\Q
+K‚BB^˜\”Ýš[™Ê×ÜÝ\ÚY‹™\Ý[•ÔÝ\Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[ßK˜[ÙB‚_B‚ZYˆ]Y]YY\ÚÈOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š\ÚÈ™[ØY™]\›™Y›È\ÚÈY\ˆÛÛ[Z]YÛÜšÙ›ÝÈ˜[œÚ][Ûˆ‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û’Q
+K‚BB^˜\”Ýš[™Ê™œ›ÛWÜÝ\ÚY‹™\Ý[‘œ›ÛTÝ\Q
+K‚BB^˜\”Ýš[™Ê×ÜÝ\ÚY‹™\Ý[•ÔÝ\Q
+JB‚B\™]\›ˆÛÜšÙ›ÝÕ˜[œÚ][ÛÛÛ[Z]™\Ý[ßK˜[ÙB‚_B‚XÛÛ[Z]™\Ý[YZ\ÜÚ[Û’Û›ÝÛˆHYB‚XÛÛ[Z]™\Ý[•ÒTYZ]YH]Y]YY\ÚË”]Y]YY›Ü”Ý\QOH™\Ý[•ÔÝ\Q]Y]YY\ÚË•ÒTYZ]Y‚ZYˆ\™Ù]Ý\OHš[Â‚BXÛÛ[Z]™\Ý[•ÒT[Z]H\™Ù]Ý\•ÒT[Z]‚_B‚\™]\›ˆÛÛ[Z]™\Ý[YBŸB‚™[˜È
+È
+”Ù\šXÙJHY™\•ÛÜšÙ›ÝÕ˜[œÚ][Û‘[žJ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[‚[[ÙH˜[œÚ][Û“Y™XÞXÛS[ÙK‚\Ù\ÜÚ[Û“Y™XÞXÛH›ÛÛ‚]Ú\[Z][ŠH›ÛÛÂ‚ZYˆ\Ù\ÜÚ[Û“Y™XÞXÛHÂ‚B\™]\›ˆYB‚_B‚\Ë›ÙÙÙ\‹’[™›ÊÛÜšÙ›ÝÈÛ—Ù[\ˆY™\œ™Y[[\Ý[˜][ÛˆÝ\YZ]ÈH\ÚÈ‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚B^˜\”Ýš[™Ê™œ›ÛWÜÝ\ÚY‹™\Ý[‘œ›ÛTÝ\Q
+K‚B^˜\”Ýš[™Ê×ÜÝ\ÚY‹™\Ý[•ÔÝ\Q
+K‚B^˜\’[
+Ú\Û[Z]‹Ú\[Z]
+K‚B^˜\”Ýš[™Êœ™X\ÛÛˆ‹Ú\Û[Z]Ü™XXÚYŠJB‚ZYˆ[ÙHOH˜[œÚ][Û“Y™XÞXÛSÛ•\›”Ý\Â‚B\ËœÙ]Ù\ÜÚ[Û•ØZ][™Ñ›Ü’[œ]
+Ý\ÚÒQÙ\ÜÚ[Û‹’QÙ\ÜÚ[ÛŠB‚B\™]\›ˆYB‚_B‚ZYˆ\œˆHËœ™\\™UÛÜšÙ›ÝÕ\›”Ý\Ù\ÜÚ[Û”Ý]JÝ\ÚÒQÙ\ÜÚ[Û‹’Q
+NÈ\œˆOHš[Â‚B\Ëœ™\ÜÛÜšÙ›ÝÕ\›”Ý\™\\˜][Û‘\œ›ÜŠÝ\ÚÒQÙ\ÜÚ[Û‹’Q\œŠB‚B\™]\›ˆ˜[ÙB‚_B‚\™]\›ˆYBŸB‚™[˜È
+È
+”Ù\šXÙJH][˜Ú›ØÙ\ÜÓÛ‘[\Š‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚]\™Ù]Ý\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚]\ÚÑ\ØÜš\[ÛˆÝš[™Ë‚]˜[œÚ][Û’Q[‚\ÛÝ\˜ÙTÝ\
+Ù›[Ù[Ë•ÛÜšÙ›ÝÔÝ\‚[ÛÛÛ\]H[˜Ê›ÛÛ
+KŠHÂ‚YÛÈ[˜Ê
+HÂ‚BYY™\ˆ[˜Ê
+HÂ‚BBZYˆË›Û”›ØÙ\ÜÓÛ‘[\ÛÛ\]HOHš[Â‚BBB\Ë›Û”›ØÙ\ÜÓÛ‘[\ÛÛ\]J
+B‚BB_B‚B_J
+B‚B\Ëœ›ØÙ\ÜÓÛ‘[\•Ú]ÛÛ\][ÛŠÝ\ÚÒQÙ\ÜÚ[Û‹\™Ù]Ý\\ÚÑ\ØÜš\[Û‹˜[œÚ][Û’QÛÝ\˜ÙTÝ\ÛÛÛ\]JB‚_J
+BŸB‚‹ËÈ›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™H\Ù\ÈHÛÜšÙ›ÝÈ[™Ú[™HÈ]˜[X]HÛ—Ý\›—ÜÝ\‹ËÈXÝ[ÛœËˆ˜[È˜XÚÈÈHYØXÞHY]ÙÚ[ˆH[™Ú[™H\È›Ý[š]X[^™Y‚‹ËÈ™]\›œÈYHYˆHÝ\˜[œÚ][ÛˆØØÝ\œ™Y‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™JÝÛÛ^ÛÛ^\ÚÒQÝš[™ËÙ\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[ÛŠH›ÛÛÂ‚]˜[œÚ][Û™YÈHËœ›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™T™\Ý[
+Ý\ÚÒQÙ\ÜÚ[ÛŠB‚\™]\›ˆ˜[œÚ][Û™YŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™T™\Ý[
+‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹ŠH
+›ÛÛ\œ›ÜŠHÂ‚\™]\›ˆËœ›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™T™\Ý[Ú]™Y›Ü™U˜[œÚ][ÛŠÝ\ÚÒQÙ\ÜÚ[Û‹š[
+BŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\šXQ[™Ú[™T™\Ý[Ú]™Y›Ü™U˜[œÚ][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚X™Y›Ü™U˜[œÚ][Ûˆ[˜Ê
+H\œ›Ü‹ŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆÙ\ÜÚ[ÛˆOHš[[Ù[Ë’\ÐÛÛ\][Û‘›ÛÝÕ\Ù\ÜÚ[ÛŠÙ\ÜÚ[Û‹“Y]Y]JHÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚]\ÚË\œˆHËœ™\Ë‘Ù]\ÚÊÝ\ÚÒQ
+B‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹•Ø\›Š™˜Z[YÈØY\ÚÈ›ÜˆÛ—Ý\›—ÜÝ\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙK\œ‚‚_B‚‚ZYˆËÛÜšÙ›ÝÑ[™Ú[™HOHš[Â‚B\™]\›ˆËœ›ØÙ\ÜÓÛ•\›”Ý\šXSYØXÞT™\Ý[
+Ý\ÚËÙ\ÜÚ[Û‹™Y›Ü™U˜[œÚ][ÛŠB‚_B‚‚\™]\›ˆËœ›ØÙ\ÜÓÛ•\›”Ý\šXUÛÜšÙ›ÝÑ[™Ú[™JÝ\ÚÒQ\ÚËÙ\ÜÚ[Û‹™Y›Ü™U˜[œÚ][ÛŠBŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\šXSYØXÞT™\Ý[
+‚XÝÛÛ^ÛÛ^‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚X™Y›Ü™U˜[œÚ][Ûˆ[˜Ê
+H\œ›Ü‹ŠH
+›ÛÛ\œ›ÜŠHÂ‚]˜[œÚ][ÛØ\\™HH	ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜØ\\™^ßB‚]˜[œÚ][ÛÝHÚ]ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜØ\\™JÝ˜[œÚ][ÛØ\\™JB‚]˜[œÚ][Û™Y\œˆHËœ›ØÙ\ÜÓÛ•\›”Ý\Ú]™Y›Ü™U˜[œÚ][ÛŠ‚B]˜[œÚ][ÛÝ\ÚËÙ\ÜÚ[Û‹™Y›Ü™U˜[œÚ][Û‹™Y›Ü™U˜[œÚ][ÛˆOHš[‚JB‚ZYˆ\œˆOHš[Â‚B\™]\›ˆ˜[ÙK\œ‚‚_B‚ZYˆ˜[œÚ][ÛØ\\™K™\œˆOHš[Â‚B\™]\›ˆ˜[ÙK˜[œÚ][ÛØ\\™K™\œ‚‚_B‚\™]\›ˆ˜[œÚ][Û™Yš[ŸB‚™[˜È
+È
+”Ù\šXÙJH›ØÙ\ÜÓÛ•\›”Ý\šXUÛÜšÙ›ÝÑ[™Ú[™J‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚]\ÚÈ
+›[Ù[Ë•\ÚË‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚X™Y›Ü™U˜[œÚ][Ûˆ[˜Ê
+H\œ›Ü‹ŠH
+›ÛÛ\œ›ÜŠHÂ‚ZYˆÙ\ÜÚ[Û‹’QOHˆˆËÛÜšÙ›ÝÔÝ\Ù]\ˆOHš[\ÚË•ÛÜšÙ›ÝÔÝ\QOHˆˆ\ÚË’\Ñ\[Y\˜[Â‚B\™]\›ˆ˜[ÙKš[‚_B‚‚\Ý]HHË˜Z[XXÚ[™TÝ]JÝ\ÚËÙ\ÜÚ[ÛŠB‚\™\Ý[\œˆHËÛÜšÙ›ÝÑ[™Ú[™K’[™UšYÙÙ\ŠÝ[™Ú[™K’[™R[œ]Â‚BU\ÚÒQˆ\ÚÒQ‚BTÙ\ÜÚ[Û’QˆÙ\ÜÚ[Û‹’Q‚BUšYÙÙ\Žˆ[™Ú[™K•šYÙÙ\“Û•\›”Ý\‚BQ]˜[X]SÛ›NˆYK‚BT™[ØYYÝ]Nˆ	œÝ]K‚_JB‚ZYˆ\œˆOHš[Â‚B\Ë›ÙÙÙ\‹‘\œ›ÜŠÛÜšÙ›ÝÈ[™Ú[™H\œ›ÜˆÛ—Ý\›—ÜÝ\‹‚BB^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚BB^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚BB^˜\‘\œ›ÜŠ\œŠJB‚B\™]\›ˆ˜[ÙK\œ‚‚_B‚‚ZYˆ\™\Ý[•˜[œÚ][Û™YÂ‚B\™]\›ˆ˜[ÙKš[‚_B‚ZYˆ™Y›Ü™U˜[œÚ][ÛˆOHš[Â‚BZYˆ\œˆH™Y›Ü™U˜[œÚ][ÛŠ
+NÈ\œˆOHš[Â‚BB\™]\›ˆ˜[ÙK\œ‚‚B_B‚_B‚\™]\›ˆË˜\SÛ•\›”Ý\ÛÜšÙ›ÝÑ[™Ú[™U˜[œÚ][ÛŠÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[
+BŸB‚™[˜È
+È
+”Ù\šXÙJH\SÛ•\›”Ý\ÛÜšÙ›ÝÑ[™Ú[™U˜[œÚ][ÛŠ‚XÝÛÛ^ÛÛ^‚]\ÚÒQÝš[™Ë‚\Ù\ÜÚ[Ûˆ
+›[Ù[Ë•\ÚÔÙ\ÜÚ[Û‹‚\™\Ý[[™Ú[™K’[™T™\Ý[ŠH
+›ÛÛ\œ›ÜŠHÂ‚\Ë›ÙÙÙ\‹’[™›Ê™[™Ú[™NˆÛ—Ý\›—ÜÝ\˜[œÚ][Ûˆ‹‚B^˜\”Ýš[™Ê\Ú×ÚY‹\ÚÒQ
+K‚B^˜\”Ýš[™ÊœÙ\ÜÚ[Û—ÚY‹Ù\ÜÚ[Û‹’Q
+K‚B^˜\”Ýš[™Ê™œ›ÛWÜÝ\ÚY‹™\Ý[‘œ›ÛTÝ\Q
+K‚B^˜\”Ýš[™Ê×ÜÝ\ÚY‹™\Ý[•ÔÝ\Q
+JB‚‚KËÈÛ—Ý\›—ÜÝ\Ù\È“ÕšYÙÙ\ˆÛ—Ù[\ˆ
+\Ù\‰ÜÈY\ÜØYÙH\ÈH™^›Û\
+K‚‚]˜[œÚ][ÛØ\\™HH	ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜØ\\™^ßB‚]˜[œÚ][ÛÝHÚ]ÛÜšÙ›ÝÕ˜[œÚ][Û‘\œ›ÜØ\\™JÝ˜[œÚ][ÛØ\\™JB‚]˜[œÚ][Û™YHË˜\Q[™Ú[™U˜[œÚ][Û•Ú][ÙJ˜[œÚ][ÛÝ\ÚÒQÙ\ÜÚ[Û‹™\Ý[[™Ú[™K•šYÙÙ\“Û•\›”Ý\ˆ‹˜[œÚ][Û“Y™XÞXÛSÛ•\›”Ý\
+B‚ZYˆ˜[œÚ][ÛØ\\™K™\œˆOHš[Â‚B\™]\›ˆ˜[ÙK˜[œÚ][ÛØ\\™K™\œ‚‚_B‚ZYˆ]˜[œÚ][Û™YÂ‚B\™]\›ˆ˜[ÙK\œ›ÜœË“™]ÊÛÜšÙ›ÝÈÛ—Ý\›—ÜÝ\˜[œÚ][ÛˆØ\È›Ý\YYŠB‚_B‚\™]\›ˆYKš[ŸB

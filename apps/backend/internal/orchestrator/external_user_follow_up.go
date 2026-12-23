@@ -129,13 +129,13 @@ func (s *Service) SendExternalUserFollowUp(
 	}
 	var admitted *messagequeue.QueuedMessage
 	var replayed bool
-	err = s.WithUserQueueAdmission(ctx, req.Identity.SessionID, func() error {
+	err = s.WithUserQueueAdmission(ctx, req.Identity.SessionID, func() (bool, error) {
 		var admissionErr error
 		admitted, replayed, admissionErr = s.messageQueue.QueueMessageWithMetadataForSessionWithClientQueueIDInStates(
 			ctx, req.Identity, req.QueueID, req.Content, "", req.UserID, false, nil, metadata, nil,
 			externalFollowUpAllowedStates(),
 		)
-		return admissionErr
+		return admitted != nil && !replayed, admissionErr
 	})
 	if err != nil {
 		if errors.Is(err, messagequeue.ErrSessionStateNotAdmissible) {
