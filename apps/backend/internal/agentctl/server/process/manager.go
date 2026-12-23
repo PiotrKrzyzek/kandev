@@ -3820,7 +3820,9 @@ func (m *Manager) forwardUpdates(agentAdapter adapter.AgentAdapter, stopCh <-cha
 			suppressedSubmissionID = update.DeliverySubmissionID
 			suppressOrdinaryOutput = true
 			fenceUncertifiable = true
-			m.cancelDeliveryAfterStorageFailure(update.DeliverySubmissionID)
+			m.cancelDeliveryAfterStorageFailure(
+				update.DeliverySubmissionID, streams.DeliveryStorageDiagnosticFromError(err),
+			)
 			cont, terminalCommitted, carried := m.drainAfterDeliveryFailure(updatesCh, stopCh, suppressedSubmissionID)
 			if !cont {
 				return
