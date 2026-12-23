@@ -2253,7 +2253,7 @@ func (s *Service) executeQueuedMessageWithReservation(
 			return nil
 		}
 	}
-	afterClaim := s.lowDiskResumeClaimAdmission(
+	afterClaim = s.lowDiskResumeClaimAdmission(
 		promptCtx, reservedSessionID, queuedMsg, lowDiskContinuation, afterClaim,
 	)
 	afterDispatch := s.queuedMessageAfterDispatch(promptCtx, queuedMsg, lifecyclePrompt)

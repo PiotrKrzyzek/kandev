@@ -106,7 +106,7 @@ func (s *Service) handleAgentTurnFailed(ctx context.Context, data watcher.AgentE
 		return
 	}
 	settleCtx := withSettledDeliverySessionStateGuardHeld(context.WithoutCancel(ctx))
-	settleErr := s.settleFailedDeliveryWorkflowOutcome(settleCtx, data)
+	settleErr = s.settleFailedDeliveryWorkflowOutcome(settleCtx, data)
 	releaseGuard()
 	if notify != nil {
 		notify(ctx)
