@@ -8,6 +8,11 @@ import {
 } from "@/lib/types/http";
 import { SESSION_ENTRY_REQUEST_TIMEOUT_MS } from "@/lib/ws/client";
 import { getWebSocketClient } from "@/lib/ws/connection";
+import { t } from "@/lib/i18n";
+import {
+  sessionRecoveryGuardMessage,
+  type SessionRecoveryGuardDetails,
+} from "@/lib/services/session-recovery-service";
 
 type GuardRefusalStatus = {
   state?: string;
@@ -21,6 +26,15 @@ type GuardRefusalSession = {
   started_at?: string;
   updated_at?: string;
 } | null;
+
+type GuardRefusalErrorSetters = {
+  setResumptionState: (s: "error") => void;
+  setError: (e: string | null) => void;
+  setNotice?: (notice: string | null) => void;
+  setNoticeKind?: (
+    kind: "workspace_read_only" | "inspection_busy" | "sprite_pending" | null,
+  ) => void;
+};
 
 type GuardRefusalStatusSetters = {
   setTaskSession: (s: {
@@ -71,4 +85,15 @@ export async function refreshStatusAfterGuardRefusal(
   } catch {
     // Fresh status is best effort and must not become a terminal launch error.
   }
+}
+
+export function finishGuardedResumeError(
+  setters: GuardRefusalErrorSetters,
+  details: SessionRecoveryGuardDetails,
+): false {
+  setters.setResumptionState("error");
+  setters.setNotice?.(null);
+  setters.setNoticeKind?.(null);
+  setters.setError(sessionRecoveryGuardMessage(details, t));
+  return false;
 }
