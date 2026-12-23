@@ -74,6 +74,18 @@ func (s *Service) handleAgentTurnFailed(ctx context.Context, data watcher.AgentE
 	if !s.currentRetainedTurnFailureAttempt(data.SessionID, data.AgentExecutionID, data.PromptGeneration) {
 		return
 	}
+	if handled, settleErr := s.handleLowDiskStorageStop(ctx, data, session); handled {
+		releaseGuard()
+		if settleErr != nil {
+			s.logger.Warn("retained low-disk turn failure remains fenced until terminal settlement completes",
+				zap.String("session_id", data.SessionID), zap.String("execution_id", data.AgentExecutionID),
+				zap.Uint64("prompt_generation", data.PromptGeneration), zap.Error(settleErr))
+			return
+		}
+		s.acknowledgeRetainedTurnFailure(data)
+		s.drainQueuedMessageForPromptableSession(context.WithoutCancel(ctx), data.SessionID)
+		return
+	}
 	if s.settleRetainedTurnFailure(ctx, data, session) {
 		settleCtx := withSettledDeliverySessionStateGuardHeld(context.WithoutCancel(ctx))
 		settleErr := s.settleFailedDeliveryWorkflowOutcome(settleCtx, data)

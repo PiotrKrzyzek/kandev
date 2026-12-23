@@ -1230,7 +1230,23 @@ func (s *Service) handleAgentReady(ctx context.Context, data watcher.AgentEventD
 			nativeAsyncOwned = true
 		}
 	}
+	if _, lowDisk := lowDiskStorageForEvent(data); lowDisk {
+		if s.lowDiskStorageStopEligible(ctx, data, session) {
+			s.markReadyTurnForTerminal(
+				data.SessionID, data.AgentExecutionID, data.PromptGeneration, turnAtEventFire,
+				data.DeliveryStreamID, data.DeliverySequence, true,
+			)
+			handled, settleErr := s.handleLowDiskStorageStop(ctx, data, session)
+			if handled {
+				if settleErr == nil {
+					s.drainQueuedAfterLowDiskStorageStop(ctx, data.TaskID, data.SessionID)
+				}
+				return
+			}
+		}
+	}
 
+	s.clearLowDiskResumeAfterNormalCompletion(ctx, data.SessionID)
 	// A turn completed successfully — clear any transient retry budget so a
 	// later, unrelated provider overload starts its backoff fresh at attempt 1.
 	s.resetTransientRetry(data.SessionID)
@@ -3257,6 +3273,13 @@ func (s *Service) handleAgentCompletedLocked(ctx context.Context, data watcher.A
 		go s.cleanupAgentExecution(data.AgentExecutionID, data.TaskID, data.SessionID)
 		return
 	}
+	if handled, settleErr := s.handleLowDiskStorageStop(ctx, data, session); handled {
+		if settleErr == nil {
+			s.drainQueuedAfterLowDiskStorageStop(ctx, data.TaskID, data.SessionID)
+		}
+		go s.cleanupAgentExecution(data.AgentExecutionID, data.TaskID, data.SessionID)
+		return
+	}
 
 	s.retireInitialCreatePromptPassthroughForEvent(ctx, data)
 	s.finishAgentCompleted(ctx, data, session, guard)
@@ -3268,6 +3291,7 @@ func (s *Service) finishAgentCompleted(
 	session *models.TaskSession,
 	guard *lockedCancelInFlightGuard,
 ) {
+	s.clearLowDiskResumeAfterNormalCompletion(ctx, data.SessionID)
 	s.clearKeywordFailureHistory(data.SessionID)
 	completionFollowUp := models.IsCompletionFollowUpSession(session.Metadata)
 	s.clearDynamicUnclassifiedStreakForCompletion(ctx, data)
@@ -3645,12 +3669,29 @@ func (s *Service) handleAgentFailed(ctx context.Context, data watcher.AgentEvent
 		return false
 	}
 
+	session, sessionErr := s.repo.GetTaskSession(ctx, data.SessionID)
+	lowDiskStop := sessionErr == nil && s.lowDiskStorageStopEligible(ctx, data, session)
+	if lowDiskStop && session != nil {
+		if data.TaskID == "" {
+			data.TaskID = session.TaskID
+		}
+		if data.TurnID == "" && s.agentManager != nil &&
+			!s.hasExecutionTeardownOwner(data.SessionID, data.AgentExecutionID) {
+			liveExecutionID, executionErr := s.agentManager.GetExecutionIDForSession(ctx, data.SessionID)
+			if executionErr == nil && liveExecutionID == data.AgentExecutionID {
+				data.TurnID, _ = s.peekActiveTurnID(ctx, data.SessionID)
+			}
+		}
+	}
 	dispatch, settled := s.handleAgentFailedLocked(ctx, data)
 	lock.Unlock()
 	release()
 	settleErr := s.settleFailedDeliveryWorkflowOutcome(context.WithoutCancel(ctx), data)
 	if dispatch != nil {
 		s.startAgentFailureRecovery(dispatch)
+	}
+	if lowDiskStop && settled && settleErr == nil {
+		s.drainQueuedMessageForPromptableSession(context.WithoutCancel(ctx), data.SessionID)
 	}
 	return settled && settleErr == nil
 }
@@ -3694,6 +3735,14 @@ func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.Agen
 			context.WithoutCancel(ctx), data.TaskID, data.SessionID, data.AgentExecutionID,
 		)
 		return nil, false
+	}
+	if session, err := s.repo.GetTaskSession(ctx, data.SessionID); err == nil && session != nil {
+		if handled, settleErr := s.handleLowDiskStorageStop(ctx, data, session); handled {
+			s.retireExecutionActivityAndPublish(
+				context.WithoutCancel(ctx), data.TaskID, data.SessionID, data.AgentExecutionID,
+			)
+			return nil, settleErr == nil
+		}
 	}
 	// Short transient provider errors get a paced, visible retry-with-backoff
 	// before any red banner. This is the ONLY non-terminal
