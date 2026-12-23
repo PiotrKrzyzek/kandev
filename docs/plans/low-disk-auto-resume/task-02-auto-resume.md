@@ -54,6 +54,7 @@ Store a pending resume for a low-disk stop and send one message after storage st
 {
   "version": 1,
   "inputs": [
+    ".changelog/pr-6126.json",
     "apps/backend/internal/agentctl/journal/pressure.go",
     "apps/backend/internal/agentctl/server/process/delivery_pressure.go",
     "apps/backend/internal/agentctl/server/process/delivery_pressure_cause_test.go",
@@ -225,6 +226,7 @@ and Playwright remain pending on PR CI because this VM has 8 GB of memory.
 
 ## Files likely touched
 
+- `.changelog/pr-6126.json`
 - `apps/backend/internal/agentctl/journal/pressure.go`
 - `apps/backend/internal/agentctl/server/process/delivery_pressure.go`
 - `apps/backend/internal/agentctl/server/process/delivery_pressure_cause_test.go`
