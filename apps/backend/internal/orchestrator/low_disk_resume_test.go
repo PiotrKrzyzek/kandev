@@ -228,11 +228,27 @@ func TestLowDiskResumeSkipsWorkflowCompletion(t *testing.T) {
 }
 
 func TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers(t *testing.T) {
-	for _, terminal := range []string{"agent.ready", "agent.completed", "agent.completed-at-limit", "agent.failed", "agent.turn_failed"} {
-		t.Run(terminal, func(t *testing.T) {
+	for _, terminal := range []struct {
+		name    string
+		handler string
+		atLimit bool
+	}{
+		{name: "agent.ready", handler: "agent.ready"},
+		{name: "agent.ready-at-limit", handler: "agent.ready", atLimit: true},
+		{name: "agent.completed", handler: "agent.completed"},
+		{name: "agent.completed-at-limit", handler: "agent.completed", atLimit: true},
+		{name: "agent.failed", handler: "agent.failed"},
+		{name: "agent.failed-at-limit", handler: "agent.failed", atLimit: true},
+		{name: "agent.turn_failed", handler: "agent.turn_failed"},
+		{name: "agent.turn_failed-at-limit", handler: "agent.turn_failed", atLimit: true},
+	} {
+		t.Run(terminal.name, func(t *testing.T) {
 			service, _ := newLowDiskResumeFixture(t)
 			repo := service.repo.(*sqliterepo.Repository)
 			deliveries := service.repo.(repository.AgentDeliveryRepository)
+			service.messageCreator = &mockMessageCreator{}
+			failureEvents := &mockEventBus{}
+			service.eventBus = failureEvents
 			ctx := context.Background()
 			const (
 				sessionID    = "session-low-disk"
@@ -245,8 +261,7 @@ func TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers(t *testing.T
 			require.NoError(t, err)
 			session.State = models.TaskSessionStateRunning
 			require.NoError(t, repo.UpdateTaskSession(ctx, session))
-			if terminal == "agent.completed-at-limit" {
-				service.messageCreator = &mockMessageCreator{}
+			if terminal.atLimit {
 				previous := waitingLowDiskResumeRecord()
 				previous.SubmissionID = "previous-low-disk-submission"
 				previous.ResumeCount = lowDiskResumeMaxCount
@@ -289,10 +304,10 @@ func TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers(t *testing.T
 				DeliveryOutcome: string(models.DeliverySubmissionFailed),
 				Storage:         &models.AgentErrorStorage{Reason: models.AgentStorageReasonFilesystemFull},
 			}
-			switch terminal {
+			switch terminal.handler {
 			case "agent.ready":
 				service.handleAgentReady(ctx, stop)
-			case "agent.completed", "agent.completed-at-limit":
+			case "agent.completed":
 				service.handleAgentCompleted(ctx, stop)
 			case "agent.failed":
 				require.True(t, service.handleAgentFailed(ctx, stop))
@@ -322,11 +337,17 @@ func TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers(t *testing.T
 			outcome, err := repo.GetAgentDeliveryEffect(ctx, "workflow.on_turn_complete:"+turnID)
 			require.NoError(t, err)
 			require.Equal(t, "not_required", outcome.Outcome)
-			if terminal == "agent.completed-at-limit" {
+			if terminal.atLimit {
 				messages := service.messageCreator.(*mockMessageCreator).sessionMessages
 				require.Len(t, messages, 1)
 				require.Equal(t, lowDiskResumeLimitNotice, messages[0].content)
 				require.Equal(t, "low_disk_resume_limit_reached", messages[0].metadata["kind"])
+				require.Equal(t, []any{map[string]any{
+					"task_id": taskID, "session_id": sessionID, "turn_id": turnID,
+				}}, publishedTurnFailures(failureEvents), "manual recovery must publish one turn failure alert")
+			} else {
+				require.Empty(t, publishedTurnFailures(failureEvents),
+					"a pending automatic continuation must stay silent")
 			}
 		})
 	}
@@ -476,7 +497,7 @@ func TestLowDiskStorageStopDrainsQueuedUserMessage(t *testing.T) {
 		Storage:         &models.AgentErrorStorage{Reason: models.AgentStorageReasonDiskSpaceLow},
 	}
 
-	handled, settleErr := service.handleLowDiskStorageStop(ctx, stop, session)
+	handled, settleErr, _ := service.handleLowDiskStorageStop(ctx, stop, session)
 	require.True(t, handled)
 	require.NoError(t, settleErr)
 	service.drainQueuedMessageForPromptableSession(ctx, session.ID)
@@ -536,6 +557,8 @@ func TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice(t *testing
 			}
 			messageCreator := &mockMessageCreator{}
 			service.messageCreator = messageCreator
+			failureEvents := &mockEventBus{}
+			service.eventBus = failureEvents
 			incarnationID := session.QueueIncarnationID
 			if incarnationID == "" {
 				incarnationID = session.ID
@@ -550,12 +573,27 @@ func TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice(t *testing
 			}
 			if tt.retainedFailure {
 				stop.PromptFailureDisposition = streams.PromptFailureDispositionRetainRuntime
+				retained := retainedTurnFailureData()
+				retained.TaskID = stop.TaskID
+				retained.SessionID = stop.SessionID
+				retained.AgentExecutionID = stop.AgentExecutionID
+				retained.TurnID = stop.TurnID
+				retained.DeliveryStreamID = stop.DeliveryStreamID
+				retained.DeliveryIncarnationID = stop.DeliveryIncarnationID
+				retained.DeliveryHarnessGeneration = stop.DeliveryHarnessGeneration
+				retained.DeliverySequence = stop.DeliverySequence
+				retained.DeliverySubmissionID = stop.DeliverySubmissionID
+				retained.DeliveryOutcome = stop.DeliveryOutcome
+				retained.Storage = stop.Storage
+				service.beginPromptAttempt(session.ID, retained.AgentExecutionID, retained.PromptGeneration, false)
+				service.handleAgentTurnFailed(ctx, retained)
+			} else {
+				service.handleAgentReady(ctx, stop)
 			}
 
-			handled, settleErr := service.handleLowDiskStorageStop(ctx, stop, session)
-
-			require.True(t, handled)
-			require.ErrorContains(t, settleErr, "turn close failed while storage is full")
+			require.Equal(t, []any{map[string]any{
+				"task_id": session.TaskID, "session_id": session.ID, "turn_id": turnID,
+			}}, publishedTurnFailures(failureEvents), "manual settlement recovery must publish one failure alert")
 			require.Nil(t, loadLowDiskResumeRecord(t, service))
 			current, err := repo.GetTaskSession(ctx, session.ID)
 			require.NoError(t, err)
@@ -631,7 +669,7 @@ func TestLowDiskStorageStopSupersededByStopDoesNotRecordFailureNotice(t *testing
 	}
 	done := make(chan result, 1)
 	go func() {
-		handled, settleErr := service.handleLowDiskStorageStop(ctx, stop, session)
+		handled, settleErr, _ := service.handleLowDiskStorageStop(ctx, stop, session)
 		done <- result{handled: handled, err: settleErr}
 	}()
 	select {

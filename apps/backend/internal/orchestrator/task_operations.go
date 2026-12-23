@@ -9923,7 +9923,8 @@ func (s *Service) acknowledgePromptClaim(
 		s.rollbackPromptClaim(ctx, taskID, sessionID, rollback, sameSessionRedispatch)
 		if restart || errors.Is(err, errLifecyclePromptReservationSuperseded) ||
 			errors.Is(err, errWorkflowStartPromptEntrySuperseded) ||
-			errors.Is(err, errWorkflowStartPromptEntryUnavailable) {
+			errors.Is(err, errWorkflowStartPromptEntryUnavailable) ||
+			errors.Is(err, errLowDiskResumeSuperseded) {
 			return err
 		}
 		return fmt.Errorf("%w: %v", errLifecyclePromptMessagePersistence, err)

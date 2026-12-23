@@ -3,8 +3,10 @@ created: 2026-12-22
 status: in_progress
 requirements:
   - REQ-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005
+  - REQ-PLATFORM-NOTIFICATIONS-001
 system_design:
   - ../../specs/platform/system-design/delivery-storage-auto-resume.md
+  - ../../specs/platform/system-design/resumable-turn-notifications.md
 legacy_specs: []
 ---
 
@@ -57,8 +59,9 @@ The provider continuation path is unsuitable because it requires every tool outc
 | --- | --- |
 | 005.1 | `delivery_pressure_cause_test.go`: `TestLowDiskStopCause*`; `low_disk_resume_test.go`: `TestLowDiskResumeSkipsWorkflowCompletion`, `TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers`; `low_disk_resume_qa_test.go`: `TestLowDiskCandidateMissingTurnIDSettlesUsingResolvedTurn`, `TestLowDiskCandidateStillSettlesWhenFailureHandlerDeclines`, `TestLowDiskFailureFromRotatedExecutionCannotAdoptSuccessorTurn` |
 | 005.2-005.3 | `low_disk_resume_test.go`: `TestLowDiskResumeSendsOneMessage`, `TestLowDiskResumeWaitsForHealthyWindow`, `TestLowDiskResumeRetriesUntilObservationFresh` |
-| 005.4 | `low_disk_resume_test.go`: user admission, accepted prompt, metadata rewrite, a direct prompt racing retained-failure acknowledgement, refused deletion, Stop, question, and step-change cases; `low_disk_resume_qa_test.go`: `TestIdleExplicitCancellationAcknowledgesRetainedPromptFailure`; `cancel_turn_test.go`: `TestOpenCodeStopResume`; `cancel_idle_target_test.go`: `TestExplicitCancellationOnIdleTargetIsNoop`; `external_user_follow_up_test.go`: `TestExternalUserFollowUpClearsLowDiskResume`; SQLite string CAS and interrupted-recovery marker tests |
-| 005.5 | `low_disk_resume_test.go`: `TestLowDiskResumeLimit`, `TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers` verifies the visible manual-recovery notice at the limit, `TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice` covers both ordinary and retained settlement failures, `TestLowDiskStorageStopSupersededByStopDoesNotRecordFailureNotice`, and `TestLowDiskResumePromptAdmissionClearWaitsForAcceptance`; `low_disk_resume_qa_test.go`: `TestLowDiskRetainedPersistenceFailureNoticeAllowsPrompt`; accepted queue and external follow-ups clear the prior count |
+| 005.4 | `low_disk_resume_test.go`: user admission, accepted prompt, metadata rewrite, a direct prompt racing retained-failure acknowledgement, refused deletion, Stop, question, and step-change cases; `low_disk_resume_dispatch_test.go`: `TestLowDiskContinuationDoesNotHoldAdmissionLockDuringProviderAdmission`, `TestLowDiskContinuationOnTurnStartTransitionDoesNotDeadlock`, `TestLowDiskResumeClaimRevocationSurvivesPromptClaimRollback`; `low_disk_resume_qa_test.go`: `TestIdleExplicitCancellationAcknowledgesRetainedPromptFailure`; `cancel_turn_test.go`: `TestOpenCodeStopResume`; `cancel_idle_target_test.go`: `TestExplicitCancellationOnIdleTargetIsNoop`; `external_user_follow_up_test.go`: `TestExternalUserFollowUpClearsLowDiskResume`; SQLite string CAS and interrupted-recovery marker tests |
+| 005.5 | `low_disk_resume_test.go`: `TestLowDiskResumeLimit`, `TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers` verifies the visible manual-recovery notice and turn-failure alert at the limit while pending resumes stay silent, `TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice` covers both ordinary and retained settlement failures, `TestLowDiskStorageStopSupersededByStopDoesNotRecordFailureNotice`, and `TestLowDiskResumePromptAdmissionClearWaitsForAcceptance`; `low_disk_resume_qa_test.go`: `TestLowDiskRetainedPersistenceFailureNoticeAllowsPrompt`; accepted queue and external follow-ups clear the prior count |
+| 001.19-001.20 | `low_disk_resume_test.go`: `TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers` verifies a single failure alert only when the automatic-resume limit is reached, and verifies pending automatic resume stays silent; `TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice` verifies alerts after ordinary and retained low-disk settlement failures |
 | 005.6-005.7 | `low_disk_resume_test.go`: `TestLowDiskResumeRestart`, `TestLowDiskResumeEligibility` |
 
 ## E2E tests
@@ -75,7 +78,9 @@ It uses existing message rendering. No markup or layout changes, so no ASCII pre
 
 Task 01's previous focused race receipt is stale after `manager.go` changed for
 the E2E capacity fixture. Task 02's backend race suites and Playwright journey
-are deferred to CI because this VM has 8 GB RAM. Do not mark the package
+are deferred to CI because this VM has 8 GB RAM. The latest reviewer correction
+adds admission-lock and turn-failure notification regressions; they are included
+in the existing focused orchestrator race command. Do not mark the package
 implemented until the current input digests pass in CI.
 
 ## Risks

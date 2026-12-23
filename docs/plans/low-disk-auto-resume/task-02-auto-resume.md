@@ -9,6 +9,7 @@ finishes_after: []
 plan: "plan.md"
 requirements:
   - REQ-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005
+  - REQ-PLATFORM-NOTIFICATIONS-001
 acceptance_criteria:
   - AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.1
   - AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.2
@@ -17,15 +18,18 @@ acceptance_criteria:
   - AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.5
   - AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.6
   - AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.7
+  - AC-PLATFORM-NOTIFICATIONS-001.19
+  - AC-PLATFORM-NOTIFICATIONS-001.20
 system_design:
   - ../../specs/platform/system-design/delivery-storage-auto-resume.md
+  - ../../specs/platform/system-design/resumable-turn-notifications.md
 ---
 
 # Task 02: Resume after space returns
 
 ## Summary
 
-Store a pending resume for a low-disk stop and send one message after storage stays healthy for 60 seconds.
+Store a pending resume for a low-disk stop and send one message after storage stays healthy for 60 seconds. Alert only when automatic recovery stops and the session waits for manual action.
 
 ## In scope
 
@@ -42,6 +46,7 @@ Store a pending resume for a low-disk stop and send one message after storage st
 - Sustained recovery sends one visible message in the same conversation without advancing the workflow.
 - User actions win every race, and uncertain sends are not repeated.
 - The three-resume limit and pending state survive restart.
+- A stopped automatic recovery that leaves the session waiting for manual action emits one turn-failure alert; a pending automatic resume stays silent.
 
 ## Scenarios
 
@@ -68,6 +73,7 @@ Store a pending resume for a low-disk stop and send one message after storage st
     "apps/backend/internal/orchestrator/cancel_idle_target_test.go",
     "apps/backend/internal/orchestrator/cancel_turn_test.go",
     "apps/backend/internal/orchestrator/event_handlers_turn_failure.go",
+    "apps/backend/internal/orchestrator/event_handlers_turn_failure_test.go",
     "apps/backend/internal/orchestrator/external_user_follow_up.go",
     "apps/backend/internal/orchestrator/external_user_follow_up_test.go",
     "apps/backend/internal/orchestrator/handlers/queue_handlers.go",
@@ -76,6 +82,7 @@ Store a pending resume for a low-disk stop and send one message after storage st
     "apps/backend/internal/orchestrator/resume_attempt_interruption_test.go",
     "apps/backend/internal/orchestrator/service.go",
     "apps/backend/internal/orchestrator/task_operations.go",
+    "apps/backend/internal/orchestrator/turn_failure_notification_test.go",
     "apps/backend/internal/task/models/low_disk_resume.go",
     "apps/backend/internal/task/models/models.go",
     "apps/backend/internal/task/repository/sqlite/metadata_initial_prompt_submission_cas_test.go",
@@ -83,7 +90,9 @@ Store a pending resume for a low-disk stop and send one message after storage st
     "apps/web/e2e/tests/session/low-disk-auto-resume.spec.ts",
     "docs/public/sessions-and-review.md",
     "docs/specs/platform/requirements/delivery-storage-diagnostics.md",
-    "docs/specs/platform/system-design/delivery-storage-auto-resume.md"
+    "docs/specs/platform/requirements/notifications.md",
+    "docs/specs/platform/system-design/delivery-storage-auto-resume.md",
+    "docs/specs/platform/system-design/resumable-turn-notifications.md"
   ],
   "scenarios": [
     {
@@ -120,20 +129,22 @@ Store a pending resume for a low-disk stop and send one message after storage st
       "setup": "waiting record",
       "action": "race the timer with user message, Stop, question, and step change",
       "expected": "no automatic message",
-      "check": "TestLowDiskResumeYieldsToUser|TestLowDiskResumeClearsOnAcceptedUserQueueAdmission|TestLowDiskResumePromptAdmissionClearWaitsForAcceptance|TestLowDiskResumeClearAfterSessionMetadataRewrite|TestLowDiskStorageStopDrainsQueuedUserMessage|TestLowDiskRetainedTurnFailureDirectPromptWinsBeforeQueueDrain|TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice|TestLowDiskRetainedPersistenceFailureNoticeAllowsPrompt|TestLowDiskStorageStopSupersededByStopDoesNotRecordFailureNotice|TestLowDiskResumeSurvivesRefusedSessionDelete|TestLowDiskResumeYieldsToStop|TestOpenCodeStopResume|TestExplicitCancellationOnIdleTargetIsNoop|TestIdleExplicitCancellationAcknowledgesRetainedPromptFailure|TestExternalUserFollowUpClearsLowDiskResume|TestLowDiskResumeYieldsToPendingClarification|TestLowDiskResumeClearsWhenWorkflowStepChanges|TestLowDiskResumeReceiptReplayDoesNotClearRecord|TestLowDiskResumeQueuedMessageRequiresCurrentRecord|TestLowDiskResumeLifecycleRetryUpdatesQueueIdentity|TestLowDiskContinuationReleasesAdmissionLockAtProviderAcceptance|TestLowDiskResumeClearedRecordRevokesUnlinkedQueueRow|TestLowDiskResumeQueueIdentityCASFailureRemovesQueuedEntry|TestRemoveSessionMetadataKeyIfJSONValueSupportsStrings|TestCaptureInterruptedMarkerWithUnrelatedTaskMetadata",
+      "check": "TestLowDiskResumeYieldsToUser|TestLowDiskResumeClearsOnAcceptedUserQueueAdmission|TestLowDiskResumePromptAdmissionClearWaitsForAcceptance|TestLowDiskResumeClearAfterSessionMetadataRewrite|TestLowDiskStorageStopDrainsQueuedUserMessage|TestLowDiskManualActionAlertStaysSilentForQueuedUser|TestLowDiskRetainedTurnFailureDirectPromptWinsBeforeQueueDrain|TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice|TestLowDiskRetainedPersistenceFailureNoticeAllowsPrompt|TestLowDiskStorageStopSupersededByStopDoesNotRecordFailureNotice|TestLowDiskResumeSurvivesRefusedSessionDelete|TestLowDiskResumeYieldsToStop|TestOpenCodeStopResume|TestExplicitCancellationOnIdleTargetIsNoop|TestIdleExplicitCancellationAcknowledgesRetainedPromptFailure|TestExternalUserFollowUpClearsLowDiskResume|TestLowDiskResumeYieldsToPendingClarification|TestLowDiskResumeClearsWhenWorkflowStepChanges|TestLowDiskResumeReceiptReplayDoesNotClearRecord|TestLowDiskResumeQueuedMessageRequiresCurrentRecord|TestLowDiskResumeLifecycleRetryUpdatesQueueIdentity|TestLowDiskContinuationDoesNotHoldAdmissionLockDuringProviderAdmission|TestLowDiskContinuationOnTurnStartTransitionDoesNotDeadlock|TestLowDiskResumeClaimRevocationSurvivesPromptClaimRollback|TestLowDiskResumeClearedRecordRevokesUnlinkedQueueRow|TestLowDiskResumeQueueIdentityCASFailureRemovesQueuedEntry|TestRemoveSessionMetadataKeyIfJSONValueSupportsStrings|TestCaptureInterruptedMarkerWithUnrelatedTaskMetadata",
       "surfaces": []
     },
     {
       "id": "limit",
       "ac": [
         "AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.2",
-        "AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.5"
+        "AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.5",
+        "AC-PLATFORM-NOTIFICATIONS-001.19",
+        "AC-PLATFORM-NOTIFICATIONS-001.20"
       ],
       "owner": "02-auto-resume",
       "setup": "resume count at the three-resume limit",
       "action": "attempt another automatic continuation",
       "expected": "no fourth message",
-      "check": "TestLowDiskResumeLimit",
+      "check": "TestLowDiskResumeLimit|TestLowDiskStorageStopSettlesAndPersistsAcrossTerminalHandlers|TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice",
       "surfaces": []
     },
     {
@@ -226,6 +237,7 @@ and Playwright remain pending on PR CI because this VM has 8 GB of memory.
 - `apps/backend/internal/orchestrator/cancel_turn_test.go`
 - `apps/backend/internal/orchestrator/event_handlers_agent.go`
 - `apps/backend/internal/orchestrator/event_handlers_turn_failure.go`
+- `apps/backend/internal/orchestrator/event_handlers_turn_failure_test.go`
 - `apps/backend/internal/orchestrator/event_handlers_workflow.go`
 - `apps/backend/internal/orchestrator/external_user_follow_up.go`
 - `apps/backend/internal/orchestrator/external_user_follow_up_test.go`

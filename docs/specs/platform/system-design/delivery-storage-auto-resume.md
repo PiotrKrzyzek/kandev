@@ -68,6 +68,7 @@ Tool outcomes can be unknown after the stop. The agent inspects them; Kandev nev
 If the terminal could not be saved, the existing recovery block remains and no automatic resume occurs.
 A definite refusal before dispatch returns the record to `waiting`. An uncertain dispatch stays `sending` and requires manual recovery.
 When the three-resume limit is reached, keep the record at the limit and write one idempotent chat status that explains how to continue manually. If a settled low-disk terminal cannot save its continuation record, write the same manual-recovery guidance with an unavailable status.
+If a settled low-disk terminal leaves the session waiting without an automatic continuation, publish the existing turn-failure notification after releasing the session guard. Pending automatic continuations and queued user work do not produce that alert. See the [resumable turn notification design](resumable-turn-notifications.md).
 At startup, load waiting records and evaluate them on the next observation from a restored runtime.
 This feature does not launch a missing runtime or substitute backend-host capacity for an executor filesystem.
 Shutdown cancels and joins all timers.

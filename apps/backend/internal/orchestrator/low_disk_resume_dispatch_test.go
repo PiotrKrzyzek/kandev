@@ -233,19 +233,19 @@ func (r *lowDiskResumeCancelAfterSendingCAS) RemoveSessionMetadataKeyIfJSONValue
 	return r.metadataCAS.RemoveSessionMetadataKeyIfJSONValue(ctx, sessionID, key, expected)
 }
 
-func TestLowDiskContinuationReleasesAdmissionLockAtProviderAcceptance(t *testing.T) {
+func TestLowDiskContinuationDoesNotHoldAdmissionLockDuringProviderAdmission(t *testing.T) {
 	service, manager := newLowDiskResumeFixture(t)
 	service.executor = withTestCapabilities(executor.NewExecutor(
 		manager, service.repo, testLogger(), executor.ExecutorConfig{},
 	))
 	manager.promptAcceptedBeforeResult = true
-	providerEntered := make(chan struct{})
-	providerRelease := make(chan struct{})
+	providerAdmissionEntered := make(chan struct{}, 1)
+	providerAdmissionRelease := make(chan struct{})
+	manager.promptAdmissionEntered = providerAdmissionEntered
+	manager.promptAdmissionRelease = providerAdmissionRelease
 	manager.promptAgentFunc = func(
 		context.Context, string, string, []v1.MessageAttachment, bool,
 	) (*executor.PromptResult, error) {
-		close(providerEntered)
-		<-providerRelease
 		return &executor.PromptResult{}, nil
 	}
 	ctx := context.Background()
@@ -277,9 +277,9 @@ func TestLowDiskContinuationReleasesAdmissionLockAtProviderAcceptance(t *testing
 	}()
 	t.Cleanup(func() {
 		select {
-		case <-providerRelease:
+		case <-providerAdmissionRelease:
 		default:
-			close(providerRelease)
+			close(providerAdmissionRelease)
 		}
 		select {
 		case <-dispatchDone:
@@ -295,9 +295,9 @@ func TestLowDiskContinuationReleasesAdmissionLockAtProviderAcceptance(t *testing
 		}
 	})
 	select {
-	case <-providerEntered:
+	case <-providerAdmissionEntered:
 	case <-time.After(time.Second):
-		t.Fatal("continuation did not reach provider dispatch")
+		t.Fatal("continuation did not reach provider admission")
 	}
 	cancelDoneCh := make(chan struct{})
 	cancelDone = cancelDoneCh
@@ -310,7 +310,7 @@ func TestLowDiskContinuationReleasesAdmissionLockAtProviderAcceptance(t *testing
 	select {
 	case <-cancelDone:
 	case <-time.After(time.Second):
-		t.Fatal("Stop lock order blocked after provider acceptance")
+		t.Fatal("Stop lock order blocked while provider admission was pending")
 	}
 	admissionDone := make(chan error, 1)
 	go func() {
@@ -327,14 +327,88 @@ func TestLowDiskContinuationReleasesAdmissionLockAtProviderAcceptance(t *testing
 		require.NoError(t, err)
 		require.Nil(t, loadLowDiskResumeRecord(t, service))
 	case <-time.After(time.Second):
-		t.Fatal("user admission blocked after the provider accepted the continuation")
+		t.Fatal("user admission blocked while provider admission was pending")
 	}
-	close(providerRelease)
+	close(providerAdmissionRelease)
 	select {
 	case <-dispatchDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("continuation dispatch did not finish after provider release")
 	}
+}
+
+func TestLowDiskContinuationOnTurnStartTransitionDoesNotDeadlock(t *testing.T) {
+	service, _ := newLowDiskResumeFixture(t)
+	ctx := context.Background()
+	record := recordForCAS(waitingLowDiskResumeRecord(), 1)
+	setLowDiskResumeRecord(t, service, record)
+	message := &messagequeue.QueuedMessage{
+		ID: "queue-low-disk-turn-start", TaskID: "task-low-disk", SessionID: "session-low-disk",
+		Metadata: map[string]interface{}{
+			lowDiskResumeMetadataID: record.SubmissionID,
+			"low_disk_resume_count": record.ResumeCount,
+		},
+	}
+	afterClaim := service.lowDiskResumeClaimAdmission(
+		ctx, message.SessionID, message, true,
+		func() error {
+			service.clearLowDiskResumeForTaskStep(ctx, message.TaskID, record.WorkflowStepID)
+			return nil
+		},
+	)
+
+	done := make(chan error, 1)
+	go func() { done <- afterClaim() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("on_turn_start transition deadlocked while clearing the low-disk record")
+	}
+	require.Nil(t, loadLowDiskResumeRecord(t, service))
+}
+
+func TestLowDiskResumeClaimRevocationSurvivesPromptClaimRollback(t *testing.T) {
+	service, _ := newLowDiskResumeFixture(t)
+	ctx := context.Background()
+	record := recordForCAS(waitingLowDiskResumeRecord(), 1)
+	setLowDiskResumeRecord(t, service, record)
+	message := &messagequeue.QueuedMessage{
+		ID: "queue-low-disk-revoked", TaskID: "task-low-disk", SessionID: "session-low-disk",
+		Metadata: map[string]interface{}{
+			lowDiskResumeMetadataID: record.SubmissionID,
+			"low_disk_resume_count": record.ResumeCount,
+		},
+	}
+	continuation, err := service.validateLowDiskResumeQueueEntry(ctx, message)
+	require.NoError(t, err)
+	require.True(t, continuation)
+	service.clearLowDiskResumeAfterUserAction(ctx, message.SessionID)
+
+	afterClaim := service.lowDiskResumeClaimAdmission(ctx, message.SessionID, message, true, nil)
+	err = service.acknowledgePromptClaim(
+		ctx, message.TaskID, message.SessionID, afterClaim,
+		promptClaimRollback{previousSessionState: models.TaskSessionStateWaitingForInput},
+	)
+	require.ErrorIs(t, err, errLowDiskResumeSuperseded)
+}
+
+func TestLowDiskManualActionAlertStaysSilentForQueuedUser(t *testing.T) {
+	service, _ := newLowDiskResumeFixture(t)
+	failureEvents := &mockEventBus{}
+	service.eventBus = failureEvents
+	ctx := context.Background()
+	_, err := service.messageQueue.QueueMessage(
+		ctx, "session-low-disk", "task-low-disk", "user follow-up", "",
+		messagequeue.QueuedByUser, false, nil,
+	)
+	require.NoError(t, err)
+
+	service.notifyLowDiskResumeManualAction(ctx, watcher.AgentEventData{
+		TaskID: "task-low-disk", SessionID: "session-low-disk", TurnID: "turn-low-disk",
+	})
+
+	require.Empty(t, publishedTurnFailures(failureEvents), "queued user work supersedes the manual recovery alert")
 }
 
 func TestLowDiskResumeClearedRecordRevokesUnlinkedQueueRow(t *testing.T) {

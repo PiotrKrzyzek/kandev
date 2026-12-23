@@ -1242,10 +1242,22 @@ func (s *Service) handleAgentReady(ctx context.Context, data watcher.AgentEventD
 				data.SessionID, data.AgentExecutionID, data.PromptGeneration, turnAtEventFire,
 				data.DeliveryStreamID, data.DeliverySequence, true,
 			)
-			handled, settleErr := s.handleLowDiskStorageStop(ctx, data, session)
+			lowDiskData := data
+			if lowDiskData.TaskID == "" {
+				lowDiskData.TaskID = session.TaskID
+			}
+			if lowDiskData.TurnID == "" {
+				lowDiskData.TurnID = turnAtEventFire
+			}
+			handled, settleErr, manualAction := s.handleLowDiskStorageStop(ctx, lowDiskData, session)
 			if handled {
 				if settleErr == nil {
-					s.drainQueuedAfterLowDiskStorageStop(ctx, data.TaskID, data.SessionID)
+					s.drainQueuedAfterLowDiskStorageStop(ctx, lowDiskData.TaskID, data.SessionID)
+				}
+				if manualAction {
+					lock.Unlock()
+					guardLocked = false
+					s.notifyLowDiskResumeManualAction(context.WithoutCancel(ctx), lowDiskData)
 				}
 				return
 			}
@@ -2241,7 +2253,7 @@ func (s *Service) executeQueuedMessageWithReservation(
 			return nil
 		}
 	}
-	afterClaim, releaseLowDiskAdmissionLock := s.lowDiskResumeClaimAdmission(
+	afterClaim := s.lowDiskResumeClaimAdmission(
 		promptCtx, reservedSessionID, queuedMsg, lowDiskContinuation, afterClaim,
 	)
 	afterDispatch := s.queuedMessageAfterDispatch(promptCtx, queuedMsg, lifecyclePrompt)
@@ -2324,7 +2336,6 @@ func (s *Service) executeQueuedMessageWithReservation(
 		deliverySubmissionID: deliverySubmissionID,
 		deliveryPayloadHash:  deliveryPayloadHash,
 	}
-	options.onAccepted = lowDiskResumeOnAccepted(options.onAccepted, lowDiskContinuation, releaseLowDiskAdmissionLock)
 	if !lifecyclePrompt && !queuedMsg.IsDurablePlanComment() {
 		options.deliveryClaimUpdater = func(updateCtx context.Context, protocol, submissionID, payloadHash string) error {
 			return s.messageQueue.SetPendingQueueDispatchDelivery(
@@ -2341,7 +2352,6 @@ func (s *Service) executeQueuedMessageWithReservation(
 		promptContent, queuedMsg.Model, queuedMsg.PlanMode, attachments, false,
 		launchOriginAutomatic,
 		options)
-	releaseLowDiskAdmissionLock()
 	var turnStartRestart *queuedTurnStartRestartError
 	if errors.As(err, &turnStartRestart) {
 		// The entry is back in a queue and nothing was recorded or prompted:
@@ -3329,9 +3339,21 @@ func (s *Service) handleAgentCompletedLocked(ctx context.Context, data watcher.A
 		go s.cleanupAgentExecution(data.AgentExecutionID, data.TaskID, data.SessionID)
 		return
 	}
-	if handled, settleErr := s.handleLowDiskStorageStop(ctx, data, session); handled {
+	lowDiskData := data
+	if lowDiskData.TaskID == "" {
+		lowDiskData.TaskID = session.TaskID
+	}
+	if lowDiskData.TurnID == "" {
+		lowDiskData.TurnID, _ = s.peekActiveTurnID(ctx, data.SessionID)
+	}
+	handled, settleErr, manualAction := s.handleLowDiskStorageStop(ctx, lowDiskData, session)
+	if handled {
 		if settleErr == nil {
-			s.drainQueuedAfterLowDiskStorageStop(ctx, data.TaskID, data.SessionID)
+			s.drainQueuedAfterLowDiskStorageStop(ctx, lowDiskData.TaskID, data.SessionID)
+		}
+		if manualAction {
+			guard.unlock()
+			s.notifyLowDiskResumeManualAction(context.WithoutCancel(ctx), lowDiskData)
 		}
 		return
 	}
@@ -3686,7 +3708,7 @@ func (s *Service) handleScheduledTurnUncertainStreamEvent(
 // failure reached a durable settleable state for the current execution.
 func (s *Service) handleAgentFailed(ctx context.Context, data watcher.AgentEventData) bool {
 	if data.SessionID == "" {
-		dispatch, settled := s.handleAgentFailedLocked(ctx, data)
+		dispatch, settled, _ := s.handleAgentFailedLocked(ctx, data)
 		settleErr := s.settleFailedDeliveryWorkflowOutcome(context.WithoutCancel(ctx), data)
 		if dispatch != nil {
 			s.startAgentFailureRecovery(dispatch)
@@ -3738,7 +3760,7 @@ func (s *Service) handleAgentFailed(ctx context.Context, data watcher.AgentEvent
 			}
 		}
 	}
-	dispatch, settled := s.handleAgentFailedLocked(ctx, data)
+	dispatch, settled, manualAction := s.handleAgentFailedLocked(ctx, data)
 	lock.Unlock()
 	release()
 	settleErr := s.settleFailedDeliveryWorkflowOutcome(context.WithoutCancel(ctx), data)
@@ -3748,14 +3770,16 @@ func (s *Service) handleAgentFailed(ctx context.Context, data watcher.AgentEvent
 	if lowDiskStop && settled && settleErr == nil {
 		s.drainQueuedMessageForPromptableSession(context.WithoutCancel(ctx), data.SessionID)
 	}
+	if manualAction {
+		s.notifyLowDiskResumeManualAction(context.WithoutCancel(ctx), data)
+	}
 	return settled && settleErr == nil
 }
 
 // handleAgentFailedLocked reconciles a failure under the session guard and returns
-// recovery work that must run after that guard is released. The second result
-// reports whether this owner durably settled the failure for the current
-// execution; dropped failures and failed writes stay unreleased.
-func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.AgentEventData) (func(context.Context), bool) {
+// recovery work for later execution, its settlement state, and whether manual
+// action needs an alert.
+func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.AgentEventData) (func(context.Context), bool, bool) {
 	if s.consumeParkedProfileSwitchStopIntent(ctx, data, nil) ||
 		s.hasExecutionTeardownOwner(data.SessionID, data.AgentExecutionID) {
 		// A claimed teardown owns this execution; its stream closure cannot
@@ -3768,7 +3792,7 @@ func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.Agen
 			zap.String("task_id", data.TaskID),
 			zap.String("session_id", data.SessionID),
 			zap.String("agent_execution_id", data.AgentExecutionID))
-		return nil, false
+		return nil, false, false
 	}
 	data = s.withPromptAttemptEvidence(data)
 	if data.OutputObserved || data.EffectObserved {
@@ -3789,14 +3813,14 @@ func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.Agen
 		s.retireExecutionActivityAndPublish(
 			context.WithoutCancel(ctx), data.TaskID, data.SessionID, data.AgentExecutionID,
 		)
-		return nil, false
+		return nil, false, false
 	}
 	if session, err := s.repo.GetTaskSession(ctx, data.SessionID); err == nil && session != nil {
-		if handled, settleErr := s.handleLowDiskStorageStop(ctx, data, session); handled {
+		if handled, settleErr, manualAction := s.handleLowDiskStorageStop(ctx, data, session); handled {
 			s.retireExecutionActivityAndPublish(
 				context.WithoutCancel(ctx), data.TaskID, data.SessionID, data.AgentExecutionID,
 			)
-			return nil, settleErr == nil
+			return nil, settleErr == nil, manualAction
 		}
 	}
 	// Short transient provider errors get a paced, visible retry-with-backoff
@@ -3808,10 +3832,11 @@ func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.Agen
 	// errors, office tasks, or an exhausted budget.
 	continuation, _ := s.transientRetries.Load(data.SessionID)
 	if data.SessionID != "" && s.handleTransientFailure(ctx, data) {
-		return nil, true
+		return nil, true, false
 	}
 	if entry, ok := continuation.(*transientRetryEntry); ok && entry.mode == recoveryModeContinue {
-		return s.settleContinuationFailureLocked(ctx, data, entry)
+		dispatch, settled := s.settleContinuationFailureLocked(ctx, data, entry)
+		return dispatch, settled, false
 	}
 	s.retireInitialCreatePromptPassthroughForEvent(ctx, data)
 	var routeResult dynamicFailureRouteResult
@@ -3820,7 +3845,7 @@ func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.Agen
 			ctx, data, s.classifyKanbanFailure(data), nil, true,
 		)
 		if routeResult.handled && !routeResult.manualRecovery {
-			return nil, true
+			return nil, true, false
 		}
 	}
 
@@ -3843,7 +3868,10 @@ func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.Agen
 
 	// Make all agent CLI failures recoverable — let the user choose to resume or start fresh.
 	if data.SessionID != "" {
-		return s.recoverableFailureAfterRoute(ctx, data, lifecycle.StopReasonRecoverableAgentFailure, routeResult.midTurnHandoff)
+		dispatch, settled := s.recoverableFailureAfterRoute(
+			ctx, data, lifecycle.StopReasonRecoverableAgentFailure, routeResult.midTurnHandoff,
+		)
+		return dispatch, settled, false
 	}
 
 	// No session — fall back to scheduler retry + task to REVIEW unless another
@@ -3853,7 +3881,7 @@ func (s *Service) handleAgentFailedLocked(ctx context.Context, data watcher.Agen
 	s.writeTaskReviewState(ctx, data.TaskID, data.SessionID)
 
 	go s.cleanupAgentExecution(data.AgentExecutionID, data.TaskID, data.SessionID)
-	return nil, true
+	return nil, true, false
 }
 
 func (s *Service) shouldDropSessionFailure(

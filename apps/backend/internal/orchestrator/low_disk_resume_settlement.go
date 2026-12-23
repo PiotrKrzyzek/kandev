@@ -51,9 +51,9 @@ func (s *Service) handleLowDiskStorageStop(
 	ctx context.Context,
 	data watcher.AgentEventData,
 	session *models.TaskSession,
-) (bool, error) {
+) (bool, error, bool) {
 	if !s.lowDiskStorageStopEligible(ctx, data, session) {
-		return false, nil
+		return false, nil, false
 	}
 	taskID := data.TaskID
 	if taskID == "" {
@@ -97,12 +97,13 @@ func (s *Service) handleLowDiskStorageStop(
 	}
 
 	releaseAdmission := s.acquireLowDiskResumeAdmissionLock(data.SessionID)
-	persistErr := s.persistLowDiskResumeStop(ctx, data, session)
+	manualAction, persistErr := s.persistLowDiskResumeStop(ctx, data, session)
 	releaseAdmission()
 	if errors.Is(persistErr, errLowDiskResumeSuperseded) {
-		return true, persistErr
+		return true, persistErr, false
 	}
 	if persistErr != nil {
+		manualAction = true
 		s.logger.Warn("low-disk terminal settled without a resumable continuation",
 			zap.String("session_id", data.SessionID),
 			zap.String("submission_id", data.DeliverySubmissionID), zap.Error(persistErr))
@@ -118,9 +119,9 @@ func (s *Service) handleLowDiskStorageStop(
 				data.PromptFailureDisposition == streams.PromptFailureDispositionRetainRuntime,
 			)
 		}
-		return true, errors.Join(persistErr, fmt.Errorf("set low-disk session waiting for input: %w", waitErr))
+		return true, errors.Join(persistErr, fmt.Errorf("set low-disk session waiting for input: %w", waitErr)), false
 	}
-	return true, nil
+	return true, nil, manualAction
 }
 
 func (s *Service) failLowDiskStorageSettlement(
@@ -128,16 +129,17 @@ func (s *Service) failLowDiskStorageSettlement(
 	data watcher.AgentEventData,
 	taskID, turnID string,
 	cause error,
-) (bool, error) {
+) (bool, error, bool) {
 	if s.isCancelInFlight(data.SessionID) {
-		return true, errors.Join(errLowDiskResumeSuperseded, cause)
+		return true, errors.Join(errLowDiskResumeSuperseded, cause), false
 	}
 	settlementCtx := context.WithoutCancel(ctx)
 	s.logger.Warn("low-disk terminal settlement failed; automatic continuation withheld",
 		zap.String("session_id", data.SessionID),
 		zap.String("submission_id", data.DeliverySubmissionID),
 		zap.String("turn_id", turnID), zap.Error(cause))
-	if waitErr := s.setLowDiskSessionWaitingForInput(settlementCtx, taskID, data.SessionID); waitErr != nil {
+	waitErr := s.setLowDiskSessionWaitingForInput(settlementCtx, taskID, data.SessionID)
+	if waitErr != nil {
 		cause = errors.Join(cause, fmt.Errorf("set low-disk session waiting for input: %w", waitErr))
 	}
 	noticeData := data
@@ -147,7 +149,7 @@ func (s *Service) failLowDiskStorageSettlement(
 	s.recordLowDiskResumeManualRecoveryNotice(
 		settlementCtx, noticeData, turnID, false, retainedSettlementFailed,
 	)
-	return true, cause
+	return true, cause, waitErr == nil
 }
 
 func (s *Service) setLowDiskSessionWaitingForInput(ctx context.Context, taskID, sessionID string) error {
@@ -164,6 +166,33 @@ func (s *Service) setLowDiskSessionWaitingForInput(ctx context.Context, taskID, 
 		return fmt.Errorf("session state is %s after waiting transition", state)
 	}
 	return nil
+}
+
+func (s *Service) notifyLowDiskResumeManualAction(ctx context.Context, data watcher.AgentEventData) {
+	if data.SessionID == "" || s.repo == nil {
+		return
+	}
+	releaseAdmission := s.acquireLowDiskResumeAdmissionLock(data.SessionID)
+	session, err := s.repo.GetTaskSession(ctx, data.SessionID)
+	if err != nil || session == nil || session.State != models.TaskSessionStateWaitingForInput {
+		releaseAdmission()
+		return
+	}
+	if s.messageQueue != nil {
+		identity, identityErr := s.resolveQueueIdentityForSession(ctx, session)
+		if identityErr == nil {
+			userQueued, queueErr := s.hasUserQueuedMessage(ctx, identity)
+			if queueErr == nil && userQueued {
+				releaseAdmission()
+				return
+			}
+		}
+	}
+	releaseAdmission()
+	if data.TaskID == "" {
+		data.TaskID = session.TaskID
+	}
+	s.turnFailureNotification(data.TaskID, data.SessionID, data.TurnID)(ctx)
 }
 
 // drainQueuedAfterLowDiskStorageStop is for terminal handlers that already
@@ -240,24 +269,24 @@ func (s *Service) persistLowDiskResumeStop(
 	ctx context.Context,
 	data watcher.AgentEventData,
 	session *models.TaskSession,
-) error {
+) (bool, error) {
 	storage, lowDisk := lowDiskStorageForEvent(data)
 	if !lowDisk {
-		return errors.New("low-disk terminal is no longer eligible for automatic continuation")
+		return false, errors.New("low-disk terminal is no longer eligible for automatic continuation")
 	}
 	task, identity, err := s.lowDiskResumeStopContext(ctx, data, session)
 	if err != nil {
-		return err
+		return false, err
 	}
 	userQueued, err := s.hasUserQueuedMessage(ctx, identity)
 	if err != nil {
-		return fmt.Errorf("inspect session queue before low-disk continuation: %w", err)
+		return false, fmt.Errorf("inspect session queue before low-disk continuation: %w", err)
 	}
 	if userQueued {
-		return nil
+		return false, nil
 	}
 	if err := s.verifySettledLowDiskSubmission(ctx, data, session.ID); err != nil {
-		return fmt.Errorf("load settled low-disk terminal submission: %w", err)
+		return false, fmt.Errorf("load settled low-disk terminal submission: %w", err)
 	}
 	return s.storeLowDiskResumeRecord(ctx, data, task, storage)
 }
@@ -329,14 +358,14 @@ func (s *Service) storeLowDiskResumeRecord(
 	data watcher.AgentEventData,
 	task *models.Task,
 	storage *models.AgentErrorStorage,
-) error {
+) (bool, error) {
 	sessionID := data.SessionID
 	current, raw, exists, err := s.loadLowDiskResume(ctx, sessionID)
 	if err != nil {
-		return fmt.Errorf("load pending low-disk continuation: %w", err)
+		return false, fmt.Errorf("load pending low-disk continuation: %w", err)
 	}
 	if current != nil && current.SubmissionID == data.DeliverySubmissionID {
-		return nil
+		return current.ResumeCount >= lowDiskResumeMaxCount, nil
 	}
 	resumeCount := 0
 	if exists && current != nil {
@@ -376,7 +405,7 @@ func (s *Service) storeLowDiskResumeRecord(
 		if err == nil {
 			err = errors.New("low-disk continuation record changed before it could be stored")
 		}
-		return fmt.Errorf("store low-disk continuation record: %w", err)
+		return false, fmt.Errorf("store low-disk continuation record: %w", err)
 	}
 	s.logger.Info("recorded low-disk continuation",
 		zap.String("session_id", sessionID),
@@ -387,7 +416,7 @@ func (s *Service) storeLowDiskResumeRecord(
 		s.recordLowDiskResumeManualRecoveryNotice(ctx, data, data.TurnID, true, false)
 	}
 	s.observeLowDiskResumeStorageChanged(ctx, data.SessionID)
-	return nil
+	return record.ResumeCount >= lowDiskResumeMaxCount, nil
 }
 
 func (s *Service) recordLowDiskResumeManualRecoveryNotice(

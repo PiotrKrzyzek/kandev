@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
-	"sync"
 	"time"
 
 	"github.com/kandev/kandev/internal/orchestrator/executor"
@@ -98,7 +97,9 @@ func (s *Service) prepareLowDiskResumeDispatch(
 	if lowDiskResumeDispatchCASFailed(updated, err) {
 		return &lowDiskResumeDispatchOutcome{shouldObserve: true}
 	}
-	return s.enqueueLowDiskResumeContinuation(dispatchCtx, sessionID, expectedSubmissionID, identity, *record, sending)
+	writeCtx, cancelWrites := context.WithTimeout(context.WithoutCancel(gateCtx), lowDiskResumeDispatchTimeout)
+	defer cancelWrites()
+	return s.enqueueLowDiskResumeContinuation(writeCtx, sessionID, expectedSubmissionID, identity, *record, sending)
 }
 
 func (s *Service) lowDiskResumeDispatchGateOpen(ctx context.Context) bool {
@@ -573,49 +574,24 @@ func (s *Service) lowDiskResumeClaimAdmission(
 	message *messagequeue.QueuedMessage,
 	lowDiskContinuation bool,
 	previousBeforeDispatch func() error,
-) (func() error, func()) {
-	var releaseAdmission func()
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() {
-			if releaseAdmission != nil {
-				releaseAdmission()
-			}
-		})
-	}
+) func() error {
 	if !lowDiskContinuation {
-		return previousBeforeDispatch, release
+		return previousBeforeDispatch
 	}
 	return func() error {
-		releaseAdmission = s.acquireLowDiskResumeAdmissionLock(sessionID)
+		releaseAdmission := s.acquireLowDiskResumeAdmissionLock(sessionID)
 		current, err := s.lowDiskResumeQueueEntryCurrent(ctx, message)
+		releaseAdmission()
 		if err != nil {
-			release()
 			return err
 		}
 		if !current {
-			release()
 			return errLowDiskResumeSuperseded
 		}
 		if previousBeforeDispatch != nil {
-			if err := previousBeforeDispatch(); err != nil {
-				release()
-				return err
-			}
+			return previousBeforeDispatch()
 		}
 		return nil
-	}, release
-}
-
-func lowDiskResumeOnAccepted(previous func(string), lowDiskContinuation bool, release func()) func(string) {
-	if !lowDiskContinuation {
-		return previous
-	}
-	return func(turnID string) {
-		defer release()
-		if previous != nil {
-			previous(turnID)
-		}
 	}
 }
 
