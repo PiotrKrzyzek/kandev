@@ -196,6 +196,7 @@ func (s *Service) handleAutomationOwnedTurnFailure(
 	return true
 }
 
+// A retry owns settlement without a notification. Callers deliver only after releasing the session guard.
 func (s *Service) settleRetainedTurnFailure(
 	ctx context.Context,
 	data watcher.AgentEventData,
