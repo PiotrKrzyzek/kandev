@@ -26,9 +26,9 @@ import {
 } from "@/lib/services/session-recovery-service";
 import { isLaunchStateRegression } from "@/lib/session-state";
 import { t } from "@/lib/i18n";
-import { WebSocketRequestError, SESSION_ENTRY_REQUEST_TIMEOUT_MS } from "@/lib/ws/client";
-import { getWebSocketClient } from "@/lib/ws/connection";
+import { WebSocketRequestError } from "@/lib/ws/client";
 import type { WorkspaceRestorationCallbacks } from "./use-workspace-restoration";
+import { refreshStatusAfterGuardRefusal } from "./session-guard-refusal-status";
 import type { WorkspaceRestorationAttempt } from "@/lib/state/slices/session-runtime/workspace-restoration";
 
 export type TaskArchiveState = boolean | null;
@@ -467,41 +467,6 @@ function finishInspectionBusyResume(
   return false;
 }
 
-export async function refreshStatusAfterGuardRefusal(
-  taskId: string,
-  sessionId: string,
-  session: SessionLike,
-  setters: ResumeStateSetter,
-  canContinue: () => boolean,
-): Promise<void> {
-  const client = getWebSocketClient();
-  if (!client) return;
-  try {
-    const status = await client.request<SessionStatus>(
-      "task.session.status",
-      { task_id: taskId, session_id: sessionId },
-      SESSION_ENTRY_REQUEST_TIMEOUT_MS,
-    );
-    if (!status || !canContinue()) return;
-    if (status.state) {
-      setters.setTaskSession({
-        id: toSessionId(sessionId),
-        task_id: toTaskId(taskId),
-        state: status.state as TaskSessionState,
-        started_at: session?.started_at ?? "",
-        updated_at: status.updated_at ?? session?.updated_at ?? "",
-      });
-    }
-    setters.setWorktreePath(status.worktree_path ?? null);
-    setters.setWorktreeBranch(status.worktree_branch ?? null);
-    if (status.is_agent_running && setters.setAgentctlReady) {
-      setters.setAgentctlReady(sessionId);
-    }
-  } catch {
-    // Fresh status is best effort and must not become a terminal launch error.
-  }
-}
-
 async function finishGuardedResumeFailure(
   context: ResumeLaunchContext,
   details: SessionRecoveryGuardDetails,
@@ -531,37 +496,82 @@ async function finishGuardedResumeFailure(
   return false;
 }
 
+function finishConcurrentRunningResume(
+  setters: ResumeStateSetter,
+  sessionId: string,
+  startingProjection: ResumeStartingProjection | null,
+): true {
+  startingProjection?.rollback();
+  setters.setResumptionState("running");
+  setters.setResumeSkipped?.(sessionId, false);
+  setters.setError(null);
+  setters.setRecoveryFailure?.(null);
+  setters.setNotice?.(null);
+  setters.setNoticeKind?.(null);
+  return true;
+}
+
+type SilentResumeSettlement =
+  | { settled: true; resumed: boolean }
+  | { settled: false; failure: FailedLaunchAttempt };
+
+function settleSilentResumeWithoutFallback(
+  context: ResumeLaunchContext,
+  startingProjection: ResumeStartingProjection | null,
+  resumeAttempt: LaunchAttempt,
+  priorSessionState: string | undefined,
+): SilentResumeSettlement {
+  const { setters } = context;
+  if (resumeAttempt.ok) {
+    setters.setNotice?.(null);
+    setters.setNoticeKind?.(null);
+    if (resumeAttempt.waiting) startingProjection?.rollback();
+    return { settled: true, resumed: !resumeAttempt.waiting };
+  }
+  if (resumeAttempt.archived) {
+    clearArchiveRecovery(setters);
+    startingProjection?.rollback();
+    return { settled: true, resumed: false };
+  }
+  const liveState = setters.getLiveSession?.(context.sessionId)?.state;
+  if (priorSessionState && priorSessionState !== "RUNNING" && liveState === "RUNNING") {
+    return {
+      settled: true,
+      resumed: finishConcurrentRunningResume(setters, context.sessionId, startingProjection),
+    };
+  }
+  return { settled: false, failure: resumeAttempt };
+}
+
 async function finishSilentResume(
   context: ResumeLaunchContext,
   startingProjection: ResumeStartingProjection | null,
   resumeAttempt: LaunchAttempt,
+  priorSessionState: string | undefined,
 ): Promise<boolean> {
   const { setters, canContinue } = context;
   if (!canContinue()) {
     startingProjection?.rollback();
     return false;
   }
-  if (resumeAttempt.ok) {
-    setters.setNotice?.(null);
-    setters.setNoticeKind?.(null);
-    if (resumeAttempt.waiting) startingProjection?.rollback();
-    return !resumeAttempt.waiting;
-  }
-  if (resumeAttempt.archived) {
-    clearArchiveRecovery(setters);
-    startingProjection?.rollback();
-    return false;
-  }
-  if (recoveryInspectionBusyDetails(resumeAttempt.error))
+  const settlement = settleSilentResumeWithoutFallback(
+    context,
+    startingProjection,
+    resumeAttempt,
+    priorSessionState,
+  );
+  if (settlement.settled) return settlement.resumed;
+  const { failure } = settlement;
+  if (recoveryInspectionBusyDetails(failure.error))
     return finishInspectionBusyResume(setters, startingProjection);
   // The startup recovery guard refuses every launch for this session, so a
   // restore_workspace fallback would fail identically. Skip it and show the
   // guard's own distinct, retryable-or-not message instead of the generic
   // "resume and restore both failed" combination.
-  const resumeGuardDetails = sessionRecoveryGuardDetails(resumeAttempt.error);
+  const resumeGuardDetails = sessionRecoveryGuardDetails(failure.error);
   if (resumeGuardDetails)
-    return finishGuardedResumeFailure(context, resumeGuardDetails, startingProjection);
-  const restored = await restoreAfterResumeFailure(context, resumeAttempt);
+    return await finishGuardedResumeFailure(context, resumeGuardDetails, startingProjection);
+  const restored = await restoreAfterResumeFailure(context, failure);
   if (!restored) startingProjection?.rollback();
   return restored;
 }
@@ -576,6 +586,8 @@ export async function resumeWithSilentFallback(
 ): Promise<boolean> {
   const canContinue = options.canContinue ?? (() => true);
   if (!canContinue()) return false;
+  const priorSessionState =
+    setters.getLiveSession?.(sessionId)?.state ?? session?.state ?? undefined;
   const startingProjection = markSessionStarting(taskId, sessionId, session, setters);
   setters.setResumptionState("resuming");
   setters.setRecoveryFailure?.(null);
@@ -586,7 +598,7 @@ export async function resumeWithSilentFallback(
     }).request,
     context,
   );
-  return finishSilentResume(context, startingProjection, resumeAttempt);
+  return finishSilentResume(context, startingProjection, resumeAttempt, priorSessionState);
 }
 
 /** Run a single launch attempt and retain its failure for the fallback notice. */
