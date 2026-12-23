@@ -406,6 +406,9 @@ func (s *Service) requeueLifecycleMessageForSession(
 	if !accepted {
 		return false, nil
 	}
+	if !s.persistLowDiskResumeQueueIdentityAfterRequeue(ctx, queuedMsg, requeuedMsg) {
+		return false, nil
+	}
 	s.logger.Info("lifecycle message requeued for exact session",
 		zap.String("session_id", identity.SessionID),
 		zap.String("task_id", identity.TaskID),
@@ -470,6 +473,9 @@ func (s *Service) requeueLifecycleMessage(
 			zap.String("session_id", queuedMsg.SessionID),
 			zap.String("task_id", queuedMsg.TaskID),
 			zap.String("queue_id", queuedMsg.ID))
+		return false
+	}
+	if !s.persistLowDiskResumeQueueIdentityAfterRequeue(ctx, queuedMsg, requeuedMsg) {
 		return false
 	}
 	s.logger.Info("lifecycle message requeued",
@@ -2096,26 +2102,17 @@ func (s *Service) executeQueuedMessageWithReservation(
 			return
 		}
 	}
-	if queuedMsg != nil && queuedMsg.Metadata != nil {
-		_, lowDiskContinuation := queuedMsg.Metadata[lowDiskResumeMetadataID]
-		if lowDiskContinuation {
-			// User admission and continuation acceptance share one per-session order.
-			releaseLowDiskAdmission := s.acquireLowDiskResumeAdmissionLock(reservedSessionID)
-			defer releaseLowDiskAdmission()
-			current, err := s.lowDiskResumeQueueEntryCurrent(promptCtx, queuedMsg)
-			if err != nil {
-				allowFollowupDrain = false
-				s.logger.Warn("could not verify low-disk continuation authority before dispatch",
-					zap.String("session_id", reservedSessionID), zap.String("queue_id", queuedMsg.ID), zap.Error(err))
-				s.requeueMessageForReservation(promptCtx, reservation, queuedMsg, "low-disk-resume-authority-retry")
-				return
-			}
-			if !current {
-				allowFollowupDrain = false
-				s.discardSupersededLowDiskResumeQueueEntry(promptCtx, reservation, queuedMsg)
-				return
-			}
+	lowDiskContinuation, authorityErr := s.validateLowDiskResumeQueueEntry(promptCtx, queuedMsg)
+	if authorityErr != nil {
+		allowFollowupDrain = false
+		if errors.Is(authorityErr, errLowDiskResumeSuperseded) {
+			s.discardSupersededLowDiskResumeQueueEntry(promptCtx, reservation, queuedMsg)
+		} else {
+			s.logger.Warn("could not verify low-disk continuation authority before dispatch",
+				zap.String("session_id", reservedSessionID), zap.String("queue_id", queuedMsg.ID), zap.Error(authorityErr))
+			s.requeueMessageForReservation(promptCtx, reservation, queuedMsg, "low-disk-resume-authority-retry")
 		}
+		return
 	}
 	if _, managed := managedInputIDFromQueueMessage(queuedMsg); managed && queuedMsg.IsDeliveryAttempted() {
 		var identity messagequeue.QueueSessionIdentity
@@ -2243,6 +2240,9 @@ func (s *Service) executeQueuedMessageWithReservation(
 			return nil
 		}
 	}
+	afterClaim, releaseLowDiskAdmissionLock := s.lowDiskResumeClaimAdmission(
+		promptCtx, reservedSessionID, queuedMsg, lowDiskContinuation, afterClaim,
+	)
 	afterDispatch := s.queuedMessageAfterDispatch(promptCtx, queuedMsg, lifecyclePrompt)
 	var beforeDispatch func() error
 	var afterDispatchAdmission func() error
@@ -2323,6 +2323,7 @@ func (s *Service) executeQueuedMessageWithReservation(
 		deliverySubmissionID: deliverySubmissionID,
 		deliveryPayloadHash:  deliveryPayloadHash,
 	}
+	options.onAccepted = lowDiskResumeOnAccepted(options.onAccepted, lowDiskContinuation, releaseLowDiskAdmissionLock)
 	if !lifecyclePrompt && !queuedMsg.IsDurablePlanComment() {
 		options.deliveryClaimUpdater = func(updateCtx context.Context, protocol, submissionID, payloadHash string) error {
 			return s.messageQueue.SetPendingQueueDispatchDelivery(
@@ -2339,6 +2340,7 @@ func (s *Service) executeQueuedMessageWithReservation(
 		promptContent, queuedMsg.Model, queuedMsg.PlanMode, attachments, false,
 		launchOriginAutomatic,
 		options)
+	releaseLowDiskAdmissionLock()
 	var turnStartRestart *queuedTurnStartRestartError
 	if errors.As(err, &turnStartRestart) {
 		// The entry is back in a queue and nothing was recorded or prompted:
@@ -2348,6 +2350,11 @@ func (s *Service) executeQueuedMessageWithReservation(
 		return
 	}
 	if err != nil {
+		if errors.Is(err, errLowDiskResumeSuperseded) {
+			allowFollowupDrain = false
+			s.discardSupersededLowDiskResumeQueueEntry(promptCtx, reservation, queuedMsg)
+			return
+		}
 		if errors.Is(err, errWorkflowStartPromptEntryUnavailable) {
 			allowFollowupDrain = false
 		}

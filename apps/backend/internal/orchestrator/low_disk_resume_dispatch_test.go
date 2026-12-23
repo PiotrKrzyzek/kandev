@@ -6,9 +6,11 @@ import (
 	"time"
 
 	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
+	"github.com/kandev/kandev/internal/orchestrator/executor"
 	"github.com/kandev/kandev/internal/orchestrator/messagequeue"
 	"github.com/kandev/kandev/internal/orchestrator/watcher"
 	"github.com/kandev/kandev/internal/task/models"
+	v1 "github.com/kandev/kandev/pkg/api/v1"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,7 +85,7 @@ func TestLowDiskResumeQueuedMessageRequiresCurrentRecord(t *testing.T) {
 	setLowDiskResumeRecord(t, service, record)
 	current, err = service.lowDiskResumeQueueEntryCurrent(context.Background(), message)
 	require.NoError(t, err)
-	require.False(t, current, "a queue row must match a saved queue identity")
+	require.True(t, current, "a lifecycle retry can replace the queue ID while preserving attempt identity")
 
 	record.QueueMessageID = message.ID
 	record.ResumeCount++
@@ -91,6 +93,248 @@ func TestLowDiskResumeQueuedMessageRequiresCurrentRecord(t *testing.T) {
 	current, err = service.lowDiskResumeQueueEntryCurrent(context.Background(), message)
 	require.NoError(t, err)
 	require.False(t, current, "a stale attempt must not retain dispatch authority")
+}
+
+func TestLowDiskResumeLifecycleRetryUpdatesQueueIdentity(t *testing.T) {
+	service, _ := newLowDiskResumeFixture(t)
+	record := recordForCAS(waitingLowDiskResumeRecord(), 1)
+	record.QueueMessageID = "old-queue-id"
+	setLowDiskResumeRecord(t, service, record)
+	metadata := map[string]interface{}{
+		lowDiskResumeMetadataID: record.SubmissionID,
+		"low_disk_resume_count": record.ResumeCount,
+	}
+	original := &messagequeue.QueuedMessage{
+		ID: "old-queue-id", SessionID: "session-low-disk", Metadata: metadata,
+	}
+	requeued := &messagequeue.QueuedMessage{
+		ID: "new-queue-id", SessionID: "session-low-disk", Metadata: metadata,
+	}
+
+	require.True(t, service.persistLowDiskResumeQueueIdentityAfterRequeue(
+		context.Background(), original, requeued,
+	))
+	current := loadLowDiskResumeRecord(t, service)
+	require.NotNil(t, current)
+	require.Equal(t, requeued.ID, current.QueueMessageID)
+	currentEntry, err := service.lowDiskResumeQueueEntryCurrent(context.Background(), requeued)
+	require.NoError(t, err)
+	require.True(t, currentEntry)
+}
+
+func TestLowDiskResumeQueueRefusalRestoresWaitingRecord(t *testing.T) {
+	service, _ := newLowDiskResumeFixture(t)
+	service.messageQueue.SetMaxPerSession(1)
+	identity, err := service.messageQueue.ResolveSessionIdentity(
+		context.Background(), "task-low-disk", "session-low-disk",
+	)
+	require.NoError(t, err)
+	_, _, accepted, err := service.messageQueue.QueueLifecycleMessageWithCoalesceKeyForSession(
+		context.Background(), identity, "server lifecycle item", "", messagequeue.QueuedByServer,
+		false, nil, nil, "low-disk-refusal-filler", true,
+	)
+	require.NoError(t, err)
+	require.True(t, accepted)
+	record := waitingLowDiskResumeRecord()
+	record.ResumeCount = 2
+	setLowDiskResumeRecord(t, service, record)
+	service.recoveryLifecycleCtx = context.Background()
+
+	service.dispatchLowDiskResume(context.Background(), "session-low-disk", record.SubmissionID)
+
+	current := loadLowDiskResumeRecord(t, service)
+	require.NotNil(t, current)
+	require.Equal(t, models.LowDiskResumeWaiting, current.DispatchState)
+	require.Equal(t, record.ResumeCount, current.ResumeCount)
+	status, err := service.messageQueue.Snapshot(context.Background(), identity)
+	require.NoError(t, err)
+	require.Len(t, status.Entries, 1)
+	_, continuationQueued := status.Entries[0].Metadata[lowDiskResumeMetadataID]
+	require.False(t, continuationQueued, "queue refusal must leave no continuation row")
+}
+
+func TestLowDiskResumeStorageChangeAfterSendingCASKeepsQueueLinked(t *testing.T) {
+	service, _ := newLowDiskResumeFixture(t)
+	setLowDiskResumeRecord(t, service, waitingLowDiskResumeRecord())
+	service.recoveryLifecycleCtx = context.Background()
+	service.repo = &lowDiskResumeCancelAfterSendingCAS{
+		sessionExecutorStore: service.repo,
+		metadataCAS:          service.repo.(lowDiskResumeMetadataCAS),
+		afterSending: func(sessionID string) {
+			service.observeLowDiskResumeStorageChanged(context.Background(), sessionID)
+		},
+	}
+	dispatchWindowDone := make(chan struct{})
+	service.lowDiskResumeWait = func(context.Context, time.Duration) error {
+		close(dispatchWindowDone)
+		return nil
+	}
+	service.scheduleLowDiskResumeAfter(
+		context.Background(), "session-low-disk", waitingLowDiskResumeRecord(), time.Nanosecond, true,
+	)
+	select {
+	case <-dispatchWindowDone:
+	case <-time.After(time.Second):
+		t.Fatal("low-disk dispatch timer did not run")
+	}
+	identity, err := service.messageQueue.ResolveSessionIdentity(
+		context.Background(), "task-low-disk", "session-low-disk",
+	)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		current := loadLowDiskResumeRecord(t, service)
+		if current == nil || current.DispatchState != models.LowDiskResumeSending || current.QueueMessageID == "" {
+			return false
+		}
+		status, snapshotErr := service.messageQueue.Snapshot(context.Background(), identity)
+		if snapshotErr != nil || len(status.Entries) != 1 {
+			return false
+		}
+		return status.Entries[0].ID == current.QueueMessageID
+	}, time.Second, 10*time.Millisecond, "storage changes after sending must not cancel queue insertion")
+}
+
+type lowDiskResumeCancelAfterSendingCAS struct {
+	sessionExecutorStore
+	metadataCAS  lowDiskResumeMetadataCAS
+	afterSending func(string)
+}
+
+func (r *lowDiskResumeCancelAfterSendingCAS) SetSessionMetadataKeyIfAbsent(
+	ctx context.Context,
+	sessionID, key string,
+	value interface{},
+) (bool, error) {
+	return r.metadataCAS.SetSessionMetadataKeyIfAbsent(ctx, sessionID, key, value)
+}
+
+func (r *lowDiskResumeCancelAfterSendingCAS) SetSessionMetadataKeyIfJSONValue(
+	ctx context.Context,
+	sessionID, key string,
+	expected, value interface{},
+) (bool, error) {
+	updated, err := r.metadataCAS.SetSessionMetadataKeyIfJSONValue(
+		ctx, sessionID, key, expected, value,
+	)
+	if err == nil && updated {
+		if record, ok := value.(models.LowDiskResumeRecord); ok &&
+			record.DispatchState == models.LowDiskResumeSending && r.afterSending != nil {
+			r.afterSending(sessionID)
+		}
+	}
+	return updated, err
+}
+
+func (r *lowDiskResumeCancelAfterSendingCAS) RemoveSessionMetadataKeyIfJSONValue(
+	ctx context.Context,
+	sessionID, key string,
+	expected interface{},
+) (bool, error) {
+	return r.metadataCAS.RemoveSessionMetadataKeyIfJSONValue(ctx, sessionID, key, expected)
+}
+
+func TestLowDiskContinuationReleasesAdmissionLockAtProviderAcceptance(t *testing.T) {
+	service, manager := newLowDiskResumeFixture(t)
+	service.executor = withTestCapabilities(executor.NewExecutor(
+		manager, service.repo, testLogger(), executor.ExecutorConfig{},
+	))
+	manager.promptAcceptedBeforeResult = true
+	providerEntered := make(chan struct{})
+	providerRelease := make(chan struct{})
+	manager.promptAgentFunc = func(
+		context.Context, string, string, []v1.MessageAttachment, bool,
+	) (*executor.PromptResult, error) {
+		close(providerEntered)
+		<-providerRelease
+		return &executor.PromptResult{}, nil
+	}
+	ctx := context.Background()
+	identity, err := service.messageQueue.ResolveSessionIdentity(ctx, "task-low-disk", "session-low-disk")
+	require.NoError(t, err)
+	record := recordForCAS(waitingLowDiskResumeRecord(), 1)
+	setLowDiskResumeRecord(t, service, record)
+	queued, _, accepted, err := service.messageQueue.QueueLifecycleMessageWithCoalesceKeyForSession(
+		ctx, identity, lowDiskResumePrompt, "", messagequeue.QueuedByServer, false, nil,
+		map[string]interface{}{lowDiskResumeMetadataID: record.SubmissionID, "low_disk_resume_count": record.ResumeCount},
+		"low-disk-resume:"+record.SubmissionID, true,
+	)
+	require.NoError(t, err)
+	require.True(t, accepted)
+	require.NotNil(t, queued)
+	record.QueueMessageID = queued.ID
+	setLowDiskResumeRecord(t, service, record)
+	require.NoError(t, service.messageQueue.SetAutoRun(ctx, identity.SessionID, true))
+	taken, ok, _, err := service.messageQueue.ReserveQueuedWithAutoRunForSession(ctx, identity)
+	require.NoError(t, err)
+	require.True(t, ok)
+	reservation := service.markQueuedDispatchInFlightWithIdentityLocked(ctx, identity, taken.ID, taken)
+	require.NotNil(t, reservation)
+	dispatchDone := make(chan struct{})
+	var cancelDone <-chan struct{}
+	go func() {
+		service.executeQueuedMessageWithReservation(identity.SessionID, taken, reservation)
+		close(dispatchDone)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-providerRelease:
+		default:
+			close(providerRelease)
+		}
+		select {
+		case <-dispatchDone:
+		case <-time.After(3 * time.Second):
+			t.Error("continuation dispatch did not finish during cleanup")
+		}
+		if cancelDone != nil {
+			select {
+			case <-cancelDone:
+			case <-time.After(3 * time.Second):
+				t.Error("Stop lock-order check did not finish during cleanup")
+			}
+		}
+	})
+	select {
+	case <-providerEntered:
+	case <-time.After(time.Second):
+		t.Fatal("continuation did not reach provider dispatch")
+	}
+	cancelDoneCh := make(chan struct{})
+	cancelDone = cancelDoneCh
+	go func() {
+		guard := service.lockCancelInFlightGuard(identity.SessionID)
+		service.clearLowDiskResumeAfterUserAction(ctx, identity.SessionID)
+		guard.release()
+		close(cancelDoneCh)
+	}()
+	select {
+	case <-cancelDone:
+	case <-time.After(time.Second):
+		t.Fatal("Stop lock order blocked after provider acceptance")
+	}
+	admissionDone := make(chan error, 1)
+	go func() {
+		admissionDone <- service.WithUserQueueAdmission(ctx, identity.SessionID, func() (bool, error) {
+			_, err := service.messageQueue.QueueMessage(
+				ctx, identity.SessionID, identity.TaskID, "user follow-up", "",
+				messagequeue.QueuedByUser, false, nil,
+			)
+			return err == nil, err
+		})
+	}()
+	select {
+	case err := <-admissionDone:
+		require.NoError(t, err)
+		require.Nil(t, loadLowDiskResumeRecord(t, service))
+	case <-time.After(time.Second):
+		t.Fatal("user admission blocked after the provider accepted the continuation")
+	}
+	close(providerRelease)
+	select {
+	case <-dispatchDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("continuation dispatch did not finish after provider release")
+	}
 }
 
 func TestLowDiskResumeClearedRecordRevokesUnlinkedQueueRow(t *testing.T) {

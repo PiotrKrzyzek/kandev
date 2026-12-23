@@ -60,6 +60,8 @@ Store a pending resume for a low-disk stop and send one message after storage st
     "apps/backend/internal/orchestrator/event_handlers_workflow.go",
     "apps/backend/internal/orchestrator/low_disk_resume.go",
     "apps/backend/internal/orchestrator/low_disk_resume_dispatch_test.go",
+    "apps/backend/internal/orchestrator/low_disk_resume_settlement.go",
+    "apps/backend/internal/orchestrator/low_disk_resume_timer.go",
     "apps/backend/internal/orchestrator/low_disk_resume_test.go",
     "apps/backend/internal/orchestrator/low_disk_resume_qa_test.go",
     "apps/backend/internal/orchestrator/agent_delivery_submission.go",
@@ -69,6 +71,7 @@ Store a pending resume for a low-disk stop and send one message after storage st
     "apps/backend/internal/orchestrator/external_user_follow_up.go",
     "apps/backend/internal/orchestrator/external_user_follow_up_test.go",
     "apps/backend/internal/orchestrator/handlers/queue_handlers.go",
+    "apps/backend/internal/orchestrator/handlers/queue_handlers_admission_test.go",
     "apps/backend/internal/orchestrator/runtime_recovery_events.go",
     "apps/backend/internal/orchestrator/resume_attempt_interruption_test.go",
     "apps/backend/internal/orchestrator/service.go",
@@ -93,7 +96,7 @@ Store a pending resume for a low-disk stop and send one message after storage st
       "setup": "waiting record and fake clock",
       "action": "report 60 healthy seconds with duplicate events",
       "expected": "one message, same conversation",
-      "check": "TestLowDiskResumeWaitsForHealthyWindow|TestLowDiskResumeSendsOneMessage|TestLowDiskResumeRetriesUntilObservationFresh|TestLowDiskResumeDispatchRecoversFailedPromptStream",
+      "check": "TestLowDiskResumeWaitsForHealthyWindow|TestLowDiskResumeSendsOneMessage|TestLowDiskResumeRetriesUntilObservationFresh|TestLowDiskResumeDispatchRecoversFailedPromptStream|TestLowDiskResumeStorageChangeAfterSendingCASKeepsQueueLinked",
       "surfaces": []
     },
     {
@@ -117,7 +120,7 @@ Store a pending resume for a low-disk stop and send one message after storage st
       "setup": "waiting record",
       "action": "race the timer with user message, Stop, question, and step change",
       "expected": "no automatic message",
-      "check": "TestLowDiskResumeYieldsToUser|TestLowDiskResumeClearsOnAcceptedUserQueueAdmission|TestLowDiskResumePromptAdmissionClearWaitsForAcceptance|TestLowDiskResumeClearAfterSessionMetadataRewrite|TestLowDiskStorageStopDrainsQueuedUserMessage|TestLowDiskRetainedTurnFailureDirectPromptWinsBeforeQueueDrain|TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice|TestLowDiskRetainedPersistenceFailureNoticeAllowsPrompt|TestLowDiskStorageStopSupersededByStopDoesNotRecordFailureNotice|TestLowDiskResumeSurvivesRefusedSessionDelete|TestLowDiskResumeYieldsToStop|TestOpenCodeStopResume|TestExplicitCancellationOnIdleTargetIsNoop|TestIdleExplicitCancellationAcknowledgesRetainedPromptFailure|TestExternalUserFollowUpClearsLowDiskResume|TestLowDiskResumeYieldsToPendingClarification|TestLowDiskResumeClearsWhenWorkflowStepChanges|TestLowDiskResumeReceiptReplayDoesNotClearRecord|TestLowDiskResumeQueuedMessageRequiresCurrentRecord|TestLowDiskResumeClearedRecordRevokesUnlinkedQueueRow|TestLowDiskResumeQueueIdentityCASFailureRemovesQueuedEntry|TestRemoveSessionMetadataKeyIfJSONValueSupportsStrings|TestCaptureInterruptedMarkerWithUnrelatedTaskMetadata",
+      "check": "TestLowDiskResumeYieldsToUser|TestLowDiskResumeClearsOnAcceptedUserQueueAdmission|TestLowDiskResumePromptAdmissionClearWaitsForAcceptance|TestLowDiskResumeClearAfterSessionMetadataRewrite|TestLowDiskStorageStopDrainsQueuedUserMessage|TestLowDiskRetainedTurnFailureDirectPromptWinsBeforeQueueDrain|TestLowDiskStorageStopTurnCloseFailureLeavesManualRecoveryNotice|TestLowDiskRetainedPersistenceFailureNoticeAllowsPrompt|TestLowDiskStorageStopSupersededByStopDoesNotRecordFailureNotice|TestLowDiskResumeSurvivesRefusedSessionDelete|TestLowDiskResumeYieldsToStop|TestOpenCodeStopResume|TestExplicitCancellationOnIdleTargetIsNoop|TestIdleExplicitCancellationAcknowledgesRetainedPromptFailure|TestExternalUserFollowUpClearsLowDiskResume|TestLowDiskResumeYieldsToPendingClarification|TestLowDiskResumeClearsWhenWorkflowStepChanges|TestLowDiskResumeReceiptReplayDoesNotClearRecord|TestLowDiskResumeQueuedMessageRequiresCurrentRecord|TestLowDiskResumeLifecycleRetryUpdatesQueueIdentity|TestLowDiskContinuationReleasesAdmissionLockAtProviderAcceptance|TestLowDiskResumeClearedRecordRevokesUnlinkedQueueRow|TestLowDiskResumeQueueIdentityCASFailureRemovesQueuedEntry|TestRemoveSessionMetadataKeyIfJSONValueSupportsStrings|TestCaptureInterruptedMarkerWithUnrelatedTaskMetadata",
       "surfaces": []
     },
     {
@@ -131,6 +134,18 @@ Store a pending resume for a low-disk stop and send one message after storage st
       "action": "attempt another automatic continuation",
       "expected": "no fourth message",
       "check": "TestLowDiskResumeLimit",
+      "surfaces": []
+    },
+    {
+      "id": "queue-refusal",
+      "ac": [
+        "AC-PLATFORM-DELIVERY-STORAGE-DIAGNOSTICS-005.2"
+      ],
+      "owner": "02-auto-resume",
+      "setup": "queue at its admission limit with a pending low-disk record",
+      "action": "attempt automatic continuation",
+      "expected": "the waiting record and prior resume count are restored without a continuation row",
+      "check": "TestLowDiskResumeQueueRefusalRestoresWaitingRecord",
       "surfaces": []
     },
     {
@@ -184,11 +199,18 @@ Run from the repository root. Use injected readings and never fill a real disk.
 ```bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/process -run 'TestLowDiskStopCause|TestDeliveryPressure|TestDeliveryStorage|TestLatePressure|TestE2EDiskCapacityReader' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/task/repository/sqlite -run 'TestRemoveSessionMetadataKeyIfJSONValue(IgnoresObjectSerializationOrder|SupportsStrings)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator -run 'Test(LowDisk|CancelAgent|ExplicitCancellation|OpenCodeStopResume|RetainedFailedDelivery|ExternalUserFollowUp|CaptureInterruptedMarkerWithUnrelatedTaskMetadata)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator -run 'Test(LowDisk|CancelAgent|ExplicitCancellation|IdleExplicitCancellation|OpenCodeStopResume|RetainedFailedDelivery|ExternalUserFollowUp|CaptureInterruptedMarkerWithUnrelatedTaskMetadata)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator/handlers -run 'TestWsQueueMessage(ReplaysOrdinaryAdmissionWithoutDuplicatingContent|ReportsReplayAsNotAcceptedToUserAdmission)' -count=1)
 (cd apps && pnpm install --frozen-lockfile)
 (cd apps/web && pnpm e2e:run tests/session/low-disk-auto-resume.spec.ts --project=chromium)
 git diff --check
 ```
+
+## Current validation status
+
+Local formatting and documentation checks pass: `gofmt -l` reports no changed Go files,
+`git diff --check` is clean, and the scenario manifest parses as JSON. Go builds, tests,
+and Playwright remain pending on PR CI because this VM has 8 GB of memory.
 
 ## Files likely touched
 
@@ -208,8 +230,11 @@ git diff --check
 - `apps/backend/internal/orchestrator/external_user_follow_up.go`
 - `apps/backend/internal/orchestrator/external_user_follow_up_test.go`
 - `apps/backend/internal/orchestrator/handlers/queue_handlers.go`
+- `apps/backend/internal/orchestrator/handlers/queue_handlers_admission_test.go`
 - `apps/backend/internal/orchestrator/low_disk_resume.go`
 - `apps/backend/internal/orchestrator/low_disk_resume_dispatch_test.go`
+- `apps/backend/internal/orchestrator/low_disk_resume_settlement.go`
+- `apps/backend/internal/orchestrator/low_disk_resume_timer.go`
 - `apps/backend/internal/orchestrator/low_disk_resume_test.go`
 - `apps/backend/internal/orchestrator/runtime_recovery_events.go`
 - `apps/backend/internal/orchestrator/service.go`
